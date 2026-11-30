@@ -38,8 +38,9 @@ CREDENTIALS
   AUTHPROXY_CONNECTOR_KEY, another variable (--key-env VAR), or a file (--key-file PATH,
   AUTHPROXY_CONNECTOR_KEY_FILE). The key names its site, so <org>/<site> is optional.
   Keys are never accepted as arguments.
-  Laptops: `authproxy-connector login`, then `run <org>/<site>` (a short-lived ticket
-  is minted for every connection).
+  Laptops: `run <org>/<site>` with your `authproxy` CLI sign-in (read-only reuse of
+  its session), or `authproxy-connector login`. A short-lived ticket is minted for
+  every connection.
 
 OPTIONS
   --to <url>              Local target, http(s)://host[:port] (env AUTHPROXY_CONNECTOR_TO)
@@ -275,8 +276,8 @@ fn cmd_run(
                 )
             })?;
             let (org, site) = split_site(site)?;
-            // Fail fast on a missing login, before the first connect.
-            session::get_valid_credentials(http, env, (deps.now_ms)())?;
+            // Fail fast without a sign-in (the connector's own, or the `authproxy` CLI's).
+            session::api_bearer(http, env, (deps.now_ms)())?;
             Credential::Ticket { org, site }
         }
     };
@@ -326,11 +327,11 @@ fn cmd_port(
             deps,
         ));
     }
-    let creds = session::get_valid_credentials(http, env, (deps.now_ms)())?;
+    let bearer = session::api_bearer(http, env, (deps.now_ms)())?;
     let org = match &o.org {
         Some(org) => org.clone(),
         None => {
-            let orgs = api::list_orgs(http, env, &creds.access_token)?;
+            let orgs = api::list_orgs(http, env, &bearer)?;
             match orgs.as_slice() {
                 [(slug, _)] => slug.clone(),
                 [] => return Err(AppError::Generic(
@@ -358,14 +359,8 @@ fn cmd_port(
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "local-app".into()),
     };
-    let (slug, created) = api::ensure_tunnel_site(
-        http,
-        env,
-        &creds.access_token,
-        &org,
-        &name,
-        &target.origin(),
-    )?;
+    let (slug, created) =
+        api::ensure_tunnel_site(http, env, &bearer, &org, &name, &target.origin())?;
     if created {
         log::info(&format!(
             "Created the tunnel site {}/{}.",

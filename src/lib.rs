@@ -14,10 +14,12 @@
 //! | [`http1`] | the local leg: HTTP/1.1 to the `--to` target |
 //! | [`supervisor`] | reconnects, back-off, close codes |
 //! | [`api`] | credentials, connect tickets, the `<port>` shortcut |
+//! | [`cli_store`] | shared sign-in: the `authproxy` CLI's session, read-only |
 //! | [`cli`] | the command line |
 
 pub mod api;
 pub mod cli;
+pub mod cli_store;
 pub mod config;
 pub mod error;
 pub mod http1;
