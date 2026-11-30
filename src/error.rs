@@ -15,6 +15,8 @@ pub enum AppError {
         message: String,
         code: Option<String>,
     },
+    /// A failure worth retrying: the network, a 429 or a 5xx (the supervisor backs off).
+    Transient(String),
     /// Anything else (exit 1).
     Generic(String),
 }
@@ -40,6 +42,7 @@ impl fmt::Display for AppError {
             AppError::Relogin(m) => write!(f, "{m}"),
             AppError::Usage(m) => write!(f, "{m}"),
             AppError::OAuth { message, .. } => write!(f, "{message}"),
+            AppError::Transient(m) => write!(f, "{m}"),
             AppError::Generic(m) => write!(f, "{m}"),
         }
     }

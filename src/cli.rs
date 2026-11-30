@@ -144,7 +144,7 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
                 AppError::Usage(_) => exit::USAGE,
                 AppError::Relogin(_) => exit::RELOGIN,
                 AppError::OAuth { .. } => exit::REFUSED,
-                AppError::Generic(_) => exit::ERROR,
+                AppError::Generic(_) | AppError::Transient(_) => exit::ERROR,
             }
         }
     }
@@ -160,7 +160,7 @@ fn dispatch(argv: &[String], deps: &Deps) -> Result<i32, AppError> {
     };
     let cmd = o.positional.first().map(String::as_str);
     match cmd {
-        None if has_key(&o)? => cmd_run(&o, None, &env, &http, deps),
+        None if has_key(&o).unwrap_or(false) => cmd_run(&o, None, &env, &http, deps),
         None | Some("help") => {
             print!("{HELP}");
             Ok(exit::OK)

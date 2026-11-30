@@ -173,6 +173,24 @@ pub struct Session {
     pub goaway_code: Option<u16>,
 }
 
+#[derive(Debug, PartialEq)]
+enum Keepalive {
+    Wait,
+    Ping,
+    /// Two pings went unanswered (§3.6): the connection is dead.
+    Dead,
+}
+
+fn keepalive(now: Instant, next_ping: Instant, last_pong: Instant, every: Duration) -> Keepalive {
+    if now < next_ping {
+        Keepalive::Wait
+    } else if now.duration_since(last_pong) > every * 2 + Duration::from_secs(5) {
+        Keepalive::Dead
+    } else {
+        Keepalive::Ping
+    }
+}
+
 /// Body pieces for the upload thread.
 enum Body {
     Data(Vec<u8>),
@@ -405,19 +423,6 @@ impl SessionThread<'_> {
                         } else {
                             Step::Continue
                         }
-                    } else if now >= next_ping {
-                        // §3.6: reconnect after 2 missed pongs.
-                        if now.duration_since(last_pong) > ping_every * 2 + Duration::from_secs(5) {
-                            Step::End(Outcome::Lost(
-                                "the relay stopped answering keepalives".into(),
-                            ))
-                        } else {
-                            next_ping = now + ping_every;
-                            match self.writer.text("ping") {
-                                Ok(()) => Step::Continue,
-                                Err(e) => Step::End(Outcome::Lost(e.to_string())),
-                            }
-                        }
                     } else {
                         Step::Continue
                     }
@@ -438,6 +443,22 @@ impl SessionThread<'_> {
                 if p != ping_every {
                     ping_every = p;
                     next_ping = Instant::now() + ping_every;
+                }
+            }
+            // §3.6 keepalive, checked on every turn: a busy connection never times out of
+            // `recv_timeout`, and must keep pinging (the relay closes 4008 after 75 s silence).
+            if self.welcome.is_some() && shutdown_deadline.is_none() {
+                match keepalive(Instant::now(), next_ping, last_pong, ping_every) {
+                    Keepalive::Wait => {}
+                    Keepalive::Dead => {
+                        return Outcome::Lost("the relay stopped answering keepalives".into())
+                    }
+                    Keepalive::Ping => {
+                        next_ping = Instant::now() + ping_every;
+                        if let Err(e) = self.writer.text("ping") {
+                            return Outcome::Lost(e.to_string());
+                        }
+                    }
                 }
             }
             if let Some((code, reason)) = self.engine.closed() {
@@ -1317,6 +1338,26 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         b.cancel();
         assert!(!t.join().unwrap());
+    }
+
+    #[test]
+    fn keepalive_schedule() {
+        let t0 = Instant::now();
+        let every = Duration::from_secs(30);
+        assert_eq!(keepalive(t0, t0 + every, t0, every), Keepalive::Wait);
+        assert_eq!(
+            keepalive(t0 + every, t0 + every, t0, every),
+            Keepalive::Ping
+        );
+        // One missed pong is fine; two (plus slack) is dead.
+        assert_eq!(
+            keepalive(t0 + every * 2, t0 + every * 2, t0, every),
+            Keepalive::Ping
+        );
+        assert_eq!(
+            keepalive(t0 + every * 3, t0 + every * 3, t0, every),
+            Keepalive::Dead
+        );
     }
 
     #[test]

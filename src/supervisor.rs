@@ -91,6 +91,13 @@ impl Backoff {
     }
 }
 
+/// 0–1 s, for reconnects that skip the back-off (1012, 4007).
+pub fn drain_jitter(rng: &SystemRandom) -> Duration {
+    let mut b = [0u8; 2];
+    let _ = rng.fill(&mut b);
+    Duration::from_millis(u64::from(u16::from_be_bytes(b)) * 1000 / u64::from(u16::MAX))
+}
+
 /// What to do after a connection or a refused connect.
 #[derive(Debug, PartialEq)]
 pub enum Next {
@@ -241,7 +248,7 @@ impl Supervisor<'_> {
                     log::error(&m);
                     return exit::RELOGIN;
                 }
-                Err(AppError::Generic(m)) if m.starts_with("Can't reach") => {
+                Err(AppError::Transient(m)) => {
                     let d = backoff.next_delay();
                     log::warn(&format!("{m}. Retrying in {:.1} s.", d.as_secs_f64()));
                     if self.ctl.sleep(d) {
@@ -364,7 +371,15 @@ impl Supervisor<'_> {
             };
 
             match next {
-                Next::Now | Next::Remint => {
+                Next::Now => {
+                    // "At once", but spread over up to a second so a relay drain doesn't bring
+                    // every connector back in the same millisecond.
+                    backoff.reset();
+                    if self.ctl.sleep(drain_jitter(&backoff.rng)) {
+                        return exit::OK;
+                    }
+                }
+                Next::Remint => {
                     backoff.reset();
                 }
                 Next::Backoff(min) => {
@@ -411,6 +426,14 @@ mod tests {
         }
         b.reset();
         assert!(b.next_delay() <= Duration::from_millis(600));
+    }
+
+    #[test]
+    fn drain_jitter_is_at_most_a_second() {
+        let rng = SystemRandom::new();
+        for _ in 0..100 {
+            assert!(drain_jitter(&rng) <= Duration::from_secs(1));
+        }
     }
 
     #[test]

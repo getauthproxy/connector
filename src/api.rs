@@ -131,6 +131,9 @@ fn api_error(status: u16, body: &Json, what: &str) -> AppError {
             "Permission denied {what}: your role needs `sites:edit` on this site. {msg}"
         )),
         404 => AppError::Generic(format!("Not found {what}. {msg}")),
+        429 | 500..=599 => AppError::Transient(format!(
+            "{what} failed: AuthProxy is temporarily unavailable (HTTP {status})."
+        )),
         _ => AppError::Generic(format!("{what} failed (HTTP {status}). {msg}")),
     }
 }
@@ -146,7 +149,7 @@ pub fn mint_ticket(
     let url = format!("{}{}", env.api_base, ticket_path(org, site));
     let (status, body) = http
         .authed_request(&url, "POST", Some(&Json::Obj(vec![])), bearer)
-        .map_err(|e| AppError::Generic(format!("Can't reach AuthProxy: {e}")))?;
+        .map_err(|e| AppError::Transient(format!("Can't reach AuthProxy: {e}")))?;
     if !(200..300).contains(&status) {
         return Err(api_error(
             status,
@@ -176,7 +179,7 @@ pub fn list_orgs(
     let url = format!("{}/api/orgs", env.api_base);
     let (status, body) = http
         .authed_request(&url, "GET", None, bearer)
-        .map_err(|e| AppError::Generic(format!("Can't reach AuthProxy: {e}")))?;
+        .map_err(|e| AppError::Transient(format!("Can't reach AuthProxy: {e}")))?;
     if status != 200 {
         return Err(api_error(status, &body, "listing your organizations"));
     }
@@ -227,7 +230,7 @@ pub fn ensure_tunnel_site(
     let list_url = format!("{}/api/{}/sites", env.api_base, encode_uri_component(org));
     let (status, body) = http
         .authed_request(&list_url, "GET", None, bearer)
-        .map_err(|e| AppError::Generic(format!("Can't reach AuthProxy: {e}")))?;
+        .map_err(|e| AppError::Transient(format!("Can't reach AuthProxy: {e}")))?;
     if status != 200 {
         return Err(api_error(
             status,
@@ -253,7 +256,7 @@ pub fn ensure_tunnel_site(
     ]);
     let (status, body) = http
         .authed_request(&list_url, "POST", Some(&payload), bearer)
-        .map_err(|e| AppError::Generic(format!("Can't reach AuthProxy: {e}")))?;
+        .map_err(|e| AppError::Transient(format!("Can't reach AuthProxy: {e}")))?;
     if !(200..300).contains(&status) {
         return Err(api_error(
             status,
@@ -385,6 +388,35 @@ mod tests {
             assert!(e.contains(want), "{e}");
             assert!(!e.contains('\u{1b}'));
         }
+    }
+
+    #[test]
+    fn server_errors_and_network_failures_are_transient() {
+        for status in [429, 500, 502, 503] {
+            let transport = move |_: &HttpRequest| {
+                Ok(HttpResponse {
+                    status,
+                    body: "{}".into(),
+                })
+            };
+            let http = Http {
+                transport: &transport,
+                verbose: false,
+            };
+            assert!(matches!(
+                mint_ticket(&http, &env(), "t", "o", "s"),
+                Err(AppError::Transient(_))
+            ));
+        }
+        let transport = |_: &HttpRequest| Err(std::io::Error::other("connection refused"));
+        let http = Http {
+            transport: &transport,
+            verbose: false,
+        };
+        assert!(matches!(
+            mint_ticket(&http, &env(), "t", "o", "s"),
+            Err(AppError::Transient(_))
+        ));
     }
 
     #[test]
