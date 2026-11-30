@@ -237,7 +237,7 @@ takes over at once; a different one is refused unless you pass `--takeover`.
 | 0 | Stopped (Ctrl-C, SIGTERM, or the relay ended the tunnel normally) |
 | 1 | Error |
 | 2 | Usage error |
-| 3 | Credential refused or revoked, or the site can't take a tunnel (disabled, deleted, plan limit) |
+| 3 | Credential refused, or AuthProxy disconnected the connector (a key revoked, the site disabled, deleted or switched to a public URL), or the site can't take a tunnel (plan limit) |
 | 4 | Log in again (`authproxy-connector login`) |
 | 5 | Another connector holds the site (`--takeover`), or a newer one replaced this one |
 | 6 | This version is no longer supported: upgrade |

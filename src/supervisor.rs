@@ -123,9 +123,13 @@ pub fn after_close(
         CloseAction::Exit => match code {
             1000 if we_shut_down => Next::Exit(exit::OK, String::new()),
             1000 => Next::Exit(exit::OK, "The relay closed the tunnel.".into()),
+            // One close code for every dashboard action (the relay's `disconnect()`): a connector key
+            // revoked, the site disabled, or its backend switched to a public URL. Same wording as
+            // the dashboard's `tunnelCloseReason`: name all three rather than guess.
             4004 => Next::Exit(
                 exit::REFUSED,
-                "This connector's credential was revoked, or the site was disabled.".into(),
+                "AuthProxy disconnected this connector (a key was revoked, or the site was disabled or switched to a public URL)."
+                    .into(),
             ),
             4006 => Next::Exit(exit::REFUSED, "The site was deleted.".into()),
             4010 => Next::Exit(
@@ -466,10 +470,20 @@ mod tests {
             after_close(4008, &mut p, &mut a, false),
             Next::Backoff(None)
         );
-        assert!(matches!(
-            after_close(4004, &mut p, &mut a, false),
-            Next::Exit(exit::REFUSED, _)
-        ));
+        match after_close(4004, &mut p, &mut a, false) {
+            Next::Exit(exit::REFUSED, m) => {
+                // 4004 covers a revoked key, a disabled site and a switch to a public URL.
+                assert!(m.contains("AuthProxy disconnected this connector"), "{m}");
+                for cause in [
+                    "a key was revoked",
+                    "the site was disabled",
+                    "switched to a public URL",
+                ] {
+                    assert!(m.contains(cause), "{m} lacks {cause}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
         assert!(matches!(
             after_close(4006, &mut p, &mut a, false),
             Next::Exit(exit::REFUSED, _)
