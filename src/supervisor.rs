@@ -221,8 +221,8 @@ impl Supervisor<'_> {
         match &self.credential {
             Credential::Key(k) => Ok((k.clone(), api::key_site(k))),
             Credential::Ticket { org, site } => {
-                let creds = session::get_valid_credentials(self.http, &self.env, (self.now_ms)())?;
-                let t = api::mint_ticket(self.http, &self.env, &creds.access_token, org, site)?;
+                let bearer = session::api_bearer(self.http, &self.env, (self.now_ms)())?;
+                let t = api::mint_ticket(self.http, &self.env, &bearer, org, site)?;
                 Ok((t.ticket, t.site_id))
             }
         }
@@ -244,9 +244,18 @@ impl Supervisor<'_> {
             }
             let (bearer, site_id) = match self.bearer() {
                 Ok(b) => b,
-                Err(AppError::Relogin(m)) => {
+                Err(AppError::Relogin(m)) if first => {
                     log::error(&m);
                     return exit::RELOGIN;
+                }
+                Err(AppError::Relogin(m)) => {
+                    // The tunnel was up; only the sign-in it reconnects with lapsed (a borrowed CLI
+                    // token, say). Keep trying: signing in from another terminal resumes it.
+                    log::warn(&format!("Can't reconnect: {m} Retrying every 60 s."));
+                    if self.ctl.sleep(Duration::from_secs(60)) {
+                        return exit::OK;
+                    }
+                    continue;
                 }
                 Err(AppError::Transient(m)) => {
                     let d = backoff.next_delay();

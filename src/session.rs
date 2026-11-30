@@ -2,6 +2,7 @@
 //! when the cached access token is near expiry, and surfacing a clear "re-login"
 //! signal when the refresh token is gone or rejected.
 
+use crate::cli_store::{self, Unusable};
 use crate::config::EnvConfig;
 use crate::error::AppError;
 use crate::httpcore::Http;
@@ -73,5 +74,48 @@ pub fn get_valid_credentials(
             "Your session has expired. Run `authproxy-connector login` to sign in again.".into(),
         )),
         Err(other) => Err(other),
+    }
+}
+
+/// A bearer for the dashboard API (connect tickets, `<port>`'s site lookup), from, in order:
+/// 1. the connector's own login (`authproxy-connector login`), refreshed as needed;
+/// 2. the `authproxy` CLI's session, read-only and only while its access token is fresh
+///    (see [`cli_store`]): whoever signed in with the CLI doesn't sign in again.
+pub fn api_bearer(http: &Http, env: &EnvConfig, now_ms: i128) -> Result<String, AppError> {
+    let mut own_problem = None;
+    if store::load_credentials(&env.name).is_some() {
+        match get_valid_credentials(http, env, now_ms) {
+            Ok(c) => return Ok(c.access_token),
+            Err(AppError::Relogin(m)) => own_problem = Some(m),
+            Err(e) => return Err(e),
+        }
+    }
+    match cli_store::access_token(env, now_ms) {
+        Ok(token) => Ok(token),
+        Err(why) => {
+            let cli = match why {
+                Unusable::Absent => None,
+                Unusable::Expired => Some("Your `authproxy` CLI session has expired: run any `authproxy` command (it refreshes the session) or `authproxy login`."),
+                Unusable::ReadOnly => Some("Your `authproxy` CLI session is read-only, and tunnels need `dashboard:write`: run `authproxy login` without `--read-only`."),
+                Unusable::OtherOrigins => Some("Your `authproxy` CLI session is for other AuthProxy origins (check AUTHPROXY_* overrides and --staging)."),
+                Unusable::Unsafe => Some("Not using the `authproxy` CLI's credentials: the file is a symlink, not yours, or readable by others (it should be 0600)."),
+            };
+            let mut msg = String::new();
+            if let Some(m) = own_problem {
+                msg.push_str(&m);
+                msg.push(' ');
+            }
+            match cli {
+                Some(c) => {
+                    msg.push_str(c);
+                    msg.push_str(" Or sign the connector in on its own: `authproxy-connector login`.");
+                }
+                None if msg.is_empty() => msg.push_str(
+                    "Not signed in. Run `authproxy-connector login`, or sign in with the AuthProxy CLI (`authproxy login`): the connector uses its session too.",
+                ),
+                None => {}
+            }
+            Err(AppError::Relogin(msg.trim().to_string()))
+        }
     }
 }

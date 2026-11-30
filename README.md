@@ -25,9 +25,12 @@ Product documentation: **<https://authproxy.app/docs/tunnel>**.
 On a laptop, with your browser at hand:
 
 ```bash
-authproxy-connector login                                  # once: device-grant sign-in
+authproxy-connector login                                  # once (skip it if you use the authproxy CLI)
 authproxy-connector run acme/my-app --to http://localhost:3000
 ```
+
+Already signed in with the [AuthProxy CLI](https://github.com/getauthproxy/cli)? The connector uses
+that session too (see [Credentials](#credentials)), so `authproxy-connector run …` works straight away.
 
 ```
 12:04:31 ✓ https://my-app-x7k.on.authproxy.app → http://localhost:3000
@@ -108,11 +111,15 @@ SBOM and SLSA provenance attestations. Tags: `X.Y.Z`, `X.Y`, `X`, `latest` for r
 `edge` for the latest `main`. Each release's notes give the image digest.
 
 ```bash
-docker run -d --name authproxy-connector --restart unless-stopped \
-  -e AUTHPROXY_CONNECTOR_KEY \
-  -e AUTHPROXY_CONNECTOR_TO=http://host.docker.internal:3000 \
-  ghcr.io/getauthproxy/connector:latest
+docker run -d --restart unless-stopped -e AUTHPROXY_CONNECTOR_KEY=… \
+  ghcr.io/getauthproxy/connector run acme/my-app --to http://my-app:3000
 ```
+
+The site's Tunnel panel in the dashboard prints this line for your site. Use the
+app's service or container name as the target (inside a container, `localhost` is the container
+itself; `http://host.docker.internal:3000` reaches an app on the host). The key names its site, so
+`acme/my-app` is informational there. Everything can also come from the environment
+(`AUTHPROXY_CONNECTOR_TO`), and the key from a file (`AUTHPROXY_CONNECTOR_KEY_FILE`).
 
 With Docker Compose, next to the app it serves (the key from a file, as a Compose secret):
 
@@ -188,10 +195,18 @@ reserved for AuthProxy. The connector warns once when your app sends one.
 - **Connector key** (`aptk1_…`): for servers and containers. Created in the dashboard, shown once,
   revocable in one click. Read from `AUTHPROXY_CONNECTOR_KEY`, `--key-env`, or a file. **Never accepted
   as an argument**: command lines are visible to every user of the machine.
-- **Login** (`authproxy-connector login`): for laptops. A device-grant sign-in, stored in
-  `~/.config/authproxy-connector/credentials.json` (`0600`; `%APPDATA%\authproxy-connector` on
-  Windows; `AUTHPROXY_CONNECTOR_CONFIG_DIR` overrides). Each connection uses a fresh 60-second,
-  single-use ticket minted with it. Your role needs `sites:edit` on the site.
+- **Sign-in**, for laptops. Each connection uses a fresh 60-second, single-use ticket minted with
+  your session; your role needs `sites:edit` on the site. The connector uses, in order:
+  1. its own login (`authproxy-connector login`, a device-grant sign-in), stored in
+     `~/.config/authproxy-connector/credentials.json` (`0600`; `%APPDATA%\authproxy-connector` on
+     Windows; `AUTHPROXY_CONNECTOR_CONFIG_DIR` overrides);
+  2. **the `authproxy` CLI's session**, if you signed in with the CLI
+     (`~/.config/authproxy/credentials.json`, or `AUTHPROXY_CONFIG_DIR`). The connector only *reads*
+     it, and only the access token: it never writes the CLI's file and never uses its refresh token
+     (refresh tokens rotate, so that would sign the CLI out). It uses the session only when the file
+     is `0600` and yours, the session has `dashboard:write`, and it is for the same AuthProxy
+     environment. When that token expires, any `authproxy` command refreshes it; a running tunnel
+     whose next reconnect finds it expired says so and retries every minute.
 
 One connector serves a site at a time. A restart of the same connector (same key or same login)
 takes over at once; a different one is refused unless you pass `--takeover`.
