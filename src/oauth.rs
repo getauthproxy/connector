@@ -261,7 +261,12 @@ pub fn refresh_access_token(
                 ("client_id", client_id),
             ]),
         )
-        .map_err(|e| AppError::Generic(e.to_string()))?;
+        .map_err(|e| AppError::Transient(format!("Can't reach AuthProxy: {e}")))?;
+    if status == 429 || status >= 500 {
+        return Err(AppError::Transient(format!(
+            "AuthProxy is temporarily unavailable (HTTP {status})."
+        )));
+    }
     let access_token = body.get_str("access_token");
     if status != 200 || access_token.is_none() {
         return Err(AppError::oauth(

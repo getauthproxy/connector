@@ -84,12 +84,9 @@ pub struct WsUrl {
 }
 
 pub fn parse_url(url: &str) -> Option<WsUrl> {
-    let (tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("ws://") {
-        (false, r)
-    } else {
-        return None;
+    let (tls, rest) = match url.strip_prefix("wss://") {
+        Some(r) => (true, r),
+        None => (false, url.strip_prefix("ws://")?),
     };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),

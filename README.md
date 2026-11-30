@@ -44,7 +44,7 @@ authproxy-connector 3000
 On a server or in a container, with a **connector key** (create one in the site's Tunnel panel):
 
 ```bash
-export AUTHPROXY_TUNNEL_KEY=aptk1_…      # never on the command line
+export AUTHPROXY_CONNECTOR_KEY=aptk1_…      # never on the command line
 authproxy-connector run --to http://localhost:3000
 ```
 
@@ -109,8 +109,8 @@ SBOM and SLSA provenance attestations. Tags: `X.Y.Z`, `X.Y`, `X`, `latest` for r
 
 ```bash
 docker run -d --name authproxy-connector --restart unless-stopped \
-  -e AUTHPROXY_TUNNEL_KEY \
-  -e AUTHPROXY_TUNNEL_TO=http://host.docker.internal:3000 \
+  -e AUTHPROXY_CONNECTOR_KEY \
+  -e AUTHPROXY_CONNECTOR_TO=http://host.docker.internal:3000 \
   ghcr.io/getauthproxy/connector:latest
 ```
 
@@ -125,8 +125,8 @@ services:
     image: ghcr.io/getauthproxy/connector:latest
     restart: unless-stopped
     environment:
-      AUTHPROXY_TUNNEL_TO: http://app:3000
-      AUTHPROXY_TUNNEL_KEY_FILE: /run/secrets/authproxy_tunnel_key
+      AUTHPROXY_CONNECTOR_TO: http://app:3000
+      AUTHPROXY_CONNECTOR_KEY_FILE: /run/secrets/authproxy_tunnel_key
     secrets: [authproxy_tunnel_key]
     depends_on: [app]
 secrets:
@@ -163,10 +163,10 @@ authproxy-connector version | help
 
 | Option | Environment | Meaning |
 |---|---|---|
-| `--to <url>` | `AUTHPROXY_TUNNEL_TO` | The local app: `http(s)://host[:port]`, an origin with no path. The connector only ever connects there |
-| `--host-header rewrite\|preserve` | `AUTHPROXY_HOST_HEADER` | `rewrite` (default): `Host` becomes the target's, and so does `Origin` when it is the site's own (so CSRF checks in Django, Rails or Express pass); the public host is in `X-Forwarded-Host`. `preserve`: keep both public |
-| `--key-env <VAR>` | | Read the connector key from `VAR` instead of `AUTHPROXY_TUNNEL_KEY` |
-| `--key-file <path>` | `AUTHPROXY_TUNNEL_KEY_FILE` | Read the connector key from a file |
+| `--to <url>` | `AUTHPROXY_CONNECTOR_TO` | The local app: `http(s)://host[:port]`, an origin with no path. The connector only ever connects there |
+| `--host-header rewrite\|preserve` | `AUTHPROXY_CONNECTOR_HOST_HEADER` | `rewrite` (default): `Host` becomes the target's, and so does `Origin` when it is the site's own (so CSRF checks in Django, Rails or Express pass); the public host is in `X-Forwarded-Host`. `preserve`: keep both public |
+| `--key-env <VAR>` | | Read the connector key from `VAR` instead of `AUTHPROXY_CONNECTOR_KEY` |
+| `--key-file <path>` | `AUTHPROXY_CONNECTOR_KEY_FILE` | Read the connector key from a file |
 | `--takeover` | | Replace a connector with another identity that holds the site (its admins get an email) |
 | `--local-insecure-tls` | | Don't verify the local target's certificate (a self-signed dev certificate). The relay connection is always verified |
 | `--quiet` | | No access log |
@@ -186,7 +186,7 @@ reserved for AuthProxy. The connector warns once when your app sends one.
 ### Credentials
 
 - **Connector key** (`aptk1_…`): for servers and containers. Created in the dashboard, shown once,
-  revocable in one click. Read from `AUTHPROXY_TUNNEL_KEY`, `--key-env`, or a file. **Never accepted
+  revocable in one click. Read from `AUTHPROXY_CONNECTOR_KEY`, `--key-env`, or a file. **Never accepted
   as an argument**: command lines are visible to every user of the machine.
 - **Login** (`authproxy-connector login`): for laptops. A device-grant sign-in, stored in
   `~/.config/authproxy-connector/credentials.json` (`0600`; `%APPDATA%\authproxy-connector` on

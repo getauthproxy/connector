@@ -35,17 +35,17 @@ USAGE
 
 CREDENTIALS
   Servers and containers: a connector key from the site's Tunnel panel, in
-  AUTHPROXY_TUNNEL_KEY, another variable (--key-env VAR), or a file (--key-file PATH,
-  AUTHPROXY_TUNNEL_KEY_FILE). The key names its site, so <org>/<site> is optional.
+  AUTHPROXY_CONNECTOR_KEY, another variable (--key-env VAR), or a file (--key-file PATH,
+  AUTHPROXY_CONNECTOR_KEY_FILE). The key names its site, so <org>/<site> is optional.
   Keys are never accepted as arguments.
   Laptops: `authproxy-connector login`, then `run <org>/<site>` (a short-lived ticket
   is minted for every connection).
 
 OPTIONS
-  --to <url>              Local target, http(s)://host[:port] (env AUTHPROXY_TUNNEL_TO)
+  --to <url>              Local target, http(s)://host[:port] (env AUTHPROXY_CONNECTOR_TO)
   --host-header <mode>    rewrite (default: Host and a same-site Origin become the
                           target's) | preserve (keep the public host and origin)
-                          (env AUTHPROXY_HOST_HEADER)
+                          (env AUTHPROXY_CONNECTOR_HOST_HEADER)
   --takeover              Replace another connector that holds this site
   --local-insecure-tls    Don't verify the local target's certificate (local leg only)
   --quiet                 No access log
@@ -112,7 +112,7 @@ pub fn parse(argv: &[String]) -> Result<Opts, AppError> {
             "--verbose" | "-v" => o.verbose = true,
             "--key" | "--token" | "--ticket" => {
                 return Err(AppError::Usage(
-                    "Credentials are never accepted as arguments (anyone on this machine can read a command line). Use AUTHPROXY_TUNNEL_KEY, --key-env VAR or --key-file PATH."
+                    "Credentials are never accepted as arguments (anyone on this machine can read a command line). Use AUTHPROXY_CONNECTOR_KEY, --key-env VAR or --key-file PATH."
                         .into(),
                 ))
             }
@@ -144,7 +144,7 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
                 AppError::Usage(_) => exit::USAGE,
                 AppError::Relogin(_) => exit::RELOGIN,
                 AppError::OAuth { .. } => exit::REFUSED,
-                AppError::Generic(_) => exit::ERROR,
+                AppError::Generic(_) | AppError::Transient(_) => exit::ERROR,
             }
         }
     }
@@ -160,7 +160,7 @@ fn dispatch(argv: &[String], deps: &Deps) -> Result<i32, AppError> {
     };
     let cmd = o.positional.first().map(String::as_str);
     match cmd {
-        None if has_key(&o)? => cmd_run(&o, None, &env, &http, deps),
+        None if has_key(&o).unwrap_or(false) => cmd_run(&o, None, &env, &http, deps),
         None | Some("help") => {
             print!("{HELP}");
             Ok(exit::OK)
@@ -202,10 +202,10 @@ fn run_config(o: &Opts, target: Option<Target>) -> Result<RunConfig, AppError> {
             let raw = o
                 .to
                 .clone()
-                .or_else(|| std::env::var("AUTHPROXY_TUNNEL_TO").ok().filter(|s| !s.is_empty()))
+                .or_else(|| std::env::var("AUTHPROXY_CONNECTOR_TO").ok().filter(|s| !s.is_empty()))
                 .ok_or_else(|| {
                     AppError::Usage(
-                        "Where is your app? Pass --to http://localhost:3000 (or set AUTHPROXY_TUNNEL_TO)."
+                        "Where is your app? Pass --to http://localhost:3000 (or set AUTHPROXY_CONNECTOR_TO)."
                             .into(),
                     )
                 })?;
@@ -213,7 +213,7 @@ fn run_config(o: &Opts, target: Option<Target>) -> Result<RunConfig, AppError> {
         }
     };
     let mode = o.host_header.clone().or_else(|| {
-        std::env::var("AUTHPROXY_HOST_HEADER")
+        std::env::var("AUTHPROXY_CONNECTOR_HOST_HEADER")
             .ok()
             .filter(|s| !s.is_empty())
     });
@@ -270,7 +270,7 @@ fn cmd_run(
         None => {
             let site = site.ok_or_else(|| {
                 AppError::Usage(
-                    "Which site? Run `authproxy-connector run <org>/<site>` after `authproxy-connector login`, or set AUTHPROXY_TUNNEL_KEY to a connector key."
+                    "Which site? Run `authproxy-connector run <org>/<site>` after `authproxy-connector login`, or set AUTHPROXY_CONNECTOR_KEY to a connector key."
                         .into(),
                 )
             })?;
@@ -515,8 +515,8 @@ mod tests {
     #[test]
     fn run_config_modes() {
         let _g = crate::testutil::env_lock();
-        std::env::remove_var("AUTHPROXY_TUNNEL_TO");
-        std::env::remove_var("AUTHPROXY_HOST_HEADER");
+        std::env::remove_var("AUTHPROXY_CONNECTOR_TO");
+        std::env::remove_var("AUTHPROXY_CONNECTOR_HOST_HEADER");
         let o = parse(&args("run --to http://localhost:3000")).unwrap();
         let c = run_config(&o, None).unwrap();
         assert_eq!(c.host_mode, HostMode::Rewrite);
@@ -525,12 +525,12 @@ mod tests {
         assert!(run_config(&o, None).is_err());
         let o = parse(&args("run")).unwrap();
         assert!(matches!(run_config(&o, None), Err(AppError::Usage(_))));
-        std::env::set_var("AUTHPROXY_TUNNEL_TO", "http://app:8080");
-        std::env::set_var("AUTHPROXY_HOST_HEADER", "preserve");
+        std::env::set_var("AUTHPROXY_CONNECTOR_TO", "http://app:8080");
+        std::env::set_var("AUTHPROXY_CONNECTOR_HOST_HEADER", "preserve");
         let c = run_config(&o, None).unwrap();
         assert_eq!(c.target.origin(), "http://app:8080");
         assert_eq!(c.host_mode, HostMode::Preserve);
-        std::env::remove_var("AUTHPROXY_TUNNEL_TO");
-        std::env::remove_var("AUTHPROXY_HOST_HEADER");
+        std::env::remove_var("AUTHPROXY_CONNECTOR_TO");
+        std::env::remove_var("AUTHPROXY_CONNECTOR_HOST_HEADER");
     }
 }

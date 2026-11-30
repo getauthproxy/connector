@@ -216,7 +216,9 @@ pub fn split_tls(
     let reader = TlsReader {
         shared: shared.clone(),
         tcp,
-        raw: vec![0u8; 16 * 1024 + 512],
+        raw: vec![0u8; 64 * 1024],
+        start: 0,
+        end: 0,
     };
     let writer = TlsWriter { shared };
     Ok((Box::new(reader), Box::new(writer), closer))
@@ -261,6 +263,9 @@ struct TlsReader {
     shared: Arc<TlsShared>,
     tcp: TcpStream,
     raw: Vec<u8>,
+    /// Ciphertext read from the socket but not yet fed to rustls: `raw[start..end]`.
+    start: usize,
+    end: usize,
 }
 
 impl Read for TlsReader {
@@ -269,32 +274,50 @@ impl Read for TlsReader {
             return Ok(0);
         }
         loop {
-            {
+            let fed_more = {
                 let mut c = self.shared.lock_conn();
                 match c.reader().read(buf) {
                     Ok(n) => return Ok(n), // 0 = close_notify
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(e) => return Err(e),
                 }
+                // rustls decrypts at most 16 KiB of plaintext ahead and leaves the rest of the
+                // records it holds undecrypted: process them before reading more from the socket.
+                let state = c
+                    .process_new_packets()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if state.plaintext_bytes_to_read() > 0 || state.peer_has_closed() {
+                    continue;
+                }
+                if self.start < self.end {
+                    // It also refuses input while that plaintext is unread: feed only now that
+                    // it is empty, then go round to hand back what this produced.
+                    let mut slice = &self.raw[self.start..self.end];
+                    let fed = c.read_tls(&mut slice)?;
+                    if fed == 0 {
+                        return Err(io::Error::other("TLS: input refused"));
+                    }
+                    self.start += fed;
+                    c.process_new_packets()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fed_more {
+                if self.shared.lock_conn().wants_write() {
+                    self.shared.flush_records()?;
+                }
+                continue;
             }
             let n = self.tcp.read(&mut self.raw)?;
             if n == 0 {
                 // TCP EOF without close_notify: callers treat it as the end of the stream.
                 return Ok(0);
             }
-            let wants_write = {
-                let mut c = self.shared.lock_conn();
-                let mut slice = &self.raw[..n];
-                while !slice.is_empty() {
-                    c.read_tls(&mut slice)?;
-                    c.process_new_packets()
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                }
-                c.wants_write()
-            };
-            if wants_write {
-                self.shared.flush_records()?;
-            }
+            self.start = 0;
+            self.end = n;
         }
     }
 }
@@ -315,12 +338,26 @@ impl Write for TlsWriter {
             .write_order
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::with_capacity(buf.len() + 64);
+        let mut out = Vec::with_capacity(buf.len() + 256);
         {
             let mut c = self.shared.lock_conn();
-            c.writer().write_all(buf)?;
-            while c.wants_write() {
-                c.write_tls(&mut out)?;
+            // rustls queues at most 64 KiB of ciphertext and then accepts no more plaintext
+            // (`write` returns 0): encrypt piece by piece, draining the records in between.
+            let mut rest = buf;
+            while !rest.is_empty() {
+                let n = c.writer().write(rest)?;
+                rest = &rest[n..];
+                let mut drained = false;
+                while c.wants_write() {
+                    c.write_tls(&mut out)?;
+                    drained = true;
+                }
+                if n == 0 && !drained {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "TLS: write refused",
+                    ));
+                }
             }
         }
         sock.write_all(&out)
@@ -356,6 +393,131 @@ mod tests {
         closer.close();
     }
 
+    fn test_server_config() -> Arc<rustls::ServerConfig> {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        ensure_crypto_provider();
+        let cert = CertificateDer::from(
+            include_bytes!("../tests/fixtures/test-only-localhost.cert.der").to_vec(),
+        );
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../tests/fixtures/test-only-localhost.key.der").to_vec(),
+        ));
+        Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        )
+    }
+
+    /// A deterministic rustls test server: explicit I/O loops (rustls's `Stream` helpers may
+    /// leave records unwritten), then a graceful close (unread bytes at close make the kernel
+    /// send an RST, which discards data the client hasn't read yet).
+    fn tls_server(
+        l: TcpListener,
+        read_len: usize,
+        reply: Vec<u8>,
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        let cfg = test_server_config();
+        std::thread::spawn(move || {
+            let (mut sock, _) = l.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(cfg).unwrap();
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut sock).is_err() {
+                    return Vec::new();
+                }
+            }
+            let mut got = vec![0u8; read_len];
+            rustls::Stream::new(&mut conn, &mut sock)
+                .read_exact(&mut got)
+                .unwrap();
+            for piece in reply.chunks(8 * 1024) {
+                conn.writer().write_all(piece).unwrap();
+                while conn.wants_write() {
+                    conn.write_tls(&mut sock).unwrap();
+                }
+            }
+            conn.send_close_notify();
+            while conn.wants_write() {
+                conn.write_tls(&mut sock).unwrap();
+            }
+            let _ = sock.shutdown(Shutdown::Write);
+            let mut sink = [0u8; 4096];
+            while sock.read(&mut sink).map(|n| n > 0).unwrap_or(false) {}
+            got
+        })
+    }
+
+    fn test_ca_config() -> Arc<ClientConfig> {
+        ensure_crypto_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                include_bytes!("../tests/fixtures/test-only-ca.cert.der").to_vec(),
+            ))
+            .unwrap();
+        Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }
+
+    /// 256 KiB each way in single writes: one TCP read holds several TLS records (rustls keeps at
+    /// most 16 KiB of plaintext) and one write exceeds its 64 KiB ciphertext queue. Both used to
+    /// fail.
+    #[test]
+    fn tls_split_moves_large_writes_both_ways() {
+        let big: Vec<u8> = (0..256 * 1024).map(|i| (i * 7 % 251) as u8).collect();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = tls_server(l, big.len(), big.clone());
+        let tcp = connect_tcp("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (mut r, mut w, closer) = split_tls(tcp, "localhost", test_ca_config()).ok().unwrap();
+        w.write_all(&big).unwrap();
+        let mut back = Vec::new();
+        r.read_to_end(&mut back).unwrap();
+        assert!(
+            back == big,
+            "client received {} bytes, corrupted or short",
+            back.len()
+        );
+        // Drop every handle: the server waits for our close (shutdown() alone can fail with
+        // ENOTCONN on macOS once the peer has closed its side).
+        drop((r, w, closer));
+        assert!(srv.join().unwrap() == big, "server received corrupted data");
+    }
+
+    #[test]
+    fn tls_split_verifies_unless_insecure_local() {
+        // The Mozilla roots don't include a test CA.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = tls_server(l, 0, Vec::new());
+        let tcp = connect_tcp("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        assert!(matches!(
+            split_tls(tcp, "localhost", verified_config(true)),
+            Err(ConnectError::Tls(_))
+        ));
+        let _ = srv.join();
+        // `--local-insecure-tls` accepts it.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = tls_server(l, 0, b"ok".to_vec());
+        let tcp = connect_tcp("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (mut r, _w, c) = split_tls(tcp, "localhost", insecure_local_config())
+            .ok()
+            .unwrap();
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"ok");
+        drop((r, _w, c));
+        srv.join().unwrap();
+    }
+
     #[test]
     fn connect_refused_is_a_connect_error() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -363,6 +525,8 @@ mod tests {
         drop(l);
         match connect_tcp("127.0.0.1", port, Duration::from_secs(2)) {
             Err(ConnectError::Connect(_)) => {}
+            // Windows retries a refused SYN and reports the timeout instead.
+            Err(ConnectError::Timeout) if cfg!(windows) => {}
             other => panic!("expected a connect error, got {:?}", other.map(|_| ())),
         }
     }

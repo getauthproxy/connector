@@ -198,6 +198,7 @@ pub enum BodyKind {
 pub fn body_kind(head: &ResponseHead, request_method: &str) -> Result<BodyKind, ReadError> {
     if request_method.eq_ignore_ascii_case("HEAD")
         || head.status == 204
+        || head.status == 205
         || head.status == 304
         || head.status < 200
     {
@@ -607,6 +608,8 @@ mod tests {
         assert_eq!(body_kind(&h, "GET").unwrap(), BodyKind::Empty);
         let h = parse_head(b"HTTP/1.1 200 OK\r\nContent-Length: 5").unwrap();
         assert_eq!(body_kind(&h, "HEAD").unwrap(), BodyKind::Empty);
+        let h = parse_head(b"HTTP/1.1 205 Reset Content").unwrap();
+        assert_eq!(body_kind(&h, "POST").unwrap(), BodyKind::Empty);
     }
 
     #[test]
