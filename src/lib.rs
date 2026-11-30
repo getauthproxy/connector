@@ -1,0 +1,49 @@
+//! The AuthProxy Tunnel connector (`authproxy-connector`).
+//!
+//! It holds one outbound WebSocket to AuthProxy's relay and serves each request the relay opens
+//! from a local app over HTTP/1.1, so the app needs no public URL (ADR-040). Everything is
+//! hand-written on the standard library except TLS and crypto (rustls + ring, with Mozilla's CA
+//! roots compiled in) and signal handling (ctrlc). See `README.md`.
+//!
+//! | Module | Role |
+//! |---|---|
+//! | [`protocol`] | `authproxy-tunnel.v1`: frames, heads, flow control (sans-IO), shared vectors |
+//! | [`ws`] | RFC 6455 client |
+//! | [`net`] | TCP/TLS streams a reader and a writer thread share |
+//! | [`tunnel`] | one relay connection: the session thread and the stream workers |
+//! | [`http1`] | the local leg: HTTP/1.1 to the `--to` target |
+//! | [`supervisor`] | reconnects, back-off, close codes |
+//! | [`api`] | credentials, connect tickets, the `<port>` shortcut |
+//! | [`cli`] | the command line |
+
+pub mod api;
+pub mod cli;
+pub mod config;
+pub mod error;
+pub mod http1;
+pub mod httpcore;
+pub mod json;
+pub mod log;
+pub mod net;
+pub mod oauth;
+pub mod protocol;
+pub mod session;
+pub mod store;
+pub mod supervisor;
+pub mod tls;
+pub mod tunnel;
+pub mod urlenc;
+pub mod ws;
+
+#[cfg(test)]
+pub mod testutil;
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Wall-clock milliseconds since the Unix epoch.
+pub fn clock_now_ms() -> i128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i128)
+        .unwrap_or(0)
+}

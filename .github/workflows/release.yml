@@ -1,0 +1,127 @@
+# Fully automatic releases with release-plz (https://release-plz.dev), on every push to main:
+#
+# 1. `release-pr` opens or updates the release PR: the next version (from the Conventional Commit
+#    titles since the last tag) in Cargo.toml / Cargo.lock, and the CHANGELOG.md entry.
+# 2. Merging that PR makes `release` tag vX.Y.Z and create a *draft* GitHub release with the
+#    changelog. In the same run, `build` builds the binaries from the tag and `publish` attaches
+#    them with SHA256SUMS and the installers, attests build provenance, and publishes the release.
+# 3. `docker` (docker.yml) then builds ghcr.io/getauthproxy/connector from those same binaries,
+#    tags it X.Y.Z / X.Y / X / latest, signs and attests it, and adds the digest to the notes.
+#
+# Tags pushed with the default GITHUB_TOKEN don't start other workflows, which is why the build
+# chains off release-plz's outputs here instead of an `on: release` workflow.
+# Both release-plz jobs run only once the repository is public (attestations need it on GitHub
+# Free, and a release PR merged earlier would never be released).
+name: Release
+
+on:
+  push:
+    branches: [main]
+  # Re-run by hand, e.g. right after the repository goes public, to open the first release PR.
+  workflow_dispatch:
+
+# No workflow-level concurrency: a queued run could be cancelled by a later push, and the
+# release-PR merge it carried would never be released (release_always = false).
+permissions: {}
+
+jobs:
+  release:
+    name: release-plz release
+    if: github.repository_owner == 'getauthproxy' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # push the tag, create the draft release
+      pull-requests: read # recognise the release PR's merge commit
+    outputs:
+      released: ${{ steps.release-plz.outputs.releases_created }}
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - id: release-plz
+        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        with:
+          command: release
+          version: 0.4.3
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - id: tag
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: |
+          tag="$(printf '%s' "${RELEASES:-[]}" | jq -r '.[0].tag // empty')"
+          echo "released tag: ${tag:-none}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: release
+    if: needs.release.outputs.released == 'true' && needs.release.outputs.tag != ''
+    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@844c124d2ec09605d3882b795877f7e6c3b89e10 # v1.0.1
+    with:
+      bin: authproxy-connector
+      ref: ${{ needs.release.outputs.tag }}
+    permissions:
+      contents: read
+
+  publish:
+    needs: [release, build]
+    uses: getauthproxy/.github/.github/workflows/rust-release-publish.yml@844c124d2ec09605d3882b795877f7e6c3b89e10 # v1.0.1
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
+  docker:
+    needs: [release, publish]
+    uses: ./.github/workflows/docker.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
+  release-pr:
+    name: release-plz PR
+    if: github.repository_owner == 'getauthproxy' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # push the release branch
+      pull-requests: write # open and update the release PR
+    concurrency:
+      group: release-plz-pr-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      # Optional: a GitHub App token, so CI runs on the release PR (PRs opened with the default
+      # GITHUB_TOKEN start no workflows). Set the RELEASE_APP_ID variable and RELEASE_APP_KEY secret.
+      - id: app-token
+        if: vars.RELEASE_APP_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        with:
+          command: release-pr
+          version: 0.4.3
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}

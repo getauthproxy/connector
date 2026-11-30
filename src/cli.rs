@@ -1,0 +1,536 @@
+//! Command line: `run`, `<port>`, `login`, `logout`, `version`, `help`.
+//!
+//! One binary for every tunnel use (ADR-040 §7.2, as amended 2026-11-30): always-on servers and
+//! containers with a connector key, and laptops with a device-grant login. The control-plane CLI
+//! (`authproxy`) is a separate project and knows nothing about tunnels.
+
+use crate::api;
+use crate::config::{self, EnvConfig};
+use crate::error::AppError;
+use crate::http1::Target;
+use crate::httpcore::Http;
+use crate::log;
+use crate::oauth::{self, PollHooks};
+use crate::protocol::sanitize_terminal_text;
+use crate::session;
+use crate::store::{self, Credentials};
+use crate::supervisor::{exit, Credential, Supervisor};
+use crate::tunnel::{Control, HostMode, RunConfig};
+use std::sync::Arc;
+
+/// Scopes for the interactive login: minting connect tickets and creating sites (`<port>`).
+const LOGIN_SCOPE: &str = "dashboard:read dashboard:write offline_access";
+const MAX_STREAMS_CAP: u32 = 64;
+
+pub const HELP: &str = "\
+authproxy-connector: serve a local app behind AuthProxy over an outbound tunnel.
+
+USAGE
+  authproxy-connector run [<org>/<site>] --to <url>   Connect a site's tunnel
+  authproxy-connector <port>                          Tunnel http://localhost:<port> through a site
+                                                      named after this directory (created if needed)
+  authproxy-connector login                           Sign in with your browser (interactive use)
+  authproxy-connector logout                          Forget the saved login
+  authproxy-connector version | help
+
+CREDENTIALS
+  Servers and containers: a connector key from the site's Tunnel panel, in
+  AUTHPROXY_TUNNEL_KEY, another variable (--key-env VAR), or a file (--key-file PATH,
+  AUTHPROXY_TUNNEL_KEY_FILE). The key names its site, so <org>/<site> is optional.
+  Keys are never accepted as arguments.
+  Laptops: `authproxy-connector login`, then `run <org>/<site>` (a short-lived ticket
+  is minted for every connection).
+
+OPTIONS
+  --to <url>              Local target, http(s)://host[:port] (env AUTHPROXY_TUNNEL_TO)
+  --host-header <mode>    rewrite (default: Host and a same-site Origin become the
+                          target's) | preserve (keep the public host and origin)
+                          (env AUTHPROXY_HOST_HEADER)
+  --takeover              Replace another connector that holds this site
+  --local-insecure-tls    Don't verify the local target's certificate (local leg only)
+  --quiet                 No access log
+  --org <org>             The organization for `<port>` (when you belong to several)
+  --name <name>           The site name for `<port>` (default: this directory's name)
+  --staging               Use AuthProxy's staging environment (env AUTHPROXY_ENV=staging)
+
+EXIT CODES
+  0 stopped  1 error  2 usage  3 credential or site refused  4 log in again
+  5 another connector holds the site  6 upgrade the connector
+
+Docs: https://authproxy.app/docs/tunnel
+";
+
+/// Parsed flags.
+#[derive(Default, Debug)]
+pub struct Opts {
+    pub positional: Vec<String>,
+    pub to: Option<String>,
+    pub host_header: Option<String>,
+    pub takeover: bool,
+    pub key_env: Option<String>,
+    pub key_file: Option<String>,
+    pub local_insecure_tls: bool,
+    pub quiet: bool,
+    pub staging: bool,
+    pub org: Option<String>,
+    pub name: Option<String>,
+    pub verbose: bool,
+}
+
+pub fn parse(argv: &[String]) -> Result<Opts, AppError> {
+    let mut o = Opts::default();
+    let mut i = 0;
+    let value = |i: &mut usize, flag: &str| -> Result<String, AppError> {
+        *i += 1;
+        argv.get(*i)
+            .cloned()
+            .ok_or_else(|| AppError::Usage(format!("{flag} needs a value")))
+    };
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (a, None),
+        };
+        let take = |i: &mut usize| -> Result<String, AppError> {
+            match &inline {
+                Some(v) => Ok(v.clone()),
+                None => value(i, flag),
+            }
+        };
+        match flag {
+            "--to" => o.to = Some(take(&mut i)?),
+            "--host-header" => o.host_header = Some(take(&mut i)?),
+            "--key-env" => o.key_env = Some(take(&mut i)?),
+            "--key-file" => o.key_file = Some(take(&mut i)?),
+            "--org" => o.org = Some(take(&mut i)?),
+            "--name" => o.name = Some(take(&mut i)?),
+            "--takeover" => o.takeover = true,
+            "--local-insecure-tls" => o.local_insecure_tls = true,
+            "--quiet" | "-q" => o.quiet = true,
+            "--staging" => o.staging = true,
+            "--verbose" | "-v" => o.verbose = true,
+            "--key" | "--token" | "--ticket" => {
+                return Err(AppError::Usage(
+                    "Credentials are never accepted as arguments (anyone on this machine can read a command line). Use AUTHPROXY_TUNNEL_KEY, --key-env VAR or --key-file PATH."
+                        .into(),
+                ))
+            }
+            "--help" | "-h" => o.positional.insert(0, "help".into()),
+            "--version" | "-V" => o.positional.insert(0, "version".into()),
+            f if f.starts_with('-') && f.len() > 1 => {
+                return Err(AppError::Usage(format!("Unknown option {f}. See `authproxy-connector help`.")))
+            }
+            _ => o.positional.push(a.to_string()),
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+pub struct Deps<'a> {
+    pub transport: &'a crate::httpcore::TransportFn<'a>,
+    pub sleep: &'a dyn Fn(u64),
+    pub now_ms: &'a dyn Fn() -> i128,
+    pub ctl: Arc<Control>,
+}
+
+pub fn run(argv: &[String], deps: &Deps) -> i32 {
+    match dispatch(argv, deps) {
+        Ok(code) => code,
+        Err(e) => {
+            log::error(&e.to_string());
+            match e {
+                AppError::Usage(_) => exit::USAGE,
+                AppError::Relogin(_) => exit::RELOGIN,
+                AppError::OAuth { .. } => exit::REFUSED,
+                AppError::Generic(_) => exit::ERROR,
+            }
+        }
+    }
+}
+
+fn dispatch(argv: &[String], deps: &Deps) -> Result<i32, AppError> {
+    let o = parse(argv)?;
+    log::set_quiet(o.quiet);
+    let env = config::resolve_env(o.staging)?;
+    let http = Http {
+        transport: deps.transport,
+        verbose: o.verbose,
+    };
+    let cmd = o.positional.first().map(String::as_str);
+    match cmd {
+        None if has_key(&o)? => cmd_run(&o, None, &env, &http, deps),
+        None | Some("help") => {
+            print!("{HELP}");
+            Ok(exit::OK)
+        }
+        Some("version") => {
+            println!(
+                "authproxy-connector {} ({})",
+                config::cli_version(),
+                config::platform()
+            );
+            Ok(exit::OK)
+        }
+        Some("login") => cmd_login(&env, &http, deps),
+        Some("logout") => cmd_logout(&env, &http),
+        Some("run") => cmd_run(
+            &o,
+            o.positional.get(1).map(String::as_str),
+            &env,
+            &http,
+            deps,
+        ),
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => cmd_port(&o, p, &env, &http, deps),
+        Some(other) => Err(AppError::Usage(format!(
+            "Unknown command {:?}. See `authproxy-connector help`.",
+            sanitize_terminal_text(other)
+        ))),
+    }
+}
+
+fn has_key(o: &Opts) -> Result<bool, AppError> {
+    let env_name = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
+    Ok(api::load_key(o.key_file.as_deref(), env_name)?.is_some())
+}
+
+fn run_config(o: &Opts, target: Option<Target>) -> Result<RunConfig, AppError> {
+    let target = match target {
+        Some(t) => t,
+        None => {
+            let raw = o
+                .to
+                .clone()
+                .or_else(|| std::env::var("AUTHPROXY_TUNNEL_TO").ok().filter(|s| !s.is_empty()))
+                .ok_or_else(|| {
+                    AppError::Usage(
+                        "Where is your app? Pass --to http://localhost:3000 (or set AUTHPROXY_TUNNEL_TO)."
+                            .into(),
+                    )
+                })?;
+            Target::parse(&raw).map_err(AppError::Usage)?
+        }
+    };
+    let mode = o.host_header.clone().or_else(|| {
+        std::env::var("AUTHPROXY_HOST_HEADER")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    let host_mode = match mode.as_deref() {
+        None | Some("rewrite") => HostMode::Rewrite,
+        Some("preserve") => HostMode::Preserve,
+        Some(other) => {
+            return Err(AppError::Usage(format!(
+                "--host-header must be rewrite or preserve, not {:?}",
+                sanitize_terminal_text(other)
+            )))
+        }
+    };
+    if o.local_insecure_tls && !target.tls {
+        log::warn("--local-insecure-tls has no effect on an http:// target.");
+    }
+    Ok(RunConfig {
+        target,
+        host_mode,
+        local_insecure_tls: o.local_insecure_tls,
+        access_log: !o.quiet,
+        max_streams: MAX_STREAMS_CAP,
+    })
+}
+
+fn split_site(s: &str) -> Result<(String, String), AppError> {
+    match s.split_once('/') {
+        Some((org, site)) if !org.is_empty() && !site.is_empty() && !site.contains('/') => {
+            Ok((org.to_string(), site.to_string()))
+        }
+        _ => Err(AppError::Usage(format!(
+            "Expected <org>/<site>, got {:?}",
+            sanitize_terminal_text(s)
+        ))),
+    }
+}
+
+fn cmd_run(
+    o: &Opts,
+    site: Option<&str>,
+    env: &EnvConfig,
+    http: &Http,
+    deps: &Deps,
+) -> Result<i32, AppError> {
+    let cfg = Arc::new(run_config(o, None)?);
+    let key_env = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
+    let credential = match api::load_key(o.key_file.as_deref(), key_env)? {
+        Some(key) => {
+            if site.is_some() {
+                log::info("Using the connector key; it names its own site.");
+            }
+            Credential::Key(key)
+        }
+        None => {
+            let site = site.ok_or_else(|| {
+                AppError::Usage(
+                    "Which site? Run `authproxy-connector run <org>/<site>` after `authproxy-connector login`, or set AUTHPROXY_TUNNEL_KEY to a connector key."
+                        .into(),
+                )
+            })?;
+            let (org, site) = split_site(site)?;
+            // Fail fast on a missing login, before the first connect.
+            session::get_valid_credentials(http, env, (deps.now_ms)())?;
+            Credential::Ticket { org, site }
+        }
+    };
+    Ok(supervise(env, credential, o.takeover, cfg, http, deps))
+}
+
+fn supervise(
+    env: &EnvConfig,
+    credential: Credential,
+    takeover: bool,
+    cfg: Arc<RunConfig>,
+    http: &Http,
+    deps: &Deps,
+) -> i32 {
+    Supervisor {
+        env: env.clone(),
+        credential,
+        takeover,
+        cfg,
+        ctl: deps.ctl.clone(),
+        http,
+        now_ms: deps.now_ms,
+    }
+    .run()
+}
+
+/// `authproxy-connector 3000`: the site named after this directory, created as a tunnel site if
+/// it doesn't exist, then `run` to http://localhost:3000.
+fn cmd_port(
+    o: &Opts,
+    port: &str,
+    env: &EnvConfig,
+    http: &Http,
+    deps: &Deps,
+) -> Result<i32, AppError> {
+    let target = Target::parse(port).map_err(AppError::Usage)?;
+    let cfg = Arc::new(run_config(o, Some(target.clone()))?);
+    if has_key(o)? {
+        let key_env = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
+        let key = api::load_key(o.key_file.as_deref(), key_env)?.unwrap_or_default();
+        return Ok(supervise(
+            env,
+            Credential::Key(key),
+            o.takeover,
+            cfg,
+            http,
+            deps,
+        ));
+    }
+    let creds = session::get_valid_credentials(http, env, (deps.now_ms)())?;
+    let org = match &o.org {
+        Some(org) => org.clone(),
+        None => {
+            let orgs = api::list_orgs(http, env, &creds.access_token)?;
+            match orgs.as_slice() {
+                [(slug, _)] => slug.clone(),
+                [] => return Err(AppError::Generic(
+                    "You don't belong to any organization yet. Create one in the dashboard first."
+                        .into(),
+                )),
+                many => {
+                    let names: Vec<String> = many
+                        .iter()
+                        .map(|(s, _)| sanitize_terminal_text(s))
+                        .collect();
+                    return Err(AppError::Usage(format!(
+                        "You belong to several organizations; pick one with --org ({}).",
+                        names.join(", ")
+                    )));
+                }
+            }
+        }
+    };
+    let name = match &o.name {
+        Some(n) => n.clone(),
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "local-app".into()),
+    };
+    let (slug, created) = api::ensure_tunnel_site(
+        http,
+        env,
+        &creds.access_token,
+        &org,
+        &name,
+        &target.origin(),
+    )?;
+    if created {
+        log::info(&format!(
+            "Created the tunnel site {}/{}.",
+            sanitize_terminal_text(&org),
+            sanitize_terminal_text(&slug)
+        ));
+    } else {
+        log::info(&format!(
+            "Using the site {}/{}.",
+            sanitize_terminal_text(&org),
+            sanitize_terminal_text(&slug)
+        ));
+    }
+    Ok(supervise(
+        env,
+        Credential::Ticket { org, site: slug },
+        o.takeover,
+        cfg,
+        http,
+        deps,
+    ))
+}
+
+fn cmd_login(env: &EnvConfig, http: &Http, deps: &Deps) -> Result<i32, AppError> {
+    let existing = store::load_credentials(&env.name);
+    let mut client_id = match existing.as_ref().map(|c| c.client_id.clone()) {
+        Some(id) => id,
+        None => oauth::register_device_client(http, env)?.client_id,
+    };
+    let device = oauth::request_device_authorization(http, env, &client_id, LOGIN_SCOPE)?;
+    println!();
+    println!("To sign in, open this URL in your browser and enter the code:");
+    println!();
+    println!("    {}", sanitize_terminal_text(&device.verification_uri));
+    println!();
+    println!("    Code: {}", sanitize_terminal_text(&device.user_code));
+    if let Some(complete) = &device.verification_uri_complete {
+        println!();
+        println!("  Or open directly: {}", sanitize_terminal_text(complete));
+    }
+    println!();
+    eprintln!("Waiting for approval…");
+    let tick = || eprintln!("  …still waiting");
+    let hooks = PollHooks {
+        sleep: deps.sleep,
+        now_ms: deps.now_ms,
+        on_tick: &tick,
+    };
+    let token = match oauth::poll_for_token(http, env, &client_id, &device, &hooks) {
+        Ok(t) => t,
+        Err(e) if e.oauth_code() == Some("invalid_grant") => {
+            let client = oauth::register_device_client(http, env)?;
+            let fresh =
+                oauth::request_device_authorization(http, env, &client.client_id, LOGIN_SCOPE)?;
+            println!(
+                "Code: {} at {}",
+                sanitize_terminal_text(&fresh.user_code),
+                sanitize_terminal_text(&fresh.verification_uri)
+            );
+            let t = oauth::poll_for_token(http, env, &client.client_id, &fresh, &hooks)?;
+            client_id = client.client_id;
+            t
+        }
+        Err(e) => return Err(e),
+    };
+    let creds = Credentials {
+        client_id,
+        access_token: token.access_token,
+        refresh_token: token.refresh_token,
+        scope: if token.scope.is_empty() {
+            LOGIN_SCOPE.into()
+        } else {
+            token.scope
+        },
+        expires_at: ((deps.now_ms)() + (token.expires_in as i128) * 1000) as i64,
+        resource: env.resource.clone(),
+        as_base: env.as_base.clone(),
+        api_base: env.api_base.clone(),
+    };
+    store::save_credentials(&env.name, &creds).map_err(AppError::from)?;
+    println!();
+    println!("Logged in to {} ({}).", env.name.as_str(), env.api_base);
+    if creds.refresh_token.is_none() {
+        eprintln!("Note: no refresh token was issued; log in again when the session expires.");
+    }
+    Ok(exit::OK)
+}
+
+fn cmd_logout(env: &EnvConfig, http: &Http) -> Result<i32, AppError> {
+    let Some(creds) = store::clear_credentials(&env.name).map_err(AppError::from)? else {
+        println!("Not logged in to {}.", env.name.as_str());
+        return Ok(exit::OK);
+    };
+    if let Some(rt) = &creds.refresh_token {
+        oauth::revoke_token(http, env, &creds.client_id, rt);
+    }
+    oauth::revoke_token(http, env, &creds.client_id, &creds.access_token);
+    println!("Logged out of {}.", env.name.as_str());
+    Ok(exit::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn parses_run_flags() {
+        let o = parse(&args(
+            "run acme/app --to=http://localhost:3000 --host-header preserve --takeover -q",
+        ))
+        .unwrap();
+        assert_eq!(o.positional, vec!["run", "acme/app"]);
+        assert_eq!(o.to.as_deref(), Some("http://localhost:3000"));
+        assert_eq!(o.host_header.as_deref(), Some("preserve"));
+        assert!(o.takeover && o.quiet);
+    }
+
+    #[test]
+    fn refuses_credentials_in_argv() {
+        for a in [
+            "--key aptk1_x",
+            "--key=aptk1_x",
+            "--token x",
+            "--ticket=apt1.x",
+        ] {
+            assert!(matches!(parse(&args(a)), Err(AppError::Usage(m)) if m.contains("never")));
+        }
+        assert!(parse(&args("--bogus")).is_err());
+        assert!(parse(&args("run --to")).is_err());
+    }
+
+    #[test]
+    fn site_specs() {
+        assert_eq!(
+            split_site("acme/app").unwrap(),
+            ("acme".into(), "app".into())
+        );
+        assert!(split_site("acme").is_err());
+        assert!(split_site("a/b/c").is_err());
+        assert!(split_site("/b").is_err());
+    }
+
+    #[test]
+    fn run_config_modes() {
+        let _g = crate::testutil::env_lock();
+        std::env::remove_var("AUTHPROXY_TUNNEL_TO");
+        std::env::remove_var("AUTHPROXY_HOST_HEADER");
+        let o = parse(&args("run --to http://localhost:3000")).unwrap();
+        let c = run_config(&o, None).unwrap();
+        assert_eq!(c.host_mode, HostMode::Rewrite);
+        assert_eq!(c.target.origin(), "http://localhost:3000");
+        let o = parse(&args("run --to http://x --host-header sideways")).unwrap();
+        assert!(run_config(&o, None).is_err());
+        let o = parse(&args("run")).unwrap();
+        assert!(matches!(run_config(&o, None), Err(AppError::Usage(_))));
+        std::env::set_var("AUTHPROXY_TUNNEL_TO", "http://app:8080");
+        std::env::set_var("AUTHPROXY_HOST_HEADER", "preserve");
+        let c = run_config(&o, None).unwrap();
+        assert_eq!(c.target.origin(), "http://app:8080");
+        assert_eq!(c.host_mode, HostMode::Preserve);
+        std::env::remove_var("AUTHPROXY_TUNNEL_TO");
+        std::env::remove_var("AUTHPROXY_HOST_HEADER");
+    }
+}

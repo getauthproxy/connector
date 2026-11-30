@@ -1,0 +1,245 @@
+# authproxy-connector
+
+[![CI](https://github.com/getauthproxy/connector/actions/workflows/ci.yml/badge.svg)](https://github.com/getauthproxy/connector/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/getauthproxy/connector/badge)](https://scorecard.dev/viewer/?uri=github.com/getauthproxy/connector)
+
+The connector for **AuthProxy Tunnel**. [AuthProxy](https://authproxy.app) is an edge
+authentication proxy: it adds Google, GitHub, Microsoft or OIDC sign-in in front of any backend,
+MCP server or API, without changing the backend's code. With a tunnel, that backend can run on
+your laptop, a home server, a LAN box or a container network with no public URL and no inbound
+port.
+
+`authproxy-connector` runs next to your app. It opens one outbound WebSocket to AuthProxy's relay
+and serves each signed-in request the relay sends it from your app over HTTP/1.1. Unauthenticated
+traffic is refused at AuthProxy's edge and never reaches the connector.
+
+```
+browser ──https──▶ AuthProxy (sign-in, access rules) ──relay──▶ authproxy-connector ──http──▶ your app
+                                               (outbound WebSocket, opened by the connector)
+```
+
+Product documentation: **<https://authproxy.app/docs/tunnel>**.
+
+## Quick start
+
+On a laptop, with your browser at hand:
+
+```bash
+authproxy-connector login                                  # once: device-grant sign-in
+authproxy-connector run acme/my-app --to http://localhost:3000
+```
+
+```
+12:04:31 ✓ https://my-app-x7k.on.authproxy.app → http://localhost:3000
+12:04:31   Press Ctrl-C to stop.
+12:04:40 GET /dashboard → 200 · 18 ms · 4.2 kB
+```
+
+Or let it create the site, named after the current directory:
+
+```bash
+authproxy-connector 3000
+```
+
+On a server or in a container, with a **connector key** (create one in the site's Tunnel panel):
+
+```bash
+export AUTHPROXY_TUNNEL_KEY=aptk1_…      # never on the command line
+authproxy-connector run --to http://localhost:3000
+```
+
+The key names its site, so no `<org>/<site>` is needed. The connector reconnects by itself after
+network loss, sleep, or a relay restart, and stops cleanly on Ctrl-C or SIGTERM.
+
+## Install
+
+### Installer script
+
+Linux and macOS:
+
+```bash
+curl -fsSL https://github.com/getauthproxy/connector/releases/latest/download/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://github.com/getauthproxy/connector/releases/latest/download/install.ps1 | iex
+```
+
+Both download the archive for your platform from the latest release, check it against
+`SHA256SUMS`, and install `authproxy-connector` into `~/.local/bin` (Windows:
+`%LOCALAPPDATA%\Programs\authproxy-connector\bin`, added to your user `PATH`). Set
+`AUTHPROXY_CONNECTOR_VERSION` to pin a version and `AUTHPROXY_CONNECTOR_INSTALL_DIR` to change the
+directory. Read the script first if you prefer: [`install.sh`](install.sh) /
+[`install.ps1`](install.ps1).
+
+### Release archives
+
+Each [release](https://github.com/getauthproxy/connector/releases) has an archive per platform, a
+`SHA256SUMS` file, and a signed build-provenance attestation for every file.
+
+| Platform | Archive |
+|----------|---------|
+| Linux x86_64 (static, musl) | `authproxy-connector-x86_64-unknown-linux-musl.tar.gz` |
+| Linux arm64 (static, musl) | `authproxy-connector-aarch64-unknown-linux-musl.tar.gz` |
+| macOS Apple silicon | `authproxy-connector-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `authproxy-connector-x86_64-apple-darwin.tar.gz` |
+| Windows x86_64 | `authproxy-connector-x86_64-pc-windows-msvc.zip` |
+
+```bash
+TARGET=x86_64-unknown-linux-musl
+BASE=https://github.com/getauthproxy/connector/releases/latest/download
+curl -fsSLO "$BASE/authproxy-connector-$TARGET.tar.gz"
+curl -fsSLO "$BASE/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify "authproxy-connector-$TARGET.tar.gz" --repo getauthproxy/connector   # optional
+tar -xzf "authproxy-connector-$TARGET.tar.gz"
+```
+
+The Linux binaries are fully static: no libc, no OpenSSL, no CA bundle (Mozilla's roots are
+compiled in).
+
+### Container image
+
+`ghcr.io/getauthproxy/connector`, for linux/amd64 and linux/arm64. It is `FROM scratch` with only
+the static binary, runs as an unprivileged user (65532), and is signed with cosign (keyless), with
+SBOM and SLSA provenance attestations. Tags: `X.Y.Z`, `X.Y`, `X`, `latest` for releases, and
+`edge` for the latest `main`. Each release's notes give the image digest.
+
+```bash
+docker run -d --name authproxy-connector --restart unless-stopped \
+  -e AUTHPROXY_TUNNEL_KEY \
+  -e AUTHPROXY_TUNNEL_TO=http://host.docker.internal:3000 \
+  ghcr.io/getauthproxy/connector:latest
+```
+
+With Docker Compose, next to the app it serves (the key from a file, as a Compose secret):
+
+```yaml
+services:
+  app:
+    image: ghcr.io/example/my-app
+    # no ports: — nothing is published
+  authproxy-connector:
+    image: ghcr.io/getauthproxy/connector:latest
+    restart: unless-stopped
+    environment:
+      AUTHPROXY_TUNNEL_TO: http://app:3000
+      AUTHPROXY_TUNNEL_KEY_FILE: /run/secrets/authproxy_tunnel_key
+    secrets: [authproxy_tunnel_key]
+    depends_on: [app]
+secrets:
+  authproxy_tunnel_key:
+    file: ./authproxy-tunnel-key.txt   # chmod 600
+```
+
+Verify an image before you run it:
+
+```bash
+cosign verify ghcr.io/getauthproxy/connector:latest \
+  --certificate-identity-regexp '^https://github.com/getauthproxy/connector/\.github/workflows/docker\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+### From source
+
+```bash
+cargo install --locked --git https://github.com/getauthproxy/connector
+```
+
+Rust 1.85 or newer. Not published on crates.io.
+
+## Usage
+
+```
+authproxy-connector run [<org>/<site>] --to <url>   Connect a site's tunnel
+authproxy-connector <port>                          Tunnel http://localhost:<port> through a site
+                                                    named after this directory (created if needed)
+authproxy-connector login                           Sign in with your browser (interactive use)
+authproxy-connector logout                          Forget the saved login
+authproxy-connector version | help
+```
+
+| Option | Environment | Meaning |
+|---|---|---|
+| `--to <url>` | `AUTHPROXY_TUNNEL_TO` | The local app: `http(s)://host[:port]`, an origin with no path. The connector only ever connects there |
+| `--host-header rewrite\|preserve` | `AUTHPROXY_HOST_HEADER` | `rewrite` (default): `Host` becomes the target's, and so does `Origin` when it is the site's own (so CSRF checks in Django, Rails or Express pass); the public host is in `X-Forwarded-Host`. `preserve`: keep both public |
+| `--key-env <VAR>` | | Read the connector key from `VAR` instead of `AUTHPROXY_TUNNEL_KEY` |
+| `--key-file <path>` | `AUTHPROXY_TUNNEL_KEY_FILE` | Read the connector key from a file |
+| `--takeover` | | Replace a connector with another identity that holds the site (its admins get an email) |
+| `--local-insecure-tls` | | Don't verify the local target's certificate (a self-signed dev certificate). The relay connection is always verified |
+| `--quiet` | | No access log |
+| `--org <org>`, `--name <name>` | | For `<port>`: the organization (if you belong to several) and the site name |
+| `--staging` | `AUTHPROXY_ENV=staging` | AuthProxy's staging environment |
+
+Every request reaches your app with `X-Forwarded-Host` (the public host), `X-Forwarded-Proto:
+https`, `X-Forwarded-For`, and AuthProxy's identity headers. The connector speaks HTTP/1.1 to the
+app, one connection per request, and streams both ways: server-sent events, MCP Streamable HTTP and
+NDJSON arrive as your app writes them.
+
+**Cookies:** AuthProxy drops `Set-Cookie` headers that have a `Domain` attribute or use a name
+reserved for AuthProxy. The connector warns once when your app sends one.
+
+**Quota notices:** when the site nears its monthly tunnel quotas, the connector prints a warning.
+
+### Credentials
+
+- **Connector key** (`aptk1_…`): for servers and containers. Created in the dashboard, shown once,
+  revocable in one click. Read from `AUTHPROXY_TUNNEL_KEY`, `--key-env`, or a file. **Never accepted
+  as an argument**: command lines are visible to every user of the machine.
+- **Login** (`authproxy-connector login`): for laptops. A device-grant sign-in, stored in
+  `~/.config/authproxy-connector/credentials.json` (`0600`; `%APPDATA%\authproxy-connector` on
+  Windows; `AUTHPROXY_CONNECTOR_CONFIG_DIR` overrides). Each connection uses a fresh 60-second,
+  single-use ticket minted with it. Your role needs `sites:edit` on the site.
+
+One connector serves a site at a time. A restart of the same connector (same key or same login)
+takes over at once; a different one is refused unless you pass `--takeover`.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Stopped (Ctrl-C, SIGTERM, or the relay ended the tunnel normally) |
+| 1 | Error |
+| 2 | Usage error |
+| 3 | Credential refused or revoked, or the site can't take a tunnel (disabled, deleted, plan limit) |
+| 4 | Log in again (`authproxy-connector login`) |
+| 5 | Another connector holds the site (`--takeover`), or a newer one replaced this one |
+| 6 | This version is no longer supported: upgrade |
+
+Everything else is retried: network loss, relay restarts (reconnect at once), and rate limits
+(back-off from 0.5 s to 30 s, with jitter).
+
+## How it works
+
+The wire protocol is `authproxy-tunnel.v1`: binary frames over one WebSocket, with HTTP/2-style
+streams, credit-based flow control in both directions, and resets. `vectors/` is its executable
+specification, shared with the relay; `cargo test` runs all of it. In this repository:
+
+| Module | Role |
+|---|---|
+| `src/protocol/` | Frames, heads, NOTICE, the terminal sanitizer, and the sans-IO connector engine |
+| `src/ws.rs` | RFC 6455 client |
+| `src/net.rs` | TCP/TLS streams shared by a reader and a writer thread |
+| `src/tunnel.rs` | One relay connection: the session thread and one worker per request |
+| `src/http1.rs` | The local leg: HTTP/1.1 to your app |
+| `src/supervisor.rs` | Reconnects, back-off, close codes |
+| `src/api.rs`, `src/oauth.rs` | Credentials, connect tickets, device-grant login |
+
+It is hand-written on the Rust standard library. The only dependencies are the TLS stack (`rustls`
+with `ring`, `webpki-roots`) and `ctrlc`. See [SECURITY.md](SECURITY.md) for what it guarantees.
+
+`AUTHPROXY_CONNECTOR_DEBUG=1` prints a trace of stream events (ids, codes and sizes, never
+contents).
+
+## Releases
+
+Releases are automatic, with [release-plz](https://release-plz.dev): pull request titles are
+Conventional Commits, and merging the release pull request it opens tags `vX.Y.Z`, publishes the
+binaries with `SHA256SUMS` and attestations, and then the container image with the same version.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). "AuthProxy" is a trademark: see
+[TRADEMARKS.md](TRADEMARKS.md).

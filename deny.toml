@@ -1,0 +1,52 @@
+# cargo-deny: https://embarkstudios.github.io/cargo-deny/
+# CI runs `cargo deny check` (advisories, bans, licenses, sources) on every pull request.
+
+[graph]
+# The release targets. Dependencies used only on other platforms are not checked.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+# RustSec advisories: any vulnerable, unmaintained or yanked crate fails the check.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Licenses compatible with distributing an Apache-2.0 binary. Add one only after a review.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "ISC",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.93
+exceptions = []
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = false
+# The CLI deliberately has no HTTP or async stack and no OpenSSL; keep it that way.
+deny = [
+    { crate = "openssl", reason = "TLS is rustls only" },
+    { crate = "openssl-sys", reason = "TLS is rustls only" },
+    { crate = "native-tls", reason = "TLS is rustls only" },
+    { crate = "aws-lc-rs", reason = "rustls uses the ring backend (static musl builds)" },
+    { crate = "aws-lc-sys", reason = "rustls uses the ring backend (static musl builds)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

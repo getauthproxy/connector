@@ -1,0 +1,533 @@
+//! The reconnect loop (ADR-040 §3.7, §3.9, §5.3): connect, run until the connection ends, then
+//! decide from the HTTP status or the close code whether to exit, retry at once, or back off.
+//!
+//! - Back-off: 0.5, 1, 2, 4, 8, 16, capped at 30 s, ±20 % jitter; reset after 60 s healthy.
+//! - **1012 (the relay's drain) and 4007 (resync): reconnect at once, never exit, never count.**
+//! - Exits only for what a retry can't fix: a refused credential, a revoked key, a deleted site,
+//!   another connector's identity, an unsupported version.
+
+use crate::api;
+use crate::config::{self, EnvConfig};
+use crate::error::AppError;
+use crate::httpcore::Http;
+use crate::log;
+use crate::protocol::{self, close_action, sanitize_terminal_text, CloseAction, SUBPROTOCOL};
+use crate::session;
+use crate::store;
+use crate::tunnel::{self, Control, Outcome, RunConfig};
+use crate::ws::{self, HandshakeError};
+use ring::rand::{SecureRandom, SystemRandom};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Exit codes (documented in the README).
+pub mod exit {
+    pub const OK: i32 = 0;
+    pub const ERROR: i32 = 1;
+    pub const USAGE: i32 = 2;
+    /// The credential was refused, revoked, or the site can't take a tunnel.
+    pub const REFUSED: i32 = 3;
+    /// Interactive: log in again.
+    pub const RELOGIN: i32 = 4;
+    /// Another connector holds the site (`--takeover`), or a newer one replaced this one.
+    pub const CONFLICT: i32 = 5;
+    /// This connector version is no longer supported: upgrade it.
+    pub const UPGRADE: i32 = 6;
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+
+/// Where the bearer comes from.
+pub enum Credential {
+    /// A connector key: the same bearer every time.
+    Key(String),
+    /// A fresh ticket per connect, minted with the saved login.
+    Ticket { org: String, site: String },
+}
+
+pub struct Supervisor<'a> {
+    pub env: EnvConfig,
+    pub credential: Credential,
+    pub takeover: bool,
+    pub cfg: Arc<RunConfig>,
+    pub ctl: Arc<Control>,
+    pub http: &'a Http<'a>,
+    pub now_ms: &'a dyn Fn() -> i128,
+}
+
+/// 0.5 s × 2ⁿ, capped at 30 s, ±20 % jitter (§5.3).
+pub struct Backoff {
+    attempt: u32,
+    rng: SystemRandom,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Backoff {
+            attempt: 0,
+            rng: SystemRandom::new(),
+        }
+    }
+}
+
+impl Backoff {
+    pub fn base(attempt: u32) -> Duration {
+        let ms = 500u64.saturating_mul(1u64 << attempt.min(16));
+        Duration::from_millis(ms.min(30_000))
+    }
+
+    pub fn next_delay(&mut self) -> Duration {
+        let base = Self::base(self.attempt).as_millis() as f64;
+        self.attempt = self.attempt.saturating_add(1);
+        let mut b = [0u8; 2];
+        let _ = self.rng.fill(&mut b);
+        let unit = u16::from_be_bytes(b) as f64 / u16::MAX as f64; // 0..=1
+        Duration::from_millis((base * (0.8 + 0.4 * unit)) as u64)
+    }
+
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
+}
+
+/// What to do after a connection or a refused connect.
+#[derive(Debug, PartialEq)]
+pub enum Next {
+    /// Reconnect now (1012 / 4007), no back-off.
+    Now,
+    /// Back off (the next step of the schedule), or wait at least this long.
+    Backoff(Option<Duration>),
+    /// Mint a new ticket and retry once (a 401 `ticket_*`).
+    Remint,
+    Exit(i32, String),
+}
+
+/// The close-code table of §3.9, with this connector's counters.
+pub fn after_close(
+    code: u16,
+    protocol_errors: &mut u32,
+    abuse_closes: &mut u32,
+    we_shut_down: bool,
+) -> Next {
+    match close_action(code) {
+        CloseAction::ReconnectNow => Next::Now,
+        CloseAction::Reconnect => Next::Backoff(None),
+        CloseAction::Exit => match code {
+            1000 if we_shut_down => Next::Exit(exit::OK, String::new()),
+            1000 => Next::Exit(exit::OK, "The relay closed the tunnel.".into()),
+            4004 => Next::Exit(
+                exit::REFUSED,
+                "This connector's credential was revoked, or the site was disabled.".into(),
+            ),
+            4006 => Next::Exit(exit::REFUSED, "The site was deleted.".into()),
+            4010 => Next::Exit(
+                exit::UPGRADE,
+                "This connector version is no longer supported. Upgrade authproxy-connector."
+                    .into(),
+            ),
+            _ => Next::Exit(
+                exit::ERROR,
+                format!("The relay closed the tunnel ({code})."),
+            ),
+        },
+        CloseAction::ReconnectOnceThenExit => {
+            *protocol_errors += 1;
+            if *protocol_errors > 1 {
+                Next::Exit(
+                    exit::ERROR,
+                    format!(
+                        "Tunnel protocol error ({code}) twice in a row. Please report it with your version: authproxy-connector {}.",
+                        config::cli_version()
+                    ),
+                )
+            } else {
+                Next::Backoff(None)
+            }
+        }
+        CloseAction::ExitUnlessOwnResume => Next::Exit(
+            exit::CONFLICT,
+            "Another connector replaced this one for the site (4003).".into(),
+        ),
+        CloseAction::RetryEvery60s => Next::Backoff(Some(Duration::from_secs(60))),
+        CloseAction::BackOff60sExitAfter3 => {
+            *abuse_closes += 1;
+            if *abuse_closes >= 3 {
+                Next::Exit(
+                    exit::ERROR,
+                    "The relay closed the tunnel 3 times for exceeding its frame-rate limit (4011).".into(),
+                )
+            } else {
+                Next::Backoff(Some(Duration::from_secs(60)))
+            }
+        }
+    }
+}
+
+fn reason_message(reason: &str, ticket: bool) -> String {
+    match reason {
+        "malformed" => "That isn't an AuthProxy tunnel credential.".into(),
+        "bad_tag" => "This connector key is invalid; copy it again or create a new one.".into(),
+        "unknown_key" => "This connector key doesn't exist (deleted?).".into(),
+        "revoked" => "This connector key was revoked.".into(),
+        "site_mismatch" => "This key or ticket belongs to a different site.".into(),
+        "kid_not_found" => {
+            "This connector key was retired; create a new one in the dashboard.".into()
+        }
+        r if ticket && r.starts_with("ticket_") => "The connect ticket was refused twice.".into(),
+        "" => "The tunnel credential was refused.".into(),
+        other => format!("The tunnel credential was refused ({other})."),
+    }
+}
+
+/// The pre-upgrade refusals of §3.7.
+pub fn after_refusal(
+    status: u16,
+    body: &crate::json::Json,
+    retry_after: Option<u64>,
+    ticket: bool,
+    reminted: bool,
+) -> Next {
+    let reason = sanitize_terminal_text(body.get_str("reason").unwrap_or(""));
+    let wait = retry_after.map(|s| Duration::from_secs(s.clamp(1, 600)));
+    match status {
+        400 => Next::Exit(exit::ERROR, format!("The relay refused the connect request as malformed ({reason}).")),
+        401 if ticket && reason.starts_with("ticket_") && !reminted => Next::Remint,
+        401 => Next::Exit(exit::REFUSED, reason_message(&reason, ticket)),
+        403 => Next::Exit(
+            exit::REFUSED,
+            format!("This site can't accept a tunnel connection ({}). Check that it is a tunnel site, enabled, and within your plan.", if reason.is_empty() { "forbidden" } else { &reason }),
+        ),
+        409 => Next::Exit(
+            exit::CONFLICT,
+            "Another connector is active for this site. Run again with --takeover to replace it.".into(),
+        ),
+        426 => Next::Exit(exit::UPGRADE, "No common tunnel protocol version. Upgrade authproxy-connector.".into()),
+        429 => Next::Backoff(wait.or(Some(Duration::from_secs(60)))),
+        503 => Next::Backoff(wait.or(Some(Duration::from_secs(60)))),
+        _ => Next::Backoff(wait),
+    }
+}
+
+impl Supervisor<'_> {
+    fn bearer(&self) -> Result<(String, Option<String>), AppError> {
+        match &self.credential {
+            Credential::Key(k) => Ok((k.clone(), api::key_site(k))),
+            Credential::Ticket { org, site } => {
+                let creds = session::get_valid_credentials(self.http, &self.env, (self.now_ms)())?;
+                let t = api::mint_ticket(self.http, &self.env, &creds.access_token, org, site)?;
+                Ok((t.ticket, t.site_id))
+            }
+        }
+    }
+
+    /// Runs until the tunnel must stop. Returns the process exit code.
+    pub fn run(&self) -> i32 {
+        let mut backoff = Backoff::default();
+        let mut protocol_errors = 0u32;
+        let mut abuse_closes = 0u32;
+        let mut reminted = false;
+        let mut resume_mem: Option<(String, String)> = None; // (site, connectorId)
+        let mut first = true;
+        let ticket_mode = matches!(self.credential, Credential::Ticket { .. });
+
+        loop {
+            if self.ctl.stopping() {
+                return exit::OK;
+            }
+            let (bearer, site_id) = match self.bearer() {
+                Ok(b) => b,
+                Err(AppError::Relogin(m)) => {
+                    log::error(&m);
+                    return exit::RELOGIN;
+                }
+                Err(AppError::Generic(m)) if m.starts_with("Can't reach") => {
+                    let d = backoff.next_delay();
+                    log::warn(&format!("{m}. Retrying in {:.1} s.", d.as_secs_f64()));
+                    if self.ctl.sleep(d) {
+                        return exit::OK;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    log::error(&e.to_string());
+                    return exit::ERROR;
+                }
+            };
+            let resume = site_id.as_ref().and_then(|s| {
+                resume_mem
+                    .as_ref()
+                    .filter(|(ms, _)| ms == s)
+                    .map(|(_, id)| id.clone())
+                    .or_else(|| store::load_resume(&self.env.name, s))
+            });
+
+            let mut headers = vec![
+                ("Authorization".to_string(), format!("Bearer {bearer}")),
+                ("User-Agent".to_string(), config::user_agent()),
+            ];
+            if let Some(r) = &resume {
+                headers.push(("X-AuthProxy-Tunnel-Resume".into(), r.clone()));
+            }
+            if self.takeover {
+                headers.push(("X-AuthProxy-Tunnel-Takeover".into(), "1".into()));
+            }
+
+            let next = match ws::connect(
+                &self.env.tunnel_url,
+                &headers,
+                SUBPROTOCOL,
+                CONNECT_TIMEOUT,
+            ) {
+                Err(HandshakeError::Refused {
+                    status,
+                    body,
+                    retry_after,
+                }) => {
+                    let n = after_refusal(status, &body, retry_after, ticket_mode, reminted);
+                    reminted = n == Next::Remint;
+                    if let Next::Backoff(_) = n {
+                        log::warn(&format!("The relay answered HTTP {status}."));
+                    }
+                    n
+                }
+                Err(e) => {
+                    log::warn(&format!("Can't reach the AuthProxy relay: {e}"));
+                    Next::Backoff(None)
+                }
+                Ok(conn) => {
+                    reminted = false;
+                    let target = self.cfg.target.origin();
+                    let mut welcomed_at: Option<Instant> = None;
+                    let is_first = first;
+                    let mut on_welcome = |w: &protocol::Welcome| {
+                        welcomed_at = Some(Instant::now());
+                        if is_first {
+                            log::info(&format!("✓ {} → {}", w.site_url, target));
+                            log::info("  Press Ctrl-C to stop.");
+                        } else {
+                            log::info(&format!("✓ reconnected: {} → {}", w.site_url, target));
+                        }
+                        if w.deprecated {
+                            log::warn("This connector version is deprecated. Upgrade authproxy-connector soon.");
+                        }
+                        if let Some(site) = &site_id {
+                            if store::is_connector_id(&w.connector_id) {
+                                resume_mem = Some((site.clone(), w.connector_id.clone()));
+                                let _ = store::save_resume(&self.env.name, site, &w.connector_id);
+                            }
+                        }
+                    };
+                    let s = tunnel::run(conn, &self.cfg, &self.ctl, &mut on_welcome);
+                    if s.welcome.is_some() {
+                        first = false;
+                    }
+                    if welcomed_at.is_some_and(|t| t.elapsed() >= HEALTHY_AFTER) {
+                        backoff.reset();
+                        protocol_errors = 0;
+                        abuse_closes = 0;
+                    }
+                    match s.outcome {
+                        Outcome::Shutdown => {
+                            log::info("Tunnel closed.");
+                            return exit::OK;
+                        }
+                        Outcome::Lost(why) => {
+                            if self.ctl.stopping() {
+                                return exit::OK;
+                            }
+                            log::warn(&format!("Lost the relay connection ({why})."));
+                            Next::Backoff(None)
+                        }
+                        Outcome::Closed { code, reason, .. } => {
+                            let n = after_close(
+                                code,
+                                &mut protocol_errors,
+                                &mut abuse_closes,
+                                self.ctl.stopping(),
+                            );
+                            match &n {
+                                Next::Now => log::info(&format!(
+                                    "↻ The relay is restarting ({code}); reconnecting now."
+                                )),
+                                Next::Backoff(_) => log::warn(&format!(
+                                    "The relay closed the tunnel ({code}{}{}).",
+                                    if reason.is_empty() { "" } else { ": " },
+                                    reason
+                                )),
+                                _ => {}
+                            }
+                            n
+                        }
+                    }
+                }
+            };
+
+            match next {
+                Next::Now | Next::Remint => {
+                    backoff.reset();
+                }
+                Next::Backoff(min) => {
+                    let d = min.unwrap_or_else(|| backoff.next_delay());
+                    log::info(&format!("Reconnecting in {:.1} s.", d.as_secs_f64()));
+                    if self.ctl.sleep(d) {
+                        return exit::OK;
+                    }
+                }
+                Next::Exit(code, msg) => {
+                    if !msg.is_empty() {
+                        if code == exit::OK {
+                            log::info(&msg);
+                        } else {
+                            log::error(&msg);
+                        }
+                    }
+                    return code;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json;
+
+    #[test]
+    fn backoff_schedule() {
+        let want = [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000];
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(Backoff::base(i as u32), Duration::from_millis(*w));
+        }
+        let mut b = Backoff::default();
+        for i in 0..10 {
+            let d = b.next_delay().as_millis() as f64;
+            let base = Backoff::base(i).as_millis() as f64;
+            assert!(
+                d >= base * 0.8 - 1.0 && d <= base * 1.2 + 1.0,
+                "{d} vs {base}"
+            );
+        }
+        b.reset();
+        assert!(b.next_delay() <= Duration::from_millis(600));
+    }
+
+    #[test]
+    fn drain_1012_always_reconnects_now() {
+        let (mut p, mut a) = (0, 0);
+        for _ in 0..100 {
+            assert_eq!(after_close(1012, &mut p, &mut a, false), Next::Now);
+        }
+        assert_eq!(after_close(4007, &mut p, &mut a, false), Next::Now);
+        assert_eq!((p, a), (0, 0));
+    }
+
+    #[test]
+    fn close_code_table() {
+        let (mut p, mut a) = (0, 0);
+        assert_eq!(
+            after_close(1006, &mut p, &mut a, false),
+            Next::Backoff(None)
+        );
+        assert_eq!(
+            after_close(4008, &mut p, &mut a, false),
+            Next::Backoff(None)
+        );
+        assert!(matches!(
+            after_close(4004, &mut p, &mut a, false),
+            Next::Exit(exit::REFUSED, _)
+        ));
+        assert!(matches!(
+            after_close(4006, &mut p, &mut a, false),
+            Next::Exit(exit::REFUSED, _)
+        ));
+        assert!(matches!(
+            after_close(4003, &mut p, &mut a, false),
+            Next::Exit(exit::CONFLICT, _)
+        ));
+        assert!(matches!(
+            after_close(4010, &mut p, &mut a, false),
+            Next::Exit(exit::UPGRADE, _)
+        ));
+        assert_eq!(
+            after_close(1000, &mut p, &mut a, true),
+            Next::Exit(exit::OK, String::new())
+        );
+        assert_eq!(
+            after_close(4005, &mut p, &mut a, false),
+            Next::Backoff(Some(Duration::from_secs(60)))
+        );
+        // 4000/4002: reconnect once, then exit.
+        assert_eq!(
+            after_close(4000, &mut p, &mut a, false),
+            Next::Backoff(None)
+        );
+        assert!(matches!(
+            after_close(4002, &mut p, &mut a, false),
+            Next::Exit(exit::ERROR, _)
+        ));
+        // 4011: 60 s twice, exit on the third.
+        assert_eq!(
+            after_close(4011, &mut p, &mut a, false),
+            Next::Backoff(Some(Duration::from_secs(60)))
+        );
+        assert_eq!(
+            after_close(4011, &mut p, &mut a, false),
+            Next::Backoff(Some(Duration::from_secs(60)))
+        );
+        assert!(matches!(
+            after_close(4011, &mut p, &mut a, false),
+            Next::Exit(exit::ERROR, _)
+        ));
+    }
+
+    #[test]
+    fn refusal_table() {
+        let body = |r: &str| json::parse(&format!(r#"{{"error":"x","reason":"{r}"}}"#)).unwrap();
+        assert_eq!(
+            after_refusal(401, &body("ticket_used"), None, true, false),
+            Next::Remint
+        );
+        assert!(matches!(
+            after_refusal(401, &body("ticket_used"), None, true, true),
+            Next::Exit(exit::REFUSED, _)
+        ));
+        match after_refusal(401, &body("bad_tag"), None, false, false) {
+            Next::Exit(exit::REFUSED, m) => assert!(m.contains("copy it again")),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            matches!(after_refusal(409, &body(""), None, false, false), Next::Exit(exit::CONFLICT, m) if m.contains("--takeover"))
+        );
+        assert!(matches!(
+            after_refusal(426, &body(""), None, false, false),
+            Next::Exit(exit::UPGRADE, _)
+        ));
+        assert!(matches!(
+            after_refusal(403, &body("plan_cap"), None, false, false),
+            Next::Exit(exit::REFUSED, _)
+        ));
+        assert_eq!(
+            after_refusal(503, &body(""), Some(5), false, false),
+            Next::Backoff(Some(Duration::from_secs(5)))
+        );
+        assert_eq!(
+            after_refusal(503, &body(""), None, false, false),
+            Next::Backoff(Some(Duration::from_secs(60)))
+        );
+        assert_eq!(
+            after_refusal(429, &body(""), Some(30), false, false),
+            Next::Backoff(Some(Duration::from_secs(30)))
+        );
+        assert_eq!(
+            after_refusal(502, &body(""), None, false, false),
+            Next::Backoff(None)
+        );
+        // A hostile reason can't reach the terminal raw.
+        match after_refusal(403, &body("x\\u001b[2J"), None, false, false) {
+            Next::Exit(_, m) => assert!(!m.contains('\u{1b}')),
+            other => panic!("{other:?}"),
+        }
+    }
+}

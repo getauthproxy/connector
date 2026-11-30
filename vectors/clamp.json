@@ -1,0 +1,91 @@
+{
+	"description": "HELLO window clamps (ADR-040 §3.5).",
+	"vectors": [
+		{
+			"name": "defaults-free",
+			"maxStreams": 16,
+			"hello": {},
+			"expect": {
+				"window": 262144,
+				"connWindow": 4194304
+			}
+		},
+		{
+			"name": "defaults-pro",
+			"maxStreams": 64,
+			"hello": {},
+			"expect": {
+				"window": 262144,
+				"connWindow": 16777216
+			}
+		},
+		{
+			"name": "above-tier-clamped",
+			"maxStreams": 16,
+			"hello": {
+				"window": 1048576,
+				"connWindow": 1000000000
+			},
+			"expect": {
+				"window": 262144,
+				"connWindow": 4194304
+			}
+		},
+		{
+			"name": "below-floor-raised",
+			"maxStreams": 16,
+			"hello": {
+				"window": 1,
+				"connWindow": 1
+			},
+			"expect": {
+				"window": 65536,
+				"connWindow": 65536
+			}
+		},
+		{
+			"name": "just-below-floor",
+			"maxStreams": 16,
+			"hello": {
+				"window": 65535,
+				"connWindow": 65535
+			},
+			"expect": {
+				"window": 65536,
+				"connWindow": 65536
+			}
+		},
+		{
+			"name": "within-range-kept",
+			"maxStreams": 16,
+			"hello": {
+				"window": 100000,
+				"connWindow": 2000000
+			},
+			"expect": {
+				"window": 100000,
+				"connWindow": 2000000
+			}
+		},
+		{
+			"name": "pro-conn-ceiling",
+			"maxStreams": 64,
+			"hello": {
+				"connWindow": 99999999
+			},
+			"expect": {
+				"window": 262144,
+				"connWindow": 16777216
+			}
+		},
+		{
+			"name": "one-stream",
+			"maxStreams": 1,
+			"hello": {},
+			"expect": {
+				"window": 262144,
+				"connWindow": 262144
+			}
+		}
+	]
+}

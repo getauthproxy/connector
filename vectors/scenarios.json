@@ -1,0 +1,7058 @@
+{
+	"description": "The engine, step by step (ADR-040 §3.4, §3.5, §3.7). See README.md.",
+	"scenarios": [
+		{
+			"name": "reset-credit",
+			"description": "ADR-040 §3.5 vector (B1): the object cancels a response with 64 KiB pulled and 128 KiB buffered, then late DATA arrives.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/admin?tab=2",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "03474554000c2f61646d696e3f7461623d320000"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "00c80001000c636f6e74656e742d74797065000a746578742f706c61696e"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 200,
+							"headers": [
+								[
+									"content-type",
+									"text/plain"
+								]
+							],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 65536,
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 65536,
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 65536,
+							"end": false
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 65536
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"expectState": {
+						"connUncredited": 196608,
+						"connPendingCredit": 65536,
+						"streams": {
+							"1": {
+								"state": "half_closed_local",
+								"held": 131072,
+								"pending": 65536
+							}
+						}
+					}
+				},
+				{
+					"op": "cancel",
+					"stream": 1
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 5
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00030000"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connUncredited": 0,
+						"connRecvCredit": 4194304
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00010000"
+						}
+					]
+				},
+				{
+					"expectEvents": []
+				},
+				{
+					"expectState": {
+						"connUncredited": 0,
+						"connRecvCredit": 4194304,
+						"connPendingCredit": 0,
+						"activeStreams": 0,
+						"quiescent": true,
+						"streams": {
+							"1": {
+								"state": "closed",
+								"held": 0
+							}
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "reset-credit-sender",
+			"description": "The CLI side of reset-credit: it sent 4 × 64 KiB, one of them after the RESET was on its way; the WINDOWs bring its connection window back to 4 MiB.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "03474554000c2f61646d696e3f7461623d320000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "GET",
+							"target": "/admin?tab=2",
+							"headers": [],
+							"end": true
+						}
+					]
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 200,
+					"headers": [
+						[
+							"content-type",
+							"text/plain"
+						]
+					],
+					"end": false
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 65536,
+					"fill": 97
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 65536,
+					"fill": 97
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 65536,
+					"fill": 97
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 65536,
+					"fill": 97
+				},
+				{
+					"expectSent": [
+						{
+							"t": 17,
+							"f": 0,
+							"s": 1,
+							"p": "00c80001000c636f6e74656e742d74797065000a746578742f706c61696e"
+						},
+						{
+							"t": 18,
+							"f": 0,
+							"s": 1,
+							"fill": [
+								97,
+								65536
+							]
+						},
+						{
+							"t": 18,
+							"f": 0,
+							"s": 1,
+							"fill": [
+								97,
+								65536
+							]
+						},
+						{
+							"t": 18,
+							"f": 0,
+							"s": 1,
+							"fill": [
+								97,
+								65536
+							]
+						},
+						{
+							"t": 18,
+							"f": 0,
+							"s": 1,
+							"fill": [
+								97,
+								65536
+							]
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connSendCredit": 3932160,
+						"streams": {
+							"1": {
+								"state": "half_closed_remote",
+								"sendCredit": 0
+							}
+						}
+					}
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 1,
+					"error": "no_credit"
+				},
+				{
+					"recv": {
+						"hex": "130000000001000000050000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 5,
+							"by": "peer"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 10,
+					"error": "stream_not_writable"
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 0,
+						"p": "00030000"
+					}
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 0,
+						"p": "00010000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "credit",
+							"stream": 0
+						},
+						{
+							"type": "credit",
+							"stream": 0
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connSendCredit": 4194304,
+						"quiescent": true
+					}
+				}
+			]
+		},
+		{
+			"name": "reset-credit-cli-resets",
+			"description": "reset-credit with the RESET sent by the CLI: request body 3 × 64 KiB, 64 KiB written locally, the local app resets, late DATA follows.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 1,
+						"p": "04504f535400072f75706c6f61640001000c636f6e74656e742d7479706500186170706c69636174696f6e2f6f637465742d73747265616d"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "POST",
+							"target": "/upload",
+							"headers": [
+								[
+									"content-type",
+									"application/octet-stream"
+								]
+							],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 65536,
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 65536,
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 65536,
+							"end": false
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 65536
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"op": "reset",
+					"stream": 1,
+					"code": 102
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 102
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00030000"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00010000"
+						}
+					]
+				},
+				{
+					"expectEvents": []
+				},
+				{
+					"expectState": {
+						"connUncredited": 0,
+						"connRecvCredit": 4194304,
+						"streams": {
+							"1": {
+								"state": "closed"
+							}
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "reset-credit-cli-resets-sender",
+			"description": "The object side of reset-credit-cli-resets: it sent a 256 KiB request body; RESET LOCAL_RESET and two WINDOWs restore its connection window.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "POST",
+					"target": "/upload",
+					"headers": [],
+					"end": false,
+					"expectId": 1
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 65536,
+					"fill": 0
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 65536,
+					"fill": 0
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 65536,
+					"fill": 0
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 65536,
+					"fill": 0
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 0,
+							"s": 1,
+							"p": "04504f535400072f75706c6f61640000"
+						},
+						{
+							"t": 18,
+							"f": 0,
+							"s": 1,
+							"fill": [
+								0,
+								65536
+							]
+						},
+						{
+							"t": 18,
+							"f": 0,
+							"s": 1,
+							"fill": [
+								0,
+								65536
+							]
+						},
+						{
+							"t": 18,
+							"f": 0,
+							"s": 1,
+							"fill": [
+								0,
+								65536
+							]
+						},
+						{
+							"t": 18,
+							"f": 0,
+							"s": 1,
+							"fill": [
+								0,
+								65536
+							]
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connSendCredit": 3932160
+					}
+				},
+				{
+					"recv": {
+						"hex": "130000000001000000660000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 102,
+							"by": "peer"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 1,
+					"error": "stream_not_writable"
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 0,
+						"p": "00030000"
+					}
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 0,
+						"p": "00010000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "credit",
+							"stream": 0
+						},
+						{
+							"type": "quiescent"
+						},
+						{
+							"type": "credit",
+							"stream": 0
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connSendCredit": 4194304,
+						"connRecvCredit": 4194304,
+						"quiescent": true
+					}
+				}
+			]
+		},
+		{
+			"name": "cancel-unpulled",
+			"description": "ADR-040 §3.5 vector (revision 4): 128 KiB enqueued on stream 3, 0 pulled, the consumer cancels; all of it is credited as discarded.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/events",
+					"headers": [],
+					"end": true,
+					"expectId": 3
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						},
+						{
+							"t": 16,
+							"f": 1,
+							"s": 3,
+							"p": "0347455400072f6576656e74730000"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "00c80000"
+					}
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 3,
+						"p": "00c80001000c636f6e74656e742d747970650011746578742f6576656e742d73747265616d"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 3,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 3,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 200,
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "head",
+							"stream": 3,
+							"status": 200,
+							"headers": [
+								[
+									"content-type",
+									"text/event-stream"
+								]
+							],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 3,
+							"len": 65536,
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 3,
+							"len": 65536,
+							"end": false
+						}
+					]
+				},
+				{
+					"expectState": {
+						"streams": {
+							"3": {
+								"held": 131072
+							}
+						}
+					}
+				},
+				{
+					"op": "cancel",
+					"stream": 3
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 3,
+							"reset": {
+								"code": 5
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00020000"
+						}
+					]
+				},
+				{
+					"expectEvents": []
+				},
+				{
+					"expectState": {
+						"connUncredited": 0,
+						"activeStreams": 1,
+						"streams": {
+							"1": {
+								"state": "half_closed_local"
+							},
+							"3": {
+								"state": "closed",
+								"held": 0
+							}
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "request-body-credit",
+			"description": "Request body: the CLI returns stream credit at half the window; the connection credit is flushed when the stream closes.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 1,
+						"p": "04504f535400022f750000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "POST",
+							"target": "/u",
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 65536,
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 65536,
+							"end": false
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 65536
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 65536
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 1,
+							"p": "00020000"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connPendingCredit": 131072,
+						"streams": {
+							"1": {
+								"recvCredit": 262144,
+								"pending": 0,
+								"held": 0
+							}
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 1,
+						"p": "61616161616161616161"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 10,
+							"end": true
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 10
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 204,
+					"headers": [],
+					"end": true
+				},
+				{
+					"expectSent": [
+						{
+							"t": 17,
+							"f": 1,
+							"s": 1,
+							"p": "00cc0000"
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "0002000a"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connUncredited": 0,
+						"quiescent": true
+					}
+				}
+			]
+		},
+		{
+			"name": "window-order-stream-then-connection",
+			"description": "When both thresholds are reached at once, the stream WINDOW goes before the connection WINDOW.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 65536,
+				"connWindow": 131072
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 1,
+						"p": "04504f535400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "POST",
+							"target": "/",
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 65536,
+							"end": false
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 65536
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 1,
+							"p": "00010000"
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00010000"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connUncredited": 0
+					}
+				}
+			]
+		},
+		{
+			"name": "quiescence-flush",
+			"description": "Credit below the thresholds is flushed in full when a stream is retired; with no stream left both windows are full (§3.5, §5.4).",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/a",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"op": "open",
+					"method": "POST",
+					"target": "/b",
+					"headers": [],
+					"end": false,
+					"expectId": 3
+				},
+				{
+					"op": "sendData",
+					"stream": 3,
+					"len": 1000,
+					"fill": 98,
+					"end": true
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400022f610000"
+						},
+						{
+							"t": 16,
+							"f": 0,
+							"s": 3,
+							"p": "04504f535400022f620000"
+						},
+						{
+							"t": 18,
+							"f": 1,
+							"s": 3,
+							"fill": [
+								98,
+								1000
+							]
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "00c80000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							100
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 3,
+						"p": "00c80000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 3,
+						"fill": [
+							97,
+							200
+						]
+					}
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 100
+				},
+				{
+					"op": "consume",
+					"stream": 3,
+					"n": 200
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 1,
+						"p": ""
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "0000012c"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 200,
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 100,
+							"end": false
+						},
+						{
+							"type": "head",
+							"stream": 3,
+							"status": 200,
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 3,
+							"len": 200,
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 0,
+							"end": true
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 3,
+						"fill": [
+							97,
+							50
+						]
+					}
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"expectState": {
+						"activeStreams": 0,
+						"quiescent": false,
+						"streams": {
+							"3": {
+								"state": "closed",
+								"held": 50
+							}
+						}
+					}
+				},
+				{
+					"op": "consume",
+					"stream": 3,
+					"n": 50
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000032"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "data",
+							"stream": 3,
+							"len": 50,
+							"end": true
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connSendCredit": 4193304,
+						"connRecvCredit": 4194304
+					}
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 0,
+						"p": "000003e8"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "credit",
+							"stream": 0
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connSendCredit": 4194304,
+						"connRecvCredit": 4194304,
+						"connUncredited": 0,
+						"quiescent": true
+					}
+				}
+			]
+		},
+		{
+			"name": "late-frames-after-reset",
+			"description": "After a RESET, the stream is closed: its DATA is discarded and credited, HEAD, WINDOW and RESET are ignored (§3.4).",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						}
+					]
+				},
+				{
+					"recv": {
+						"hex": "130000000001000000660000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 102,
+							"by": "peer"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "00c80000"
+					}
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 1,
+						"p": "00000064"
+					}
+				},
+				{
+					"recv": {
+						"hex": "130000000001000000010000"
+					}
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 1,
+						"p": "61616161616161616161"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "0000000a"
+						}
+					]
+				},
+				{
+					"expectEvents": []
+				},
+				{
+					"expectState": {
+						"connUncredited": 0,
+						"streams": {
+							"1": {
+								"state": "closed"
+							}
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "late-data-while-other-stream-open",
+			"description": "Late DATA for a closed stream is credited through the normal batch while another stream is open, and flushed when that one closes.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 1,
+				"window": 262144,
+				"connWindow": 262144
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 1,
+						"p": "04504f535400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 3,
+						"p": "04504f535400012f0000"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 3,
+							"reset": {
+								"code": 4
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "POST",
+							"target": "/",
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "reset",
+							"stream": 3,
+							"code": 4,
+							"by": "engine"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 3,
+						"fill": [
+							97,
+							100
+						]
+					}
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"expectState": {
+						"connPendingCredit": 100,
+						"streams": {
+							"3": {
+								"state": "closed"
+							}
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 1,
+						"p": ""
+					}
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 200,
+					"headers": [],
+					"end": true
+				},
+				{
+					"expectSent": [
+						{
+							"t": 17,
+							"f": 1,
+							"s": 1,
+							"p": "00c80000"
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000064"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 0,
+							"end": true
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "stream-window-overrun",
+			"description": "DATA beyond the stream window → RESET FLOW_CONTROL; every byte of the stream is credited.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 65536,
+				"connWindow": 1048576
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 1,
+						"p": "04504f535400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"p": "61"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 3
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00010001"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "POST",
+							"target": "/",
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 65536,
+							"end": false
+						},
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 3,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connUncredited": 0
+					}
+				}
+			]
+		},
+		{
+			"name": "reset-then-single-window",
+			"description": "A discarded DATA that crosses the half-window threshold is still credited after the RESET, in one WINDOW.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 65536,
+				"connWindow": 65536
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "04504f535400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00010000"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "POST",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "cancel-closed-with-held",
+			"description": "Cancel on a stream that both sides ended but whose bytes were not all pulled: no RESET, the bytes are credited (§3.5 rule 2).",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "00c80000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 1,
+						"fill": [
+							97,
+							100
+						]
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 200,
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 100,
+							"end": true
+						}
+					]
+				},
+				{
+					"op": "cancel",
+					"stream": 1
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000064"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connUncredited": 0,
+						"quiescent": true
+					}
+				}
+			]
+		},
+		{
+			"name": "relay-repersists-when-idle",
+			"description": "With no stream open, a WINDOW(0) or a GOAWAY either way changes the §5.4 state: quiescent is emitted again.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "POST",
+					"target": "/",
+					"headers": [],
+					"end": false,
+					"expectId": 1
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 10,
+					"end": true
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 1,
+						"s": 1,
+						"p": "00cc0000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 204,
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connSendCredit": 4194294
+					}
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 0,
+						"p": "0000000a"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "credit",
+							"stream": 0
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"recv": {
+						"hex": "03000000000000000000000100000000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "goaway",
+							"lastStreamId": 1,
+							"code": 0
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"op": "goAway",
+					"code": 0
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 0,
+							"s": 1,
+							"p": "04504f535400012f0000"
+						},
+						{
+							"t": 18,
+							"f": 1,
+							"s": 1,
+							"p": "61616161616161616161"
+						},
+						{
+							"t": 3,
+							"f": 0,
+							"s": 0,
+							"goaway": {
+								"last": 1,
+								"code": 0
+							}
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "bodyless-responses",
+			"description": "A 204 / 205 / 304 response, or the response to a HEAD request, carries no body: DATA bytes → RESET PROTOCOL_ERROR; an empty END is fine.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"op": "open",
+					"method": "HEAD",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 3
+				},
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 5
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "01300000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 1,
+						"p": ""
+					}
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 3,
+						"p": "00c800010004657461670003227822"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 3,
+						"p": "6161616161"
+					}
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 5,
+						"p": "00cc0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 5,
+						"p": "61"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						},
+						{
+							"t": 16,
+							"f": 1,
+							"s": 3,
+							"p": "044845414400012f0000"
+						},
+						{
+							"t": 16,
+							"f": 1,
+							"s": 5,
+							"p": "0347455400012f0000"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 3,
+							"reset": {
+								"code": 1
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000005"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 5,
+							"reset": {
+								"code": 1
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000001"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 304,
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 0,
+							"end": true
+						},
+						{
+							"type": "head",
+							"stream": 3,
+							"status": 200,
+							"headers": [
+								[
+									"etag",
+									"\"x\""
+								]
+							],
+							"end": false
+						},
+						{
+							"type": "reset",
+							"stream": 3,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "head",
+							"stream": 5,
+							"status": 204,
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "reset",
+							"stream": 5,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "content-length-enforced",
+			"description": "The CLI frames the local request with content-length, so the DATA total must match it exactly (no smuggled second request).",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 1,
+						"p": "04504f535400012f0001000e636f6e74656e742d6c656e677468000135"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"p": "616161"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"p": "616161"
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 3,
+						"p": "04504f535400012f0001000e636f6e74656e742d6c656e677468000135"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 3,
+						"p": "616161"
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 5,
+						"p": "04504f535400012f0001000e636f6e74656e742d6c656e677468000135"
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 7,
+						"p": "04504f535400012f0001000e636f6e74656e742d6c656e677468000130"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000006"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 3,
+							"reset": {
+								"code": 1
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000003"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 5,
+							"reset": {
+								"code": 1
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "POST",
+							"target": "/",
+							"headers": [
+								[
+									"content-length",
+									"5"
+								]
+							],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 3,
+							"end": false
+						},
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						},
+						{
+							"type": "open",
+							"stream": 3,
+							"method": "POST",
+							"target": "/",
+							"headers": [
+								[
+									"content-length",
+									"5"
+								]
+							],
+							"end": false
+						},
+						{
+							"type": "reset",
+							"stream": 3,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						},
+						{
+							"type": "reset",
+							"stream": 5,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "open",
+							"stream": 7,
+							"method": "POST",
+							"target": "/",
+							"headers": [
+								[
+									"content-length",
+									"0"
+								]
+							],
+							"end": true
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "welcome-raises-window",
+			"description": "WELCOME may lower what HELLO asked for, never raise it: a hostile relay can’t make the CLI buffer more.",
+			"role": "connector",
+			"steps": [
+				{
+					"op": "hello",
+					"cli": "0.4.0",
+					"os": "darwin-arm64",
+					"features": [],
+					"window": 65536,
+					"connWindow": 1048576
+				},
+				{
+					"expectSent": [
+						{
+							"t": 1,
+							"f": 0,
+							"s": 0,
+							"json": {
+								"v": 1,
+								"cli": "0.4.0",
+								"os": "darwin-arm64",
+								"features": [],
+								"window": 65536,
+								"connWindow": 1048576
+							}
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 2,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"connectorId": "tc_vector",
+							"siteUrl": "https://vector.on.authproxy.app",
+							"pingSeconds": 30,
+							"maxFramesPerSec": 2000,
+							"maxStreams": 16,
+							"window": 262144,
+							"connWindow": 1048576,
+							"maxFrame": 65536,
+							"features": []
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "welcome-raises-connection-window",
+			"description": "The connection window may not exceed what HELLO asked for either.",
+			"role": "connector",
+			"steps": [
+				{
+					"op": "hello",
+					"cli": "0.4.0",
+					"os": "darwin-arm64",
+					"features": [],
+					"connWindow": 1048576
+				},
+				{
+					"expectSent": [
+						{
+							"t": 1,
+							"f": 0,
+							"s": 0,
+							"json": {
+								"v": 1,
+								"cli": "0.4.0",
+								"os": "darwin-arm64",
+								"features": [],
+								"connWindow": 1048576
+							}
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 2,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"connectorId": "tc_vector",
+							"siteUrl": "https://vector.on.authproxy.app",
+							"pingSeconds": 30,
+							"maxFramesPerSec": 2000,
+							"maxStreams": 16,
+							"window": 262144,
+							"connWindow": 1048577,
+							"maxFrame": 65536,
+							"features": []
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "welcome-max-streams-above-cli-cap",
+			"description": "A CLI accepts at most 64 streams (the top tier) whatever WELCOME says.",
+			"role": "connector",
+			"steps": [
+				{
+					"op": "hello",
+					"cli": "0.4.0",
+					"os": "darwin-arm64",
+					"features": []
+				},
+				{
+					"expectSent": [
+						{
+							"t": 1,
+							"f": 0,
+							"s": 0,
+							"json": {
+								"v": 1,
+								"cli": "0.4.0",
+								"os": "darwin-arm64",
+								"features": []
+							}
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 2,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"connectorId": "tc_vector",
+							"siteUrl": "https://vector.on.authproxy.app",
+							"pingSeconds": 30,
+							"maxFramesPerSec": 2000,
+							"maxStreams": 65,
+							"window": 262144,
+							"connWindow": 4194304,
+							"maxFrame": 65536,
+							"features": []
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "connection-window-overrun",
+			"description": "DATA beyond the connection window → close 4002.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 65536,
+				"connWindow": 65536
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 1,
+						"p": "04504f535400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 3,
+						"p": "04504f535400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 3,
+						"p": "61"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "POST",
+							"target": "/",
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "open",
+							"stream": 3,
+							"method": "POST",
+							"target": "/",
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 65536,
+							"end": false
+						},
+						{
+							"type": "close",
+							"code": 4002
+						}
+					]
+				},
+				{
+					"expectClosed": 4002
+				}
+			]
+		},
+		{
+			"name": "connection-window-overflow",
+			"description": "A WINDOW that would take the connection credit above 2³¹−1 → close 4002.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 0,
+						"p": "7fffffff"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4002
+						}
+					]
+				},
+				{
+					"expectClosed": 4002
+				}
+			]
+		},
+		{
+			"name": "stream-window-overflow",
+			"description": "A WINDOW that would take a stream credit above 2³¹−1 → RESET FLOW_CONTROL.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 200,
+					"headers": [],
+					"end": false
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 1,
+						"p": "7fffffff"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 17,
+							"f": 0,
+							"s": 1,
+							"p": "00c80000"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 3
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 3,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "stream-window-credit",
+			"description": "A stream WINDOW raises that stream’s send credit; one for a stream this side finished sending on is ignored.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 3,
+						"p": "04504f535400012f0000"
+					}
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 200,
+					"headers": [],
+					"end": false
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 65536
+				},
+				{
+					"op": "sendHead",
+					"stream": 3,
+					"status": 413,
+					"headers": [],
+					"end": false
+				},
+				{
+					"op": "sendData",
+					"stream": 3,
+					"len": 5,
+					"end": true
+				},
+				{
+					"expectSent": [
+						{
+							"t": 17,
+							"f": 0,
+							"s": 1,
+							"p": "00c80000"
+						},
+						{
+							"t": 18,
+							"f": 0,
+							"s": 1,
+							"fill": [
+								97,
+								65536
+							]
+						},
+						{
+							"t": 17,
+							"f": 0,
+							"s": 3,
+							"p": "019d0000"
+						},
+						{
+							"t": 18,
+							"f": 1,
+							"s": 3,
+							"p": "6161616161"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "open",
+							"stream": 3,
+							"method": "POST",
+							"target": "/",
+							"headers": [],
+							"end": false
+						}
+					]
+				},
+				{
+					"expectState": {
+						"streams": {
+							"1": {
+								"sendCredit": 196608
+							},
+							"3": {
+								"state": "half_closed_local"
+							}
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 1,
+						"p": "00010000"
+					}
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 3,
+						"p": "0000000a"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "credit",
+							"stream": 1
+						}
+					]
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"expectState": {
+						"streams": {
+							"1": {
+								"sendCredit": 262144
+							},
+							"3": {
+								"sendCredit": 262139
+							}
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "relay-exchange-and-head-hygiene",
+			"description": "A GET end to end on the object; HEAD loses hop-by-hop, connection-listed, content-length and x-authproxy-* headers (§3.3).",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/admin?tab=2",
+					"headers": [
+						[
+							"accept",
+							"text/html"
+						],
+						[
+							"X-AuthProxy-Tunnel-Takeover",
+							"1"
+						],
+						[
+							"x-authproxy-tunnel-resume",
+							"tc_old"
+						],
+						[
+							"X-AuthProxy-Secret",
+							"origin-secret"
+						]
+					],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "03474554000c2f61646d696e3f7461623d32000200066163636570740009746578742f68746d6c0012782d6175746870726f78792d736563726574000d6f726967696e2d736563726574"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "00c80006000a636f6e6e656374696f6e0006782d64726f700006782d64726f7000013100117472616e736665722d656e636f64696e6700076368756e6b6564000e636f6e74656e742d6c656e6774680001350010782d6175746870726f78792d75736572001161646d696e406578616d706c652e636f6d000c636f6e74656e742d74797065000a746578742f706c61696e"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 1,
+						"p": "6161616161"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 200,
+							"headers": [
+								[
+									"content-type",
+									"text/plain"
+								]
+							],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 5,
+							"end": true
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 5
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000005"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"quiescent": true,
+						"connUncredited": 0,
+						"streams": {
+							"1": {
+								"state": "closed"
+							}
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "connector-exchange-and-open-hygiene",
+			"description": "A POST end to end on the CLI; OPEN loses hop-by-hop headers and expect (§3.3); response header names are lowercased.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 1,
+						"p": "04504f535400042f61706900050006657870656374000c3130302d636f6e74696e756500117472616e736665722d656e636f64696e6700076368756e6b6564000a636f6e6e656374696f6e0005636c6f7365000e636f6e74656e742d6c656e677468000231300012782d6175746870726f78792d736563726574000d6f726967696e2d736563726574"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "POST",
+							"target": "/api",
+							"headers": [
+								[
+									"content-length",
+									"10"
+								],
+								[
+									"x-authproxy-secret",
+									"origin-secret"
+								]
+							],
+							"end": false
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 1,
+						"p": "61616161616161616161"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 10,
+							"end": true
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 10
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 201,
+					"headers": [
+						[
+							"Content-Type",
+							"application/json"
+						]
+					],
+					"end": false
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 2,
+					"end": true
+				},
+				{
+					"expectSent": [
+						{
+							"t": 17,
+							"f": 0,
+							"s": 1,
+							"p": "00c90001000c636f6e74656e742d7479706500106170706c69636174696f6e2f6a736f6e"
+						},
+						{
+							"t": 18,
+							"f": 1,
+							"s": 1,
+							"p": "6161"
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "0000000a"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"quiescent": true,
+						"connUncredited": 0,
+						"connSendCredit": 4194302
+					}
+				}
+			]
+		},
+		{
+			"name": "never-opened-stream-relay",
+			"description": "A frame for a stream id at or above nextStreamId → close 4000.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 3,
+						"p": "61"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "never-opened-even-id-relay",
+			"description": "Even ids are reserved for CLI-initiated streams (none in v1): never opened → close 4000.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 3
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						},
+						{
+							"t": 16,
+							"f": 1,
+							"s": 3,
+							"p": "0347455400012f0000"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 2,
+						"p": "00c80000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "never-opened-stream-connector",
+			"description": "The CLI applies the rule with the highest OPEN id it has seen.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 3,
+						"p": "00000001"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "never-opened-reset-connector",
+			"description": "RESET for a stream above the highest OPEN id → close 4000.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"hex": "130000000001000000050000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "open-reused-id",
+			"description": "Ids are never reused within a connection: an OPEN at or below the highest seen → close 4000.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 3,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 3,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "open-even-id",
+			"description": "Only the object opens streams, on odd ids: an even OPEN → close 4000.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 2,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "open-gaps-allowed",
+			"description": "Ids only need to increase; skipped ids count as closed.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 5,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 3,
+						"p": "61616161"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 5,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						}
+					]
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"expectState": {
+						"connPendingCredit": 4,
+						"streams": {
+							"3": {
+								"state": "closed"
+							},
+							"7": {
+								"state": "idle"
+							}
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "refused-over-max-streams",
+			"description": "A CLI that receives an extra OPEN answers RESET REFUSED (§3.4).",
+			"role": "connector",
+			"established": {
+				"maxStreams": 2,
+				"window": 262144,
+				"connWindow": 524288
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 3,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 5,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 5,
+							"reset": {
+								"code": 4
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "open",
+							"stream": 3,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "reset",
+							"stream": 5,
+							"code": 4,
+							"by": "engine"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"activeStreams": 2
+					}
+				}
+			]
+		},
+		{
+			"name": "max-streams-counts-open-streams-only",
+			"description": "A stream that is closed but still holds unconsumed bytes does not take a slot; at most maxStreams such streams stay tracked.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 1,
+				"window": 262144,
+				"connWindow": 262144
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 1,
+						"p": "04504f535400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 1,
+						"p": "6161616161616161"
+					}
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 200,
+					"headers": [],
+					"end": true
+				},
+				{
+					"expectState": {
+						"activeStreams": 0,
+						"streams": {
+							"1": {
+								"state": "closed",
+								"held": 8
+							}
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 3,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "POST",
+							"target": "/",
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 8,
+							"end": true
+						},
+						{
+							"type": "open",
+							"stream": 3,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						}
+					]
+				},
+				{
+					"expectSent": [
+						{
+							"t": 17,
+							"f": 1,
+							"s": 1,
+							"p": "00c80000"
+						}
+					]
+				},
+				{
+					"op": "sendHead",
+					"stream": 3,
+					"status": 200,
+					"headers": [],
+					"end": true
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 5,
+						"p": "04504f535400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 5,
+						"p": "61616161"
+					}
+				},
+				{
+					"op": "sendHead",
+					"stream": 5,
+					"status": 200,
+					"headers": [],
+					"end": true
+				},
+				{
+					"expectState": {
+						"activeStreams": 0,
+						"streams": {
+							"5": {
+								"state": "closed",
+								"held": 4
+							}
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 7,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 17,
+							"f": 1,
+							"s": 3,
+							"p": "00c80000"
+						},
+						{
+							"t": 17,
+							"f": 1,
+							"s": 5,
+							"p": "00c80000"
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000008"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 5,
+							"method": "POST",
+							"target": "/",
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 5,
+							"len": 4,
+							"end": true
+						},
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 7,
+							"by": "engine"
+						},
+						{
+							"type": "open",
+							"stream": 7,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						}
+					]
+				},
+				{
+					"expectState": {
+						"streams": {
+							"1": {
+								"state": "closed",
+								"held": 0
+							},
+							"5": {
+								"held": 4
+							},
+							"7": {
+								"state": "half_closed_remote"
+							}
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "relay-max-streams-usage-error",
+			"description": "The object never exceeds maxStreams: openStream refuses locally.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 1,
+				"window": 262144,
+				"connWindow": 262144
+			},
+			"maxStreams": 1,
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"error": "max_streams"
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "data-after-end-stream-connector",
+			"description": "DATA after END_STREAM in the same direction → RESET PROTOCOL_ERROR; the bytes are credited.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "04504f535400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"p": "616161"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000003"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "POST",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "data-after-end-stream-relay",
+			"description": "The same rule on the object, after a HEAD with END_STREAM.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "POST",
+					"target": "/",
+					"headers": [],
+					"end": false,
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 1,
+						"s": 1,
+						"p": "00cc0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"p": "616161"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 0,
+							"s": 1,
+							"p": "04504f535400012f0000"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000003"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 204,
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "data-after-both-ends-is-late",
+			"description": "Once both directions ended, the stream is closed: more DATA is late (credited, no RESET).",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "00c80000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 1,
+						"p": "6161616161"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"p": "616161"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 200,
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 5,
+							"end": true
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connPendingCredit": 3,
+						"streams": {
+							"1": {
+								"state": "closed",
+								"held": 5
+							}
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "data-before-head",
+			"description": "Response DATA before HEAD → RESET PROTOCOL_ERROR.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"p": "616161"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000003"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "second-head",
+			"description": "A second HEAD on a stream → RESET PROTOCOL_ERROR.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "00c80000"
+					}
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "01f40000"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 200,
+							"headers": [],
+							"end": false
+						},
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "open-header-injection",
+			"description": "CR/LF in a request header value never reaches the local app: RESET PROTOCOL_ERROR, no open event; the body that follows is credited.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 0,
+						"s": 1,
+						"p": "0347455400012f00010006782d6576696c000e610d0a496e6a65637465643a2031"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 1,
+							"by": "engine"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"p": "6161616161"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000005"
+						}
+					]
+				},
+				{
+					"expectEvents": []
+				}
+			]
+		},
+		{
+			"name": "open-target-smuggling",
+			"description": "A request target that is not origin-form → RESET PROTOCOL_ERROR (§3.8: the CLI is no SSRF tool).",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "034745540027687474703a2f2f3136392e3235342e3136392e3235342f6c61746573742f6d6574612d646174610000"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 1,
+							"by": "engine"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "open-head-too-large",
+			"description": "More than 256 request headers → RESET HEAD_TOO_LARGE.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f01010003782d300001310003782d310001310003782d320001310003782d330001310003782d340001310003782d350001310003782d360001310003782d370001310003782d380001310003782d390001310004782d31300001310004782d31310001310004782d31320001310004782d31330001310004782d31340001310004782d31350001310004782d31360001310004782d31370001310004782d31380001310004782d31390001310004782d32300001310004782d32310001310004782d32320001310004782d32330001310004782d32340001310004782d32350001310004782d32360001310004782d32370001310004782d32380001310004782d32390001310004782d33300001310004782d33310001310004782d33320001310004782d33330001310004782d33340001310004782d33350001310004782d33360001310004782d33370001310004782d33380001310004782d33390001310004782d34300001310004782d34310001310004782d34320001310004782d34330001310004782d34340001310004782d34350001310004782d34360001310004782d34370001310004782d34380001310004782d34390001310004782d35300001310004782d35310001310004782d35320001310004782d35330001310004782d35340001310004782d35350001310004782d35360001310004782d35370001310004782d35380001310004782d35390001310004782d36300001310004782d36310001310004782d36320001310004782d36330001310004782d36340001310004782d36350001310004782d36360001310004782d36370001310004782d36380001310004782d36390001310004782d37300001310004782d37310001310004782d37320001310004782d37330001310004782d37340001310004782d37350001310004782d37360001310004782d37370001310004782d37380001310004782d37390001310004782d38300001310004782d38310001310004782d38320001310004782d38330001310004782d38340001310004782d38350001310004782d38360001310004782d38370001310004782d38380001310004782d38390001310004782d39300001310004782d39310001310004782d39320001310004782d39330001310004782d39340001310004782d39350001310004782d39360001310004782d39370001310004782d39380001310004782d39390001310005782d3130300001310005782d3130310001310005782d3130320001310005782d3130330001310005782d3130340001310005782d3130350001310005782d3130360001310005782d3130370001310005782d3130380001310005782d3130390001310005782d3131300001310005782d3131310001310005782d3131320001310005782d3131330001310005782d3131340001310005782d3131350001310005782d3131360001310005782d3131370001310005782d3131380001310005782d3131390001310005782d3132300001310005782d3132310001310005782d3132320001310005782d3132330001310005782d3132340001310005782d3132350001310005782d3132360001310005782d3132370001310005782d3132380001310005782d3132390001310005782d3133300001310005782d3133310001310005782d3133320001310005782d3133330001310005782d3133340001310005782d3133350001310005782d3133360001310005782d3133370001310005782d3133380001310005782d3133390001310005782d3134300001310005782d3134310001310005782d3134320001310005782d3134330001310005782d3134340001310005782d3134350001310005782d3134360001310005782d3134370001310005782d3134380001310005782d3134390001310005782d3135300001310005782d3135310001310005782d3135320001310005782d3135330001310005782d3135340001310005782d3135350001310005782d3135360001310005782d3135370001310005782d3135380001310005782d3135390001310005782d3136300001310005782d3136310001310005782d3136320001310005782d3136330001310005782d3136340001310005782d3136350001310005782d3136360001310005782d3136370001310005782d3136380001310005782d3136390001310005782d3137300001310005782d3137310001310005782d3137320001310005782d3137330001310005782d3137340001310005782d3137350001310005782d3137360001310005782d3137370001310005782d3137380001310005782d3137390001310005782d3138300001310005782d3138310001310005782d3138320001310005782d3138330001310005782d3138340001310005782d3138350001310005782d3138360001310005782d3138370001310005782d3138380001310005782d3138390001310005782d3139300001310005782d3139310001310005782d3139320001310005782d3139330001310005782d3139340001310005782d3139350001310005782d3139360001310005782d3139370001310005782d3139380001310005782d3139390001310005782d3230300001310005782d3230310001310005782d3230320001310005782d3230330001310005782d3230340001310005782d3230350001310005782d3230360001310005782d3230370001310005782d3230380001310005782d3230390001310005782d3231300001310005782d3231310001310005782d3231320001310005782d3231330001310005782d3231340001310005782d3231350001310005782d3231360001310005782d3231370001310005782d3231380001310005782d3231390001310005782d3232300001310005782d3232310001310005782d3232320001310005782d3232330001310005782d3232340001310005782d3232350001310005782d3232360001310005782d3232370001310005782d3232380001310005782d3232390001310005782d3233300001310005782d3233310001310005782d3233320001310005782d3233330001310005782d3233340001310005782d3233350001310005782d3233360001310005782d3233370001310005782d3233380001310005782d3233390001310005782d3234300001310005782d3234310001310005782d3234320001310005782d3234330001310005782d3234340001310005782d3234350001310005782d3234360001310005782d3234370001310005782d3234380001310005782d3234390001310005782d3235300001310005782d3235310001310005782d3235320001310005782d3235330001310005782d3235340001310005782d3235350001310005782d323536000131"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 8
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 8,
+							"by": "engine"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "head-header-injection",
+			"description": "LF in a response header value → RESET PROTOCOL_ERROR on the object; relay() returns `protocol`.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "00c80001000a7365742d636f6f6b69650017613d620a7365742d636f6f6b69653a2061646d696e3d31"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "head-too-large",
+			"description": "A response head over the limits → RESET HEAD_TOO_LARGE (§3.3).",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": [
+							"00c800010005782d6269674001",
+							{
+								"fill": [
+									118,
+									16385
+								]
+							}
+						]
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 8
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 8,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "request-head-too-large-is-431",
+			"description": "A request head over the limits is refused before a stream opens (the object answers 431); no id is used.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [
+						[
+							"x-0",
+							"1"
+						],
+						[
+							"x-1",
+							"1"
+						],
+						[
+							"x-2",
+							"1"
+						],
+						[
+							"x-3",
+							"1"
+						],
+						[
+							"x-4",
+							"1"
+						],
+						[
+							"x-5",
+							"1"
+						],
+						[
+							"x-6",
+							"1"
+						],
+						[
+							"x-7",
+							"1"
+						],
+						[
+							"x-8",
+							"1"
+						],
+						[
+							"x-9",
+							"1"
+						],
+						[
+							"x-10",
+							"1"
+						],
+						[
+							"x-11",
+							"1"
+						],
+						[
+							"x-12",
+							"1"
+						],
+						[
+							"x-13",
+							"1"
+						],
+						[
+							"x-14",
+							"1"
+						],
+						[
+							"x-15",
+							"1"
+						],
+						[
+							"x-16",
+							"1"
+						],
+						[
+							"x-17",
+							"1"
+						],
+						[
+							"x-18",
+							"1"
+						],
+						[
+							"x-19",
+							"1"
+						],
+						[
+							"x-20",
+							"1"
+						],
+						[
+							"x-21",
+							"1"
+						],
+						[
+							"x-22",
+							"1"
+						],
+						[
+							"x-23",
+							"1"
+						],
+						[
+							"x-24",
+							"1"
+						],
+						[
+							"x-25",
+							"1"
+						],
+						[
+							"x-26",
+							"1"
+						],
+						[
+							"x-27",
+							"1"
+						],
+						[
+							"x-28",
+							"1"
+						],
+						[
+							"x-29",
+							"1"
+						],
+						[
+							"x-30",
+							"1"
+						],
+						[
+							"x-31",
+							"1"
+						],
+						[
+							"x-32",
+							"1"
+						],
+						[
+							"x-33",
+							"1"
+						],
+						[
+							"x-34",
+							"1"
+						],
+						[
+							"x-35",
+							"1"
+						],
+						[
+							"x-36",
+							"1"
+						],
+						[
+							"x-37",
+							"1"
+						],
+						[
+							"x-38",
+							"1"
+						],
+						[
+							"x-39",
+							"1"
+						],
+						[
+							"x-40",
+							"1"
+						],
+						[
+							"x-41",
+							"1"
+						],
+						[
+							"x-42",
+							"1"
+						],
+						[
+							"x-43",
+							"1"
+						],
+						[
+							"x-44",
+							"1"
+						],
+						[
+							"x-45",
+							"1"
+						],
+						[
+							"x-46",
+							"1"
+						],
+						[
+							"x-47",
+							"1"
+						],
+						[
+							"x-48",
+							"1"
+						],
+						[
+							"x-49",
+							"1"
+						],
+						[
+							"x-50",
+							"1"
+						],
+						[
+							"x-51",
+							"1"
+						],
+						[
+							"x-52",
+							"1"
+						],
+						[
+							"x-53",
+							"1"
+						],
+						[
+							"x-54",
+							"1"
+						],
+						[
+							"x-55",
+							"1"
+						],
+						[
+							"x-56",
+							"1"
+						],
+						[
+							"x-57",
+							"1"
+						],
+						[
+							"x-58",
+							"1"
+						],
+						[
+							"x-59",
+							"1"
+						],
+						[
+							"x-60",
+							"1"
+						],
+						[
+							"x-61",
+							"1"
+						],
+						[
+							"x-62",
+							"1"
+						],
+						[
+							"x-63",
+							"1"
+						],
+						[
+							"x-64",
+							"1"
+						],
+						[
+							"x-65",
+							"1"
+						],
+						[
+							"x-66",
+							"1"
+						],
+						[
+							"x-67",
+							"1"
+						],
+						[
+							"x-68",
+							"1"
+						],
+						[
+							"x-69",
+							"1"
+						],
+						[
+							"x-70",
+							"1"
+						],
+						[
+							"x-71",
+							"1"
+						],
+						[
+							"x-72",
+							"1"
+						],
+						[
+							"x-73",
+							"1"
+						],
+						[
+							"x-74",
+							"1"
+						],
+						[
+							"x-75",
+							"1"
+						],
+						[
+							"x-76",
+							"1"
+						],
+						[
+							"x-77",
+							"1"
+						],
+						[
+							"x-78",
+							"1"
+						],
+						[
+							"x-79",
+							"1"
+						],
+						[
+							"x-80",
+							"1"
+						],
+						[
+							"x-81",
+							"1"
+						],
+						[
+							"x-82",
+							"1"
+						],
+						[
+							"x-83",
+							"1"
+						],
+						[
+							"x-84",
+							"1"
+						],
+						[
+							"x-85",
+							"1"
+						],
+						[
+							"x-86",
+							"1"
+						],
+						[
+							"x-87",
+							"1"
+						],
+						[
+							"x-88",
+							"1"
+						],
+						[
+							"x-89",
+							"1"
+						],
+						[
+							"x-90",
+							"1"
+						],
+						[
+							"x-91",
+							"1"
+						],
+						[
+							"x-92",
+							"1"
+						],
+						[
+							"x-93",
+							"1"
+						],
+						[
+							"x-94",
+							"1"
+						],
+						[
+							"x-95",
+							"1"
+						],
+						[
+							"x-96",
+							"1"
+						],
+						[
+							"x-97",
+							"1"
+						],
+						[
+							"x-98",
+							"1"
+						],
+						[
+							"x-99",
+							"1"
+						],
+						[
+							"x-100",
+							"1"
+						],
+						[
+							"x-101",
+							"1"
+						],
+						[
+							"x-102",
+							"1"
+						],
+						[
+							"x-103",
+							"1"
+						],
+						[
+							"x-104",
+							"1"
+						],
+						[
+							"x-105",
+							"1"
+						],
+						[
+							"x-106",
+							"1"
+						],
+						[
+							"x-107",
+							"1"
+						],
+						[
+							"x-108",
+							"1"
+						],
+						[
+							"x-109",
+							"1"
+						],
+						[
+							"x-110",
+							"1"
+						],
+						[
+							"x-111",
+							"1"
+						],
+						[
+							"x-112",
+							"1"
+						],
+						[
+							"x-113",
+							"1"
+						],
+						[
+							"x-114",
+							"1"
+						],
+						[
+							"x-115",
+							"1"
+						],
+						[
+							"x-116",
+							"1"
+						],
+						[
+							"x-117",
+							"1"
+						],
+						[
+							"x-118",
+							"1"
+						],
+						[
+							"x-119",
+							"1"
+						],
+						[
+							"x-120",
+							"1"
+						],
+						[
+							"x-121",
+							"1"
+						],
+						[
+							"x-122",
+							"1"
+						],
+						[
+							"x-123",
+							"1"
+						],
+						[
+							"x-124",
+							"1"
+						],
+						[
+							"x-125",
+							"1"
+						],
+						[
+							"x-126",
+							"1"
+						],
+						[
+							"x-127",
+							"1"
+						],
+						[
+							"x-128",
+							"1"
+						],
+						[
+							"x-129",
+							"1"
+						],
+						[
+							"x-130",
+							"1"
+						],
+						[
+							"x-131",
+							"1"
+						],
+						[
+							"x-132",
+							"1"
+						],
+						[
+							"x-133",
+							"1"
+						],
+						[
+							"x-134",
+							"1"
+						],
+						[
+							"x-135",
+							"1"
+						],
+						[
+							"x-136",
+							"1"
+						],
+						[
+							"x-137",
+							"1"
+						],
+						[
+							"x-138",
+							"1"
+						],
+						[
+							"x-139",
+							"1"
+						],
+						[
+							"x-140",
+							"1"
+						],
+						[
+							"x-141",
+							"1"
+						],
+						[
+							"x-142",
+							"1"
+						],
+						[
+							"x-143",
+							"1"
+						],
+						[
+							"x-144",
+							"1"
+						],
+						[
+							"x-145",
+							"1"
+						],
+						[
+							"x-146",
+							"1"
+						],
+						[
+							"x-147",
+							"1"
+						],
+						[
+							"x-148",
+							"1"
+						],
+						[
+							"x-149",
+							"1"
+						],
+						[
+							"x-150",
+							"1"
+						],
+						[
+							"x-151",
+							"1"
+						],
+						[
+							"x-152",
+							"1"
+						],
+						[
+							"x-153",
+							"1"
+						],
+						[
+							"x-154",
+							"1"
+						],
+						[
+							"x-155",
+							"1"
+						],
+						[
+							"x-156",
+							"1"
+						],
+						[
+							"x-157",
+							"1"
+						],
+						[
+							"x-158",
+							"1"
+						],
+						[
+							"x-159",
+							"1"
+						],
+						[
+							"x-160",
+							"1"
+						],
+						[
+							"x-161",
+							"1"
+						],
+						[
+							"x-162",
+							"1"
+						],
+						[
+							"x-163",
+							"1"
+						],
+						[
+							"x-164",
+							"1"
+						],
+						[
+							"x-165",
+							"1"
+						],
+						[
+							"x-166",
+							"1"
+						],
+						[
+							"x-167",
+							"1"
+						],
+						[
+							"x-168",
+							"1"
+						],
+						[
+							"x-169",
+							"1"
+						],
+						[
+							"x-170",
+							"1"
+						],
+						[
+							"x-171",
+							"1"
+						],
+						[
+							"x-172",
+							"1"
+						],
+						[
+							"x-173",
+							"1"
+						],
+						[
+							"x-174",
+							"1"
+						],
+						[
+							"x-175",
+							"1"
+						],
+						[
+							"x-176",
+							"1"
+						],
+						[
+							"x-177",
+							"1"
+						],
+						[
+							"x-178",
+							"1"
+						],
+						[
+							"x-179",
+							"1"
+						],
+						[
+							"x-180",
+							"1"
+						],
+						[
+							"x-181",
+							"1"
+						],
+						[
+							"x-182",
+							"1"
+						],
+						[
+							"x-183",
+							"1"
+						],
+						[
+							"x-184",
+							"1"
+						],
+						[
+							"x-185",
+							"1"
+						],
+						[
+							"x-186",
+							"1"
+						],
+						[
+							"x-187",
+							"1"
+						],
+						[
+							"x-188",
+							"1"
+						],
+						[
+							"x-189",
+							"1"
+						],
+						[
+							"x-190",
+							"1"
+						],
+						[
+							"x-191",
+							"1"
+						],
+						[
+							"x-192",
+							"1"
+						],
+						[
+							"x-193",
+							"1"
+						],
+						[
+							"x-194",
+							"1"
+						],
+						[
+							"x-195",
+							"1"
+						],
+						[
+							"x-196",
+							"1"
+						],
+						[
+							"x-197",
+							"1"
+						],
+						[
+							"x-198",
+							"1"
+						],
+						[
+							"x-199",
+							"1"
+						],
+						[
+							"x-200",
+							"1"
+						],
+						[
+							"x-201",
+							"1"
+						],
+						[
+							"x-202",
+							"1"
+						],
+						[
+							"x-203",
+							"1"
+						],
+						[
+							"x-204",
+							"1"
+						],
+						[
+							"x-205",
+							"1"
+						],
+						[
+							"x-206",
+							"1"
+						],
+						[
+							"x-207",
+							"1"
+						],
+						[
+							"x-208",
+							"1"
+						],
+						[
+							"x-209",
+							"1"
+						],
+						[
+							"x-210",
+							"1"
+						],
+						[
+							"x-211",
+							"1"
+						],
+						[
+							"x-212",
+							"1"
+						],
+						[
+							"x-213",
+							"1"
+						],
+						[
+							"x-214",
+							"1"
+						],
+						[
+							"x-215",
+							"1"
+						],
+						[
+							"x-216",
+							"1"
+						],
+						[
+							"x-217",
+							"1"
+						],
+						[
+							"x-218",
+							"1"
+						],
+						[
+							"x-219",
+							"1"
+						],
+						[
+							"x-220",
+							"1"
+						],
+						[
+							"x-221",
+							"1"
+						],
+						[
+							"x-222",
+							"1"
+						],
+						[
+							"x-223",
+							"1"
+						],
+						[
+							"x-224",
+							"1"
+						],
+						[
+							"x-225",
+							"1"
+						],
+						[
+							"x-226",
+							"1"
+						],
+						[
+							"x-227",
+							"1"
+						],
+						[
+							"x-228",
+							"1"
+						],
+						[
+							"x-229",
+							"1"
+						],
+						[
+							"x-230",
+							"1"
+						],
+						[
+							"x-231",
+							"1"
+						],
+						[
+							"x-232",
+							"1"
+						],
+						[
+							"x-233",
+							"1"
+						],
+						[
+							"x-234",
+							"1"
+						],
+						[
+							"x-235",
+							"1"
+						],
+						[
+							"x-236",
+							"1"
+						],
+						[
+							"x-237",
+							"1"
+						],
+						[
+							"x-238",
+							"1"
+						],
+						[
+							"x-239",
+							"1"
+						],
+						[
+							"x-240",
+							"1"
+						],
+						[
+							"x-241",
+							"1"
+						],
+						[
+							"x-242",
+							"1"
+						],
+						[
+							"x-243",
+							"1"
+						],
+						[
+							"x-244",
+							"1"
+						],
+						[
+							"x-245",
+							"1"
+						],
+						[
+							"x-246",
+							"1"
+						],
+						[
+							"x-247",
+							"1"
+						],
+						[
+							"x-248",
+							"1"
+						],
+						[
+							"x-249",
+							"1"
+						],
+						[
+							"x-250",
+							"1"
+						],
+						[
+							"x-251",
+							"1"
+						],
+						[
+							"x-252",
+							"1"
+						],
+						[
+							"x-253",
+							"1"
+						],
+						[
+							"x-254",
+							"1"
+						],
+						[
+							"x-255",
+							"1"
+						],
+						[
+							"x-256",
+							"1"
+						]
+					],
+					"end": true,
+					"error": "head:too_large"
+				},
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					"headers": [],
+					"end": true,
+					"error": "head:too_large"
+				},
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [
+						[
+							"x-a",
+							"b\r\nc"
+						]
+					],
+					"end": true,
+					"error": "head:protocol"
+				},
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "response-head-invalid-local",
+			"description": "The CLI cannot send an invalid response head: it resets instead.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 200,
+					"headers": [
+						[
+							"x-a",
+							"b\nc"
+						]
+					],
+					"end": false,
+					"error": "head:protocol"
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 101,
+					"headers": [],
+					"end": false,
+					"error": "head:protocol"
+				},
+				{
+					"op": "reset",
+					"stream": 1,
+					"code": 1
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "unknown-extension-ignored",
+			"description": "Extension frames are ignored mid-connection and change nothing.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"hex": "800000000000000078"
+					}
+				},
+				{
+					"recv": {
+						"hex": "fe01000000010000667574757265"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						}
+					]
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"expectState": {
+						"activeStreams": 1
+					}
+				}
+			]
+		},
+		{
+			"name": "unknown-type-closes",
+			"description": "An unknown type below 0x80 → close 4000.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"hex": "1500000000010000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "reserved-ws-type-closes",
+			"description": "The WebSocket passthrough range 0x30–0x33 needs feature `ws` (v1.1); in v1 → close 4000.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"hex": "3100000000010000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "oversize-message-closes",
+			"description": "A message over 65,544 bytes → close 4000.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"hex": [
+							"120000000001",
+							{
+								"fill": [
+									0,
+									65539
+								]
+							}
+						]
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "closed-session-ignores-input",
+			"description": "After a close, further messages are ignored.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"hex": "0102"
+					}
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 0,
+						"p": "00000001"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "notice-valid",
+			"description": "A quota NOTICE becomes a line built from its numbers; the same one again is shown once.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 4,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"kind": "quota",
+							"metric": "awake",
+							"pct": 80,
+							"used": 460800,
+							"limit": 576000,
+							"unit": "s"
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 4,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"kind": "quota",
+							"metric": "awake",
+							"pct": 80,
+							"used": 460800,
+							"limit": 576000,
+							"unit": "s"
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "notice",
+							"line": "80 % of this month's tunnel awake time used (128 h of 160 h)"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "notice-unknown-kind",
+			"description": "An unknown kind is ignored silently.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 4,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"kind": "maintenance",
+							"at": "2026-12-01"
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 4,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"kind": "quota",
+							"metric": "requests",
+							"pct": 1
+						}
+					}
+				},
+				{
+					"expectEvents": []
+				},
+				{
+					"expectSent": []
+				}
+			]
+		},
+		{
+			"name": "notice-escape-sequences",
+			"description": "Escape sequences and control bytes in string fields are never printed: the line comes from numbers only.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 4,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"kind": "quota",
+							"metric": "transfer",
+							"pct": "\u001b[31m100",
+							"used": 2000000000,
+							"limit": 2000000000,
+							"unit": "B",
+							"msg": "\u001b]0;owned\u0007\u001b[2J\r\n"
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 4,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"kind": "quota",
+							"metric": "awake\u001b[2J",
+							"pct": 80
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "notice",
+							"line": "100 % of this month's tunnel transfer used (2 GB of 2 GB)"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "notice-oversize",
+			"description": "A NOTICE payload over 1 KiB → close 4000.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 4,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"kind": "quota",
+							"metric": "awake",
+							"pct": 80,
+							"pad": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "notice-before-welcome",
+			"description": "NOTICE before WELCOME → close 4000.",
+			"role": "connector",
+			"steps": [
+				{
+					"op": "hello",
+					"cli": "0.4.0",
+					"os": "darwin-arm64",
+					"features": []
+				},
+				{
+					"expectSent": [
+						{
+							"t": 1,
+							"f": 0,
+							"s": 0,
+							"json": {
+								"v": 1,
+								"cli": "0.4.0",
+								"os": "darwin-arm64",
+								"features": []
+							}
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 4,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"kind": "quota",
+							"metric": "awake",
+							"pct": 80
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "notice-to-relay",
+			"description": "NOTICE only travels DO → CLI.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 4,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"kind": "quota",
+							"metric": "awake",
+							"pct": 80
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "handshake-clamps-hello",
+			"description": "HELLO windows are requests: clamped to [64 KiB, tier] and announced in WELCOME.",
+			"role": "relay",
+			"maxStreams": 16,
+			"steps": [
+				{
+					"recv": {
+						"t": 1,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"v": 1,
+							"cli": "0.4.0",
+							"os": "darwin-arm64",
+							"features": [],
+							"window": 1048576,
+							"connWindow": 1
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "hello",
+							"window": 262144,
+							"connWindow": 65536
+						}
+					]
+				},
+				{
+					"op": "welcome",
+					"fields": {
+						"connectorId": "tc_vector",
+						"siteUrl": "https://vector.on.authproxy.app",
+						"pingSeconds": 30,
+						"maxFramesPerSec": 2000
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 2,
+							"f": 0,
+							"s": 0,
+							"json": {
+								"connectorId": "tc_vector",
+								"siteUrl": "https://vector.on.authproxy.app",
+								"pingSeconds": 30,
+								"maxFramesPerSec": 2000,
+								"maxStreams": 16,
+								"window": 262144,
+								"connWindow": 65536,
+								"maxFrame": 65536,
+								"features": []
+							}
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connSendCredit": 65536,
+						"connRecvCredit": 65536
+					}
+				}
+			]
+		},
+		{
+			"name": "handshake-connector",
+			"description": "The CLI sends HELLO, then uses the WELCOME values.",
+			"role": "connector",
+			"steps": [
+				{
+					"op": "hello",
+					"cli": "0.4.0",
+					"os": "darwin-arm64",
+					"features": [],
+					"window": 262144,
+					"connWindow": 4194304
+				},
+				{
+					"expectSent": [
+						{
+							"t": 1,
+							"f": 0,
+							"s": 0,
+							"json": {
+								"v": 1,
+								"cli": "0.4.0",
+								"os": "darwin-arm64",
+								"features": [],
+								"window": 262144,
+								"connWindow": 4194304
+							}
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 2,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"connectorId": "tc_vector",
+							"siteUrl": "https://vector.on.authproxy.app",
+							"pingSeconds": 30,
+							"maxFramesPerSec": 2000,
+							"maxStreams": 16,
+							"window": 131072,
+							"connWindow": 2097152,
+							"maxFrame": 65536,
+							"features": []
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "welcome"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connSendCredit": 2097152,
+						"connRecvCredit": 2097152
+					}
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						}
+					]
+				},
+				{
+					"expectState": {
+						"streams": {
+							"1": {
+								"sendCredit": 131072,
+								"recvCredit": 131072
+							}
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "frame-before-hello",
+			"description": "Before HELLO only HELLO (or GOAWAY) is legal.",
+			"role": "relay",
+			"maxStreams": 16,
+			"steps": [
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 0,
+						"p": "00000001"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "second-hello",
+			"description": "A second HELLO → close 4000.",
+			"role": "relay",
+			"maxStreams": 16,
+			"steps": [
+				{
+					"recv": {
+						"t": 1,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"v": 1,
+							"cli": "0.4.0",
+							"os": "darwin-arm64",
+							"features": []
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 1,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"v": 1,
+							"cli": "0.4.0",
+							"os": "darwin-arm64",
+							"features": []
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "hello",
+							"window": 262144,
+							"connWindow": 4194304
+						},
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "hello-after-welcome",
+			"description": "HELLO on an open connection → close 4000.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 1,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"v": 1,
+							"cli": "0.4.0",
+							"os": "darwin-arm64",
+							"features": []
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "open-before-welcome",
+			"description": "No OPEN before WELCOME.",
+			"role": "connector",
+			"steps": [
+				{
+					"op": "hello",
+					"cli": "0.4.0",
+					"os": "darwin-arm64",
+					"features": []
+				},
+				{
+					"expectSent": [
+						{
+							"t": 1,
+							"f": 0,
+							"s": 0,
+							"json": {
+								"v": 1,
+								"cli": "0.4.0",
+								"os": "darwin-arm64",
+								"features": []
+							}
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "welcome-before-hello",
+			"description": "WELCOME before the CLI sent HELLO → close 4000.",
+			"role": "connector",
+			"steps": [
+				{
+					"recv": {
+						"t": 2,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"connectorId": "tc_vector",
+							"siteUrl": "https://vector.on.authproxy.app",
+							"pingSeconds": 30,
+							"maxFramesPerSec": 2000,
+							"maxStreams": 16,
+							"window": 262144,
+							"connWindow": 4194304,
+							"maxFrame": 65536,
+							"features": []
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "second-welcome",
+			"description": "A second WELCOME → close 4000.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 2,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"connectorId": "tc_vector",
+							"siteUrl": "https://vector.on.authproxy.app",
+							"pingSeconds": 30,
+							"maxFramesPerSec": 2000,
+							"maxStreams": 16,
+							"window": 262144,
+							"connWindow": 4194304,
+							"maxFrame": 65536,
+							"features": []
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "wrong-direction-open-to-relay",
+			"description": "OPEN only travels DO → CLI.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "wrong-direction-head-to-connector",
+			"description": "HEAD only travels CLI → DO.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "00c80000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "wrong-direction-hello-to-connector",
+			"description": "HELLO only travels CLI → DO.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 1,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"v": 1,
+							"cli": "0.4.0",
+							"os": "darwin-arm64",
+							"features": []
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "wrong-direction-welcome-to-relay",
+			"description": "WELCOME only travels DO → CLI.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 2,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"connectorId": "tc_vector",
+							"siteUrl": "https://vector.on.authproxy.app",
+							"pingSeconds": 30,
+							"maxFramesPerSec": 2000,
+							"maxStreams": 16,
+							"window": 262144,
+							"connWindow": 4194304,
+							"maxFrame": 65536,
+							"features": []
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "keepalive-connector",
+			"description": "\"pong\" is the only text a CLI accepts.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recvText": "pong"
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "pong"
+						}
+					]
+				},
+				{
+					"recvText": "PONG"
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "keepalive-relay",
+			"description": "\"ping\" is the only text the object accepts (the runtime usually answers it).",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recvText": "ping"
+				},
+				{
+					"expectEvents": []
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"recvText": "pong"
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "goaway-from-cli-refuses-unprocessed",
+			"description": "GOAWAY(last=1) from the CLI: stream 3 was not processed and ends as refused; no new stream opens.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 3
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						},
+						{
+							"t": 16,
+							"f": 1,
+							"s": 3,
+							"p": "0347455400012f0000"
+						}
+					]
+				},
+				{
+					"recv": {
+						"hex": "03000000000000000000000100000000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "goaway",
+							"lastStreamId": 1,
+							"code": 0
+						},
+						{
+							"type": "reset",
+							"stream": 3,
+							"code": 4,
+							"by": "goaway"
+						}
+					]
+				},
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"error": "going_away"
+				},
+				{
+					"recv": {
+						"hex": "130000000003000000040000"
+					}
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 1,
+						"s": 1,
+						"p": "00c80000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 200,
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectSent": []
+				}
+			]
+		},
+		{
+			"name": "goaway-from-relay",
+			"description": "The object sends GOAWAY(1) with the last id it opened; it opens nothing after.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"expectId": 1
+				},
+				{
+					"op": "goAway",
+					"code": 1
+				},
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"error": "going_away"
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 1,
+							"p": "0347455400012f0000"
+						},
+						{
+							"t": 3,
+							"f": 0,
+							"s": 0,
+							"goaway": {
+								"last": 1,
+								"code": 1
+							}
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "goaway-from-connector-refuses-new-open",
+			"description": "After the CLI sent GOAWAY, an OPEN that crossed it is refused.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"op": "goAway",
+					"code": 0
+				},
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 3,
+							"f": 0,
+							"s": 0,
+							"goaway": {
+								"last": 0,
+								"code": 0
+							}
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 4
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 4,
+							"by": "engine"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "goaway-received-by-connector",
+			"description": "The CLI sees GOAWAY from the object; streams in flight continue.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"recv": {
+						"hex": "03000000000000000000000100010008647261696e696e67"
+					}
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 200,
+					"headers": [],
+					"end": true
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "goaway",
+							"lastStreamId": 1,
+							"code": 1
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectSent": [
+						{
+							"t": 17,
+							"f": 1,
+							"s": 1,
+							"p": "00c80000"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "goaway-before-hello",
+			"description": "GOAWAY is legal before the handshake (an object refusing the connection).",
+			"role": "connector",
+			"steps": [
+				{
+					"recv": {
+						"hex": "0300000000000000000000000fa40000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "goaway",
+							"lastStreamId": 0,
+							"code": 4004
+						}
+					]
+				},
+				{
+					"expectState": {
+						"quiescent": true
+					}
+				}
+			]
+		},
+		{
+			"name": "usage-errors-connector",
+			"description": "Local misuse throws without changing state.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"maxFrame": 1024
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 16,
+						"f": 1,
+						"s": 1,
+						"p": "0347455400012f0000"
+					}
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 10,
+					"error": "head_not_sent"
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 200,
+					"headers": [],
+					"end": false
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 200,
+					"headers": [],
+					"end": false,
+					"error": "head_already_sent"
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 1025,
+					"error": "payload_too_large"
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 1024
+				},
+				{
+					"op": "sendData",
+					"stream": 9,
+					"len": 1,
+					"error": "stream_not_writable"
+				},
+				{
+					"op": "sendHead",
+					"stream": 9,
+					"status": 200,
+					"headers": [],
+					"end": false,
+					"error": "stream_not_writable"
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 1,
+					"error": "over_consume"
+				},
+				{
+					"op": "endStream",
+					"stream": 1
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 1,
+					"error": "stream_not_writable"
+				},
+				{
+					"expectSent": [
+						{
+							"t": 17,
+							"f": 0,
+							"s": 1,
+							"p": "00c80000"
+						},
+						{
+							"t": 18,
+							"f": 0,
+							"s": 1,
+							"fill": [
+								97,
+								1024
+							]
+						},
+						{
+							"t": 18,
+							"f": 1,
+							"s": 1,
+							"p": ""
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "open",
+							"stream": 1,
+							"method": "GET",
+							"target": "/",
+							"headers": [],
+							"end": true
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "usage-errors-relay",
+			"description": "No stream before WELCOME.",
+			"role": "relay",
+			"maxStreams": 16,
+			"steps": [
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/",
+					"headers": [],
+					"end": true,
+					"error": "not_ready"
+				},
+				{
+					"op": "welcome",
+					"fields": {
+						"connectorId": "tc_vector",
+						"siteUrl": "https://vector.on.authproxy.app",
+						"pingSeconds": 30,
+						"maxFramesPerSec": 2000
+					},
+					"error": "wrong_phase"
+				},
+				{
+					"expectSent": []
+				}
+			]
+		}
+	]
+}

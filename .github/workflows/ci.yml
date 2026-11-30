@@ -1,0 +1,117 @@
+# Checks for every pull request and every push to main. Nothing here publishes.
+# The Rust jobs live in getauthproxy/.github as reusable workflows (shared with other repositories).
+# The container image is checked by docker.yml.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # fmt, clippy -D warnings, tests on Linux/macOS/Windows (incl. the shared protocol vectors), MSRV,
+  # cargo-deny, static musl, secret scan.
+  rust:
+    uses: getauthproxy/.github/.github/workflows/rust-ci.yml@844c124d2ec09605d3882b795877f7e6c3b89e10 # v1.0.1
+    with:
+      msrv: "1.85"
+      static-bin: authproxy-connector
+    permissions:
+      contents: read
+
+  # The protocol vectors are vendored from the AuthProxy relay's source (scripts/sync-vectors.sh).
+  # A hand edit here would let the connector drift from the relay: the files must match SHA256SUMS,
+  # which only the sync script writes.
+  vectors:
+    name: vectors unchanged
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check vectors/SHA256SUMS
+        working-directory: vectors
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          listed="$(awk '{print $2}' SHA256SUMS | sort)"
+          present="$(find . -maxdepth 1 -type f ! -name SHA256SUMS ! -name SOURCE -printf '%f\n' | sort)"
+          if [ "$listed" != "$present" ]; then
+            echo "::error::vectors/ has files not in SHA256SUMS (or misses some). Run scripts/sync-vectors.sh."
+            exit 1
+          fi
+
+  # The release build for all five targets, as a dry run (nothing is published).
+  release-dry-run:
+    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@844c124d2ec09605d3882b795877f7e6c3b89e10 # v1.0.1
+    with:
+      bin: authproxy-connector
+    permissions:
+      contents: read
+
+  # The installers, run against the dry-run release served from localhost.
+  installers:
+    name: installer (${{ matrix.os }})
+    needs: release-dry-run
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+      - name: install.sh
+        if: runner.os != 'Windows'
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
+          sleep 2
+          # The real script only accepts https; the test server is plain http on loopback.
+          sed "s/--proto '=https' --tlsv1.2 //" install.sh > "$RUNNER_TEMP/install.sh"
+          AUTHPROXY_CONNECTOR_DOWNLOAD_URL=http://127.0.0.1:8765 AUTHPROXY_CONNECTOR_INSTALL_DIR="$RUNNER_TEMP/bin" \
+            sh "$RUNNER_TEMP/install.sh"
+          "$RUNNER_TEMP/bin/authproxy-connector" --version
+          # A tampered archive must be refused.
+          for f in dist/authproxy-connector-*.tar.gz; do printf 'x' >> "$f"; done
+          if AUTHPROXY_CONNECTOR_DOWNLOAD_URL=http://127.0.0.1:8765 AUTHPROXY_CONNECTOR_INSTALL_DIR="$RUNNER_TEMP/bin2" \
+            sh "$RUNNER_TEMP/install.sh"; then
+            echo "::error::install.sh accepted a tampered archive"; exit 1
+          fi
+      - name: install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $server = Start-Process python -ArgumentList '-m','http.server','8765','--bind','127.0.0.1','--directory','dist' -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          try {
+            $env:AUTHPROXY_CONNECTOR_DOWNLOAD_URL = 'http://127.0.0.1:8765'
+            $env:AUTHPROXY_CONNECTOR_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'bin'
+            ./install.ps1
+            & (Join-Path $env:AUTHPROXY_CONNECTOR_INSTALL_DIR 'authproxy-connector.exe') --version
+            if ($LASTEXITCODE -ne 0) { throw 'authproxy-connector --version failed' }
+            Add-Content -Path (Get-ChildItem dist/authproxy-connector-*.zip).FullName -Value 'x'
+            $env:AUTHPROXY_CONNECTOR_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'bin2'
+            $refused = $false
+            try { ./install.ps1 } catch { $refused = $true; Write-Host "refused as expected: $_" }
+            if (-not $refused) { throw 'install.ps1 accepted a tampered archive' }
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          }

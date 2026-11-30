@@ -1,0 +1,77 @@
+//! Session helper: produce a valid bearer for API calls, refreshing transparently
+//! when the cached access token is near expiry, and surfacing a clear "re-login"
+//! signal when the refresh token is gone or rejected.
+
+use crate::config::EnvConfig;
+use crate::error::AppError;
+use crate::httpcore::Http;
+use crate::oauth;
+use crate::store::{self, Credentials};
+
+/// Refresh when fewer than this many ms remain on the access token.
+const REFRESH_SKEW_MS: i128 = 60_000;
+
+/// Return valid credentials for an environment, refreshing the access token in
+/// place if it is expired/near-expiry. Returns an `AppError::Relogin` if there is
+/// no cached session or the refresh fails.
+pub fn get_valid_credentials(
+    http: &Http,
+    env: &EnvConfig,
+    now_ms: i128,
+) -> Result<Credentials, AppError> {
+    let creds = store::load_credentials(&env.name).ok_or_else(|| {
+        AppError::Relogin("Not logged in. Run `authproxy-connector login` first.".into())
+    })?;
+
+    // SECURITY (review M1): the token is audience-bound to the origins it was
+    // minted for. If the active env's origins differ from what the token was
+    // cached against (e.g. an AUTHPROXY_* override slipped into the shell), REFUSE
+    // to send the bearer rather than leak it to the new (possibly hostile) host.
+    if creds.as_base != env.as_base
+        || creds.api_base != env.api_base
+        || creds.resource != env.resource
+    {
+        return Err(AppError::Relogin(
+            "The configured AuthProxy origins differ from your cached session. Run `authproxy-connector login` again (and check any AUTHPROXY_* override env vars)."
+                .into(),
+        ));
+    }
+
+    let fresh = now_ms < (creds.expires_at as i128) - REFRESH_SKEW_MS;
+    if fresh {
+        return Ok(creds);
+    }
+
+    let refresh_token = match &creds.refresh_token {
+        Some(rt) => rt.clone(),
+        None => {
+            return Err(AppError::Relogin(
+                "Your session has expired. Run `authproxy-connector login` to sign in again."
+                    .into(),
+            ))
+        }
+    };
+
+    match oauth::refresh_access_token(http, env, &creds.client_id, &refresh_token) {
+        Ok(refreshed) => {
+            let updated = Credentials {
+                access_token: refreshed.access_token,
+                // The AS rotates refresh tokens; keep the new one (fall back to old).
+                refresh_token: refreshed.refresh_token.or(Some(refresh_token)),
+                scope: if refreshed.scope.is_empty() {
+                    creds.scope.clone()
+                } else {
+                    refreshed.scope
+                },
+                expires_at: (now_ms + (refreshed.expires_in as i128) * 1000) as i64,
+                ..creds
+            };
+            store::save_credentials(&env.name, &updated).map_err(AppError::from)?;
+            Ok(updated)
+        }
+        Err(AppError::OAuth { .. }) => Err(AppError::Relogin(
+            "Your session has expired. Run `authproxy-connector login` to sign in again.".into(),
+        )),
+        Err(other) => Err(other),
+    }
+}

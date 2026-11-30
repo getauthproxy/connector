@@ -1,0 +1,170 @@
+{
+	"description": "Terminal sanitizer: input → output (ADR-040 §3.2, §6.7).",
+	"vectors": [
+		{
+			"name": "plain",
+			"in": "plain text",
+			"out": "plain text"
+		},
+		{
+			"name": "csi-color",
+			"in": "\u001b[31mred\u001b[0m",
+			"out": "red"
+		},
+		{
+			"name": "csi-clear-screen",
+			"in": "a\u001b[2J\u001b[Hb",
+			"out": "ab"
+		},
+		{
+			"name": "csi-private-params",
+			"in": "\u001b[?1049hX",
+			"out": "X"
+		},
+		{
+			"name": "osc-title-bel",
+			"in": "a\u001b]0;title\u0007b",
+			"out": "ab"
+		},
+		{
+			"name": "osc-hyperlink-st",
+			"in": "a\u001b]8;;http://evil.example\u001b\\link\u001b]8;;\u001b\\b",
+			"out": "alinkb"
+		},
+		{
+			"name": "osc-c1-st",
+			"in": "\u001b]0;t\u009cX",
+			"out": "X"
+		},
+		{
+			"name": "dcs",
+			"in": "\u001bPdcs-body\u001b\\after",
+			"out": "after"
+		},
+		{
+			"name": "apc-ignores-bel",
+			"in": "\u001b_apc\u0007still\u001b\\Z",
+			"out": "Z"
+		},
+		{
+			"name": "sos-pm",
+			"in": "\u001bXsos\u001b\\\u001b^pm\u001b\\ok",
+			"out": "ok"
+		},
+		{
+			"name": "c1-csi",
+			"in": "\u009b31mred",
+			"out": "red"
+		},
+		{
+			"name": "c1-osc",
+			"in": "\u009d0;t\u0007Y",
+			"out": "Y"
+		},
+		{
+			"name": "c1-dcs",
+			"in": "\u0090dcs\u009cZ",
+			"out": "Z"
+		},
+		{
+			"name": "c1-pm-apc-sos",
+			"in": "\u0098a\u009c\u009eb\u009c\u009fc\u009cD",
+			"out": "D"
+		},
+		{
+			"name": "nf-charset",
+			"in": "\u001b(Bok",
+			"out": "ok"
+		},
+		{
+			"name": "nf-multiple-intermediates",
+			"in": "\u001b$(Cok",
+			"out": "ok"
+		},
+		{
+			"name": "two-char-escape",
+			"in": "\u001bcreset",
+			"out": "reset"
+		},
+		{
+			"name": "esc-before-text-keeps-text",
+			"in": "caf\u001bé ok",
+			"out": "café ok"
+		},
+		{
+			"name": "esc-esc-csi",
+			"in": "\u001b\u001b[31mX",
+			"out": "X"
+		},
+		{
+			"name": "esc-before-newline",
+			"in": "a\u001b\nb",
+			"out": "ab"
+		},
+		{
+			"name": "controls",
+			"in": "a\u0000b\u007fc\u0085d\u0007e",
+			"out": "abcde"
+		},
+		{
+			"name": "newlines-tabs",
+			"in": "line1\nline2\rX\t",
+			"out": "line1line2X"
+		},
+		{
+			"name": "unterminated-csi",
+			"in": "unterminated \u001b[31",
+			"out": "unterminated "
+		},
+		{
+			"name": "unterminated-osc",
+			"in": "x\u001b]0;never ends",
+			"out": "x"
+		},
+		{
+			"name": "unterminated-nf",
+			"in": "x\u001b(",
+			"out": "x"
+		},
+		{
+			"name": "broken-csi-keeps-next-char",
+			"in": "\u001b[31éx",
+			"out": "éx"
+		},
+		{
+			"name": "trailing-esc",
+			"in": "trailing \u001b",
+			"out": "trailing "
+		},
+		{
+			"name": "bidi-override",
+			"in": "abc\u202edcba\u2066x\u2069\u200e\u061c",
+			"out": "abcdcbax"
+		},
+		{
+			"name": "zero-width-and-joiners",
+			"in": "a​b‍c⁠d﻿e­f",
+			"out": "abcdef"
+		},
+		{
+			"name": "unicode-tag-smuggling",
+			"in": "ok󠁉󠁧󠁮󠁿",
+			"out": "ok"
+		},
+		{
+			"name": "line-and-paragraph-separators",
+			"in": "a b c",
+			"out": "abc"
+		},
+		{
+			"name": "private-use",
+			"in": "ab󰀀c",
+			"out": "abc"
+		},
+		{
+			"name": "unicode-kept",
+			"in": "café 👍 ok",
+			"out": "café 👍 ok"
+		}
+	]
+}

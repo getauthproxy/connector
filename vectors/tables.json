@@ -1,0 +1,245 @@
+{
+	"subprotocol": "authproxy-tunnel.v1",
+	"version": 1,
+	"frameTypes": {
+		"HELLO": 1,
+		"WELCOME": 2,
+		"GOAWAY": 3,
+		"NOTICE": 4,
+		"OPEN": 16,
+		"HEAD": 17,
+		"DATA": 18,
+		"RESET": 19,
+		"WINDOW": 20
+	},
+	"extensionTypeMin": 128,
+	"reservedTypes": [
+		48,
+		49,
+		50,
+		51
+	],
+	"limits": {
+		"frameHeader": 8,
+		"maxPayload": 65536,
+		"maxMessage": 65544,
+		"maxHandshakePayload": 4096,
+		"maxNoticePayload": 1024,
+		"maxReasonBytes": 256,
+		"maxHead": 65536,
+		"maxHeaders": 256,
+		"maxHeaderName": 256,
+		"maxHeaderValue": 16384,
+		"maxTarget": 16384,
+		"maxMethod": 16,
+		"minStatus": 200,
+		"maxStatus": 599,
+		"streamWindow": 262144,
+		"minWindow": 65536,
+		"maxWindow": 2147483647,
+		"maxStreamId": 2147483647
+	},
+	"tiers": {
+		"free": {
+			"maxStreams": 16,
+			"connWindow": 4194304,
+			"maxFramesPerSec": 2000,
+			"streamLifetimeSeconds": 3600
+		},
+		"pro": {
+			"maxStreams": 64,
+			"connWindow": 16777216,
+			"maxFramesPerSec": 4000,
+			"streamLifetimeSeconds": 21600
+		}
+	},
+	"resetCodes": {
+		"1": {
+			"name": "PROTOCOL_ERROR",
+			"relayError": "protocol"
+		},
+		"2": {
+			"name": "INTERNAL",
+			"relayError": "internal"
+		},
+		"3": {
+			"name": "FLOW_CONTROL",
+			"relayError": "protocol"
+		},
+		"4": {
+			"name": "REFUSED",
+			"relayError": "busy"
+		},
+		"5": {
+			"name": "CANCEL",
+			"relayError": null
+		},
+		"6": {
+			"name": "TIMEOUT",
+			"relayError": "timeout"
+		},
+		"7": {
+			"name": "STREAM_CLOSED",
+			"relayError": null
+		},
+		"8": {
+			"name": "HEAD_TOO_LARGE",
+			"relayError": "protocol"
+		},
+		"9": {
+			"name": "LIFETIME",
+			"relayError": null
+		},
+		"100": {
+			"name": "LOCAL_CONNECT_FAILED",
+			"relayError": "local_app_down"
+		},
+		"101": {
+			"name": "LOCAL_TIMEOUT",
+			"relayError": "local_timeout"
+		},
+		"102": {
+			"name": "LOCAL_RESET",
+			"relayError": "local_reset"
+		},
+		"103": {
+			"name": "LOCAL_TLS",
+			"relayError": "local_tls"
+		}
+	},
+	"relayErrors": {
+		"protocol": {
+			"status": 502
+		},
+		"internal": {
+			"status": 502
+		},
+		"busy": {
+			"status": 503,
+			"retryAfter": 1
+		},
+		"timeout": {
+			"status": 504
+		},
+		"local_app_down": {
+			"status": 502
+		},
+		"local_timeout": {
+			"status": 504
+		},
+		"local_reset": {
+			"status": 502
+		},
+		"local_tls": {
+			"status": 502
+		},
+		"offline": {
+			"status": 503
+		},
+		"quota": {
+			"status": 429
+		},
+		"awake_quota": {
+			"status": 429
+		},
+		"head_too_large": {
+			"status": 431
+		}
+	},
+	"closeCodes": {
+		"1000": {
+			"name": "NORMAL",
+			"cli": "exit"
+		},
+		"1001": {
+			"name": "GOING_AWAY",
+			"cli": "reconnect"
+		},
+		"1006": {
+			"name": "ABNORMAL",
+			"cli": "reconnect"
+		},
+		"1011": {
+			"name": "INTERNAL",
+			"cli": "reconnect"
+		},
+		"1012": {
+			"name": "RESTART",
+			"cli": "reconnect_now"
+		},
+		"4000": {
+			"name": "PROTOCOL_ERROR",
+			"cli": "reconnect_once_then_exit"
+		},
+		"4002": {
+			"name": "FLOW_CONTROL",
+			"cli": "reconnect_once_then_exit"
+		},
+		"4003": {
+			"name": "REPLACED",
+			"cli": "exit_unless_own_resume"
+		},
+		"4004": {
+			"name": "REVOKED",
+			"cli": "exit"
+		},
+		"4005": {
+			"name": "TUNNELS_DISABLED",
+			"cli": "retry_every_60s"
+		},
+		"4006": {
+			"name": "SITE_DELETED",
+			"cli": "exit"
+		},
+		"4007": {
+			"name": "RESYNC",
+			"cli": "reconnect_now"
+		},
+		"4008": {
+			"name": "STALE",
+			"cli": "reconnect"
+		},
+		"4010": {
+			"name": "VERSION_UNSUPPORTED",
+			"cli": "exit"
+		},
+		"4011": {
+			"name": "ABUSE_LIMIT",
+			"cli": "back_off_60s_exit_after_3"
+		}
+	},
+	"goAwayCodes": {
+		"NORMAL": 0,
+		"DRAINING": 1
+	},
+	"connectErrors": {
+		"400": {
+			"meaning": "malformed request",
+			"cli": "exit"
+		},
+		"401": {
+			"meaning": "bad, expired or used ticket, or bad key",
+			"cli": "mint_once_or_exit"
+		},
+		"403": {
+			"meaning": "not a tunnel site, disabled, plan cap or abuse-disabled",
+			"cli": "exit"
+		},
+		"409": {
+			"meaning": "another connector identity is active",
+			"cli": "exit_suggest_takeover"
+		},
+		"426": {
+			"meaning": "no common version",
+			"cli": "exit_upgrade_cli"
+		},
+		"429": {
+			"meaning": "rate limited",
+			"cli": "back_off"
+		},
+		"503": {
+			"meaning": "tunnels disabled",
+			"cli": "retry_every_60s"
+		}
+	}
+}

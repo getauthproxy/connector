@@ -1,0 +1,305 @@
+{
+	"description": "Header stripping (ADR-040 §1.1, §3.3).",
+	"vectors": [
+		{
+			"name": "response-hop-by-hop-content-length-and-authproxy",
+			"fn": "response",
+			"in": [
+				[
+					"connection",
+					"x-drop, Keep-Alive"
+				],
+				[
+					"x-drop",
+					"1"
+				],
+				[
+					"keep-alive",
+					"timeout=5"
+				],
+				[
+					"proxy-connection",
+					"keep-alive"
+				],
+				[
+					"transfer-encoding",
+					"chunked"
+				],
+				[
+					"te",
+					"trailers"
+				],
+				[
+					"trailer",
+					"x-sum"
+				],
+				[
+					"upgrade",
+					"h2c"
+				],
+				[
+					"proxy-authenticate",
+					"Basic realm=\"corp\""
+				],
+				[
+					"content-length",
+					"5"
+				],
+				[
+					"x-authproxy-user",
+					"admin@example.com"
+				],
+				[
+					"x-authproxy-tunnel-error",
+					"offline"
+				],
+				[
+					"content-type",
+					"text/html"
+				],
+				[
+					"set-cookie",
+					"a=1"
+				],
+				[
+					"set-cookie",
+					"b=2"
+				],
+				[
+					"x-authproxyish",
+					"kept: no dash after the prefix"
+				]
+			],
+			"out": [
+				[
+					"content-type",
+					"text/html"
+				],
+				[
+					"set-cookie",
+					"a=1"
+				],
+				[
+					"set-cookie",
+					"b=2"
+				],
+				[
+					"x-authproxyish",
+					"kept: no dash after the prefix"
+				]
+			]
+		},
+		{
+			"name": "response-authproxy-prefix-case-insensitive",
+			"fn": "response",
+			"in": [
+				[
+					"X-AuthProxy-Secret",
+					"forged"
+				],
+				[
+					"X-AUTHPROXY-TUNNEL-X",
+					"1"
+				],
+				[
+					"Content-Length",
+					"3"
+				],
+				[
+					"Vary",
+					"Accept"
+				]
+			],
+			"out": [
+				[
+					"Vary",
+					"Accept"
+				]
+			]
+		},
+		{
+			"name": "response-authproxy-prefix-underscore-variants",
+			"fn": "response",
+			"in": [
+				[
+					"x_authproxy_user",
+					"forged"
+				],
+				[
+					"x-authproxy_secret",
+					"forged"
+				],
+				[
+					"x_authproxyish",
+					"kept: no separator after the prefix"
+				],
+				[
+					"x_other",
+					"kept"
+				]
+			],
+			"out": [
+				[
+					"x_authproxyish",
+					"kept: no separator after the prefix"
+				],
+				[
+					"x_other",
+					"kept"
+				]
+			]
+		},
+		{
+			"name": "response-connection-tokens-trimmed-and-empty-skipped",
+			"fn": "response",
+			"in": [
+				[
+					"connection",
+					" , x-a ,,X-B "
+				],
+				[
+					"x-a",
+					"1"
+				],
+				[
+					"x-b",
+					"2"
+				],
+				[
+					"x-c",
+					"3"
+				]
+			],
+			"out": [
+				[
+					"x-c",
+					"3"
+				]
+			]
+		},
+		{
+			"name": "request-hop-by-hop-and-expect",
+			"fn": "request",
+			"in": [
+				[
+					"expect",
+					"100-continue"
+				],
+				[
+					"connection",
+					"close, x-hop"
+				],
+				[
+					"x-hop",
+					"1"
+				],
+				[
+					"transfer-encoding",
+					"chunked"
+				],
+				[
+					"te",
+					"trailers"
+				],
+				[
+					"upgrade",
+					"websocket"
+				],
+				[
+					"proxy-authorization",
+					"Basic dXNlcjpwYXNz"
+				],
+				[
+					"content-length",
+					"10"
+				],
+				[
+					"x-authproxy-secret",
+					"origin-secret"
+				],
+				[
+					"x-authproxy-tunnel-resume",
+					"kept here: only relay() strips this namespace"
+				],
+				[
+					"x-forwarded-for",
+					"203.0.113.7"
+				]
+			],
+			"out": [
+				[
+					"content-length",
+					"10"
+				],
+				[
+					"x-authproxy-secret",
+					"origin-secret"
+				],
+				[
+					"x-authproxy-tunnel-resume",
+					"kept here: only relay() strips this namespace"
+				],
+				[
+					"x-forwarded-for",
+					"203.0.113.7"
+				]
+			]
+		},
+		{
+			"name": "relay-strips-tunnel-namespace-only",
+			"fn": "relay",
+			"in": [
+				[
+					"x-authproxy-tunnel-takeover",
+					"1"
+				],
+				[
+					"X-AuthProxy-Tunnel-Resume",
+					"tc_x"
+				],
+				[
+					"x-authproxy-secret",
+					"s"
+				],
+				[
+					"x-authproxy-timestamp",
+					"1764000000"
+				],
+				[
+					"x-authproxy-tunnel",
+					"kept: not the x-authproxy-tunnel- prefix"
+				],
+				[
+					"x_authproxy_tunnel_takeover",
+					"1"
+				],
+				[
+					"X_AuthProxy-Tunnel_Resume",
+					"tc_y"
+				],
+				[
+					"accept",
+					"*/*"
+				]
+			],
+			"out": [
+				[
+					"x-authproxy-secret",
+					"s"
+				],
+				[
+					"x-authproxy-timestamp",
+					"1764000000"
+				],
+				[
+					"x-authproxy-tunnel",
+					"kept: not the x-authproxy-tunnel- prefix"
+				],
+				[
+					"accept",
+					"*/*"
+				]
+			]
+		}
+	]
+}

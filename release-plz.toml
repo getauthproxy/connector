@@ -1,0 +1,19 @@
+# release-plz: https://release-plz.dev/docs/config
+# Release PRs, version bumps and CHANGELOG.md from Conventional Commit titles; see release.yml.
+[workspace]
+# Not on crates.io: the latest version comes from git tags (vX.Y.Z), and nothing is published to
+# a registry. The binaries are the release.
+git_only = true
+# Release only when the release PR is merged, never on an ordinary push to main.
+release_always = false
+# The crate ships a binary; its library target is internal, so there is no public API to check.
+semver_check = false
+# The release is created as a draft and published once the binaries are attached (release.yml).
+git_release_enable = true
+git_release_draft = true
+git_tag_enable = true
+changelog_update = true
+pr_labels = ["release"]
+# Only user-facing changes open a release PR: feat, fix, perf, or any breaking change (`!`).
+# docs/chore/ci/refactor/test commits ship with the next such release.
+release_commits = '^((feat|fix|perf)(\([^)]*\))?!?|[a-z]+(\([^)]*\))?!):'

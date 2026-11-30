@@ -1,0 +1,51 @@
+[package]
+name = "authproxy-connector"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "The AuthProxy Tunnel connector: serve an app from your laptop, server or container behind AuthProxy over one outbound WebSocket, with no public URL."
+license = "Apache-2.0"
+repository = "https://github.com/getauthproxy/connector"
+homepage = "https://authproxy.app"
+documentation = "https://authproxy.app/docs/tunnel"
+readme = "README.md"
+keywords = ["authproxy", "tunnel", "reverse-proxy", "oauth", "mcp"]
+categories = ["command-line-utilities", "network-programming"]
+# Not on crates.io: install from the GitHub releases, the installer scripts, the container image,
+# or `cargo install --git`.
+publish = false
+
+# Everything is hand-written on the standard library (the WebSocket client, HTTP/1.1, JSON, the
+# protocol engine, the device-grant login and the credential store) EXCEPT TLS and crypto: std has
+# none, so the connector uses a pure-Rust TLS stack (rustls + ring) with Mozilla's CA roots compiled
+# in (webpki-roots). No OpenSSL, no system trust store, so a static musl build needs no system
+# packages and the container image is `FROM scratch`.
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+# Already linked by rustls. Used directly for the OS random generator (WebSocket keys and masks)
+# and SHA-1 (only for the RFC 6455 Sec-WebSocket-Accept check).
+ring = "0.17"
+# Ctrl-C and SIGTERM (`docker stop`) for a graceful GOAWAY: std has no signal handling.
+ctrlc = { version = "3.5", features = ["termination"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+doc_overindented_list_items = "allow"
+
+[lib]
+name = "authproxy_connector"
+path = "src/lib.rs"
+
+[[bin]]
+name = "authproxy-connector"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

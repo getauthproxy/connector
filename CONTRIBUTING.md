@@ -1,0 +1,79 @@
+# Contributing to authproxy-connector
+
+Thanks for your interest. The organization-wide rules (Conventional Commit pull request titles,
+squash merges, the Code of Conduct, licensing of contributions, security reports) are in
+[getauthproxy/.github](https://github.com/getauthproxy/.github/blob/main/CONTRIBUTING.md). This
+file covers this repository.
+
+## Ground rules
+
+- **No new dependencies without a strong reason.** The connector is hand-written on the Rust
+  standard library: the WebSocket client, HTTP/1.1, JSON, the protocol engine and the login. The
+  only crates are the TLS stack (`rustls` with `ring`, `webpki-roots`) and `ctrlc` for a graceful
+  Ctrl-C / SIGTERM. Discuss a new crate in an issue first. `deny.toml` bans OpenSSL, native-tls
+  and aws-lc outright.
+- **No `unsafe`.** The crate sets `unsafe_code = "forbid"`.
+- **The protocol is a contract.** `src/protocol/` must pass every vector in `vectors/`, the same
+  files the relay runs. Never edit `vectors/` by hand: they are vendored from the relay's source by
+  `scripts/sync-vectors.sh`, and CI checks them against `vectors/SHA256SUMS`. A protocol change
+  starts in the relay, as a new vector.
+- **Security invariants stay intact:**
+  - credentials come from the environment, a file or the 0600 login store, never from argv, and
+    are never printed, logged or put in a URL;
+  - TLS to the relay is always verified (only the local leg has `--local-insecure-tls`);
+  - the connector connects only to its `--to` target, never to a host named by the relay;
+  - every head is validated before a byte reaches the local socket;
+  - nothing from the network reaches the terminal without the sanitizer.
+
+## Development
+
+You need Rust 1.85 or newer (the MSRV, checked in CI) and, for `make deny`,
+[cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
+
+```bash
+make check       # fmt --check, clippy -D warnings, tests (incl. the protocol vectors)
+make test        # unit tests + vectors, no network
+make deny        # licenses, advisories, bans, sources
+make msrv        # tests on the MSRV toolchain (rustup installs it)
+make build       # release build for this machine
+```
+
+`AUTHPROXY_CONNECTOR_DEBUG=1` prints a trace of stream events (ids, codes and sizes, never
+contents) to stderr.
+
+### Interop with the relay
+
+The relay is not open source. Its maintainers run this binary against the real relay under local
+`workerd` before every protocol-relevant change (connect, round trips, uploads, SSE, the 1012
+drain, Ctrl-C, refused keys, interactive tickets).
+
+### Static Linux builds
+
+```bash
+make build-static TARGET=x86_64-unknown-linux-musl    # or aarch64-unknown-linux-musl
+```
+
+`musl` targets link statically by default. `ring` needs a C compiler for the target: on Linux
+install `musl-tools`; from macOS use a musl cross toolchain or [`cross`](https://github.com/cross-rs/cross).
+
+## CI
+
+On every pull request (`.github/workflows/`):
+
+- `ci.yml`: fmt, clippy `-D warnings`, tests on Linux/macOS/Windows, the MSRV, cargo-deny, a
+  static musl build, a TruffleHog secret scan of the whole history, the vendored vectors against
+  their checksums, the release build for all five targets as a dry run, and the installers run
+  against that dry-run release;
+- `docker.yml`: the container image for linux/amd64 and linux/arm64, built without pushing,
+  smoke-run, and scanned with Trivy (image and Dockerfile);
+- `pr-title.yml`: the title is a Conventional Commit.
+
+Most Rust jobs are reusable workflows from
+[getauthproxy/.github](https://github.com/getauthproxy/.github), pinned by commit SHA.
+`scorecard.yml` runs OpenSSF Scorecard on `main`. Renovate keeps dependencies, action pins and
+images current (preset in getauthproxy/.github).
+
+## Releases
+
+Don't bump the version or edit `CHANGELOG.md` yourself: release-plz does it in the release pull
+request, from the Conventional Commit titles (see "Releases" in the README).
