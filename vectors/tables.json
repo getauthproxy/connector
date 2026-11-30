@@ -41,10 +41,10 @@
 	},
 	"tiers": {
 		"free": {
-			"maxStreams": 16,
-			"connWindow": 4194304,
+			"maxStreams": 64,
+			"connWindow": 16777216,
 			"maxFramesPerSec": 2000,
-			"streamLifetimeSeconds": 3600
+			"streamLifetimeSeconds": 21600
 		},
 		"pro": {
 			"maxStreams": 64,
