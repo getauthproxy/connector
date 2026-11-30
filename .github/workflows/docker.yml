@@ -257,6 +257,8 @@ jobs:
           cosign verify $IMAGE@$DIGEST \\
             --certificate-identity-regexp '$identity' \\
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          gh attestation verify oci://$IMAGE@$DIGEST --repo getauthproxy/connector \\
+            --signer-workflow getauthproxy/connector/.github/workflows/docker.yml
           ${fence}
           NOTES
           gh release edit "$TAG" --notes-file notes.md

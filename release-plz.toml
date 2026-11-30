@@ -13,6 +13,10 @@ git_release_enable = true
 git_release_draft = true
 git_tag_enable = true
 changelog_update = true
+# While at 0.x, a `feat:` bumps the minor version (0.1.0 → 0.2.0) and a `fix:` the patch, like
+# 1.x does. release-plz's default follows Cargo SemVer for 0.x (a feature is a patch, a breaking
+# change is a minor); we keep breaking changes for the move to 1.0. Same as getauthproxy/cli.
+features_always_increment_minor = true
 pr_labels = ["release"]
 # Only user-facing changes open a release PR: feat, fix, perf, or any breaking change (`!`).
 # docs/chore/ci/refactor/test commits ship with the next such release.

@@ -14,5 +14,5 @@ permissions: {}
 
 jobs:
   title:
-    uses: getauthproxy/.github/.github/workflows/pr-title.yml@844c124d2ec09605d3882b795877f7e6c3b89e10 # v1.0.1
+    uses: getauthproxy/.github/.github/workflows/pr-title.yml@bd5b7307625d683e07e3407a789b4f8cb168f1de # v1.0.2
     permissions: {}

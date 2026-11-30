@@ -77,3 +77,12 @@ images current (preset in getauthproxy/.github).
 
 Don't bump the version or edit `CHANGELOG.md` yourself: release-plz does it in the release pull
 request, from the Conventional Commit titles (see "Releases" in the README).
+
+Version bumps here, including while the version is `0.x` (`features_always_increment_minor` in
+`release-plz.toml`):
+
+- `fix:` / `perf:` → patch (`0.2.0` → `0.2.1`);
+- `feat:` → minor (`0.2.1` → `0.3.0`);
+- a breaking change (`!`) → minor while at `0.x`, major from `1.0`.
+
+The binaries and the container image always share one version.

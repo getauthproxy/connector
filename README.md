@@ -93,9 +93,20 @@ BASE=https://github.com/getauthproxy/connector/releases/latest/download
 curl -fsSLO "$BASE/authproxy-connector-$TARGET.tar.gz"
 curl -fsSLO "$BASE/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify "authproxy-connector-$TARGET.tar.gz" --repo getauthproxy/connector   # optional
 tar -xzf "authproxy-connector-$TARGET.tar.gz"
 ```
+
+To check that an archive was built from this repository by its release workflow:
+
+```bash
+gh attestation verify "authproxy-connector-$TARGET.tar.gz" --repo getauthproxy/connector \
+  --signer-workflow getauthproxy/.github/.github/workflows/rust-release-publish.yml
+```
+
+The attestation is signed by the shared, reusable release workflow in
+[getauthproxy/.github](https://github.com/getauthproxy/.github), so `--repo` alone is not enough:
+`--signer-workflow` names that workflow, and `--repo` checks the source repository. Every file in
+`SHA256SUMS` is attested, including the installers.
 
 The Linux binaries are fully static: no libc, no OpenSSL, no CA bundle (Mozilla's roots are
 compiled in).
@@ -134,13 +145,21 @@ secrets:
     file: ./authproxy-tunnel-key.txt   # chmod 600
 ```
 
-Verify an image before you run it:
+Verify an image before you run it, either its cosign signature or its GitHub build-provenance
+attestation (both made by this repository's `docker.yml`):
 
 ```bash
 cosign verify ghcr.io/getauthproxy/connector:latest \
   --certificate-identity-regexp '^https://github.com/getauthproxy/connector/\.github/workflows/docker\.yml@' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+gh attestation verify oci://ghcr.io/getauthproxy/connector:latest --repo getauthproxy/connector \
+  --signer-workflow getauthproxy/connector/.github/workflows/docker.yml
 ```
+
+The image's SBOM and SLSA provenance (BuildKit) are in the registry too:
+`docker buildx imagetools inspect ghcr.io/getauthproxy/connector:latest --format '{{json .SBOM}}'`
+(or `.Provenance`).
 
 ### From source
 
