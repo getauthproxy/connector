@@ -274,7 +274,7 @@ fn set_env_slot(store: &mut Json, env: &str, value: Option<Json>) {
 }
 
 #[cfg(unix)]
-fn current_uid() -> Option<u32> {
+pub(crate) fn current_uid() -> Option<u32> {
     static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *UID.get_or_init(|| {
         // std has no getuid. On Linux, /proc/self is owned by the process's uid, which also works
