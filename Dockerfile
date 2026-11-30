@@ -5,7 +5,7 @@
 # (.github/workflows/docker.yml) and copied in per platform; the image is never built from source
 # here, so the release image runs exactly the released binaries.
 #
-#   docker run --rm -e AUTHPROXY_TUNNEL_KEY -e AUTHPROXY_TUNNEL_TO=http://app:3000 \
+#   docker run --rm -e AUTHPROXY_CONNECTOR_KEY -e AUTHPROXY_CONNECTOR_TO=http://app:3000 \
 #     ghcr.io/getauthproxy/connector
 FROM scratch
 
