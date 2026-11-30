@@ -2,7 +2,7 @@
 #
 # - Pull requests: build both platforms without pushing, smoke-run the amd64 image, and scan it and
 #   the Dockerfile with Trivy.
-# - Pushes to main (public repository only): the same, then push the `edge` tag.
+# - Pushes to main, or a manual run on main (public repository only): the same, then push `edge`.
 # - Releases: release.yml calls this with the tag once the GitHub release is published. The image
 #   runs the RELEASED binaries (from the same run's `release-dist`, checked against SHA256SUMS) and
 #   gets the tags X.Y.Z, X.Y, X and latest, so the binary and the image share one version.
@@ -16,6 +16,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Rebuild `edge` from main on demand (e.g. right after the repository goes public).
+  workflow_dispatch:
   workflow_call:
     inputs:
       tag:
@@ -155,7 +157,7 @@ jobs:
     # edge from main (public only: a push while private would create a private package), or a release.
     if: >-
       github.repository_owner == 'getauthproxy' && !github.event.repository.private &&
-      (inputs.tag != '' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+      (inputs.tag != '' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
