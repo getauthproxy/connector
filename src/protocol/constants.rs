@@ -103,9 +103,9 @@ pub struct TierLimits {
 }
 
 pub const TIER_FREE: TierLimits = TierLimits {
-    max_streams: 16,
+    max_streams: 64,
     max_frames_per_sec: 2_000,
-    stream_lifetime_seconds: 3_600,
+    stream_lifetime_seconds: 21_600,
 };
 pub const TIER_PRO: TierLimits = TierLimits {
     max_streams: 64,
