@@ -20,7 +20,7 @@ jobs:
   # fmt, clippy -D warnings, tests on Linux/macOS/Windows (incl. the shared protocol vectors), MSRV,
   # cargo-deny, static musl, secret scan.
   rust:
-    uses: getauthproxy/.github/.github/workflows/rust-ci.yml@bd5b7307625d683e07e3407a789b4f8cb168f1de # v1.0.2
+    uses: getauthproxy/.github/.github/workflows/rust-ci.yml@8051d398a2ded75648eb525265fedcbab42c4b3c # v1.1.0
     with:
       msrv: "1.85"
       static-bin: authproxy-connector
@@ -55,7 +55,7 @@ jobs:
   # blocks a pull request: GitHub Free shares a handful of macOS runners across the organization.
   # Linux + Windows and their SHA256SUMS.
   release-dry-run:
-    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@b0bc74d2efac2dbd6e16c79262dc93a540204057 # feat/release-build-targets (getauthproxy/.github#4); re-pin to v1.1.0
+    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@8051d398a2ded75648eb525265fedcbab42c4b3c # v1.1.0
     with:
       bin: authproxy-connector
       targets: no-macos
@@ -65,7 +65,7 @@ jobs:
   # Both macOS builds: best effort (no other job waits for it). The real release (release.yml)
   # builds all five targets and fails without the macOS binaries.
   release-dry-run-macos:
-    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@b0bc74d2efac2dbd6e16c79262dc93a540204057 # feat/release-build-targets (getauthproxy/.github#4); re-pin to v1.1.0
+    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@8051d398a2ded75648eb525265fedcbab42c4b3c # v1.1.0
     with:
       bin: authproxy-connector
       targets: macos
