@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0](https://github.com/getauthproxy/connector/releases/tag/v0.1.0) - 2026-12-01
+
+### Added
+
+- reuse the authproxy CLI's sign-in, read-only ([#2](https://github.com/getauthproxy/connector/pull/2))
+- initial open-source release of authproxy-connector
+
+### Fixed
+
+- Free-tier launch limits in the protocol tables (64 streams, 6 h) ([#6](https://github.com/getauthproxy/connector/pull/6))
+- name every cause of close 4004 ([#5](https://github.com/getauthproxy/connector/pull/5))
+- TLS buffer limits, keepalive under load, transient retries ([#1](https://github.com/getauthproxy/connector/pull/1))
+
+### Other
+
+- make the macOS jobs best effort on pull requests ([#4](https://github.com/getauthproxy/connector/pull/4))
+- minor bump for features in 0.x; pin getauthproxy/.github v1.0.2 ([#3](https://github.com/getauthproxy/connector/pull/3))
