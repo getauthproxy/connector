@@ -1,6 +1,6 @@
 [package]
 name = "authproxy-connector"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.85"
 description = "The AuthProxy Tunnel connector: serve an app from your laptop, server or container behind AuthProxy over one outbound WebSocket, with no public URL."
