@@ -110,9 +110,11 @@ pub enum Next {
     Exit(i32, String),
 }
 
-/// The close-code table of §3.9, with this connector's counters.
+/// The close-code table of §3.9, with this connector's counters. `by_peer`: the relay sent the close
+/// frame; false when this connector's own protocol engine closed the connection.
 pub fn after_close(
     code: u16,
+    by_peer: bool,
     protocol_errors: &mut u32,
     abuse_closes: &mut u32,
     we_shut_down: bool,
@@ -142,6 +144,11 @@ pub fn after_close(
                 format!("The relay closed the tunnel ({code})."),
             ),
         },
+        // A 4000/4002 this connector detected itself means the RELAY broke the protocol (a reused
+        // stream id, a window overrun): a new connection starts from a clean state, so keep
+        // reconnecting with the capped back-off. Only the relay's own 4000/4002, which says THIS
+        // connector is broken, counts toward "twice in a row".
+        CloseAction::ReconnectOnceThenExit if !by_peer => Next::Backoff(None),
         CloseAction::ReconnectOnceThenExit => {
             *protocol_errors += 1;
             if *protocol_errors > 1 {
@@ -172,6 +179,20 @@ pub fn after_close(
                 Next::Backoff(Some(Duration::from_secs(60)))
             }
         }
+    }
+}
+
+/// The warning for a close the connector reconnects from: who closed the tunnel, and why.
+fn close_message(code: u16, reason: &str, by_peer: bool) -> String {
+    let why = if reason.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code}: {reason}")
+    };
+    if by_peer {
+        format!("The relay closed the tunnel ({why}).")
+    } else {
+        format!("This connector closed the tunnel: the relay broke the tunnel protocol ({why}).")
     }
 }
 
@@ -359,9 +380,14 @@ impl Supervisor<'_> {
                             log::warn(&format!("Lost the relay connection ({why})."));
                             Next::Backoff(None)
                         }
-                        Outcome::Closed { code, reason, .. } => {
+                        Outcome::Closed {
+                            code,
+                            reason,
+                            by_peer,
+                        } => {
                             let n = after_close(
                                 code,
+                                by_peer,
                                 &mut protocol_errors,
                                 &mut abuse_closes,
                                 self.ctl.stopping(),
@@ -370,11 +396,9 @@ impl Supervisor<'_> {
                                 Next::Now => log::info(&format!(
                                     "↻ The relay is restarting ({code}); reconnecting now."
                                 )),
-                                Next::Backoff(_) => log::warn(&format!(
-                                    "The relay closed the tunnel ({code}{}{}).",
-                                    if reason.is_empty() { "" } else { ": " },
-                                    reason
-                                )),
+                                Next::Backoff(_) => {
+                                    log::warn(&close_message(code, &reason, by_peer))
+                                }
                                 _ => {}
                             }
                             n
@@ -453,9 +477,9 @@ mod tests {
     fn drain_1012_always_reconnects_now() {
         let (mut p, mut a) = (0, 0);
         for _ in 0..100 {
-            assert_eq!(after_close(1012, &mut p, &mut a, false), Next::Now);
+            assert_eq!(after_close(1012, true, &mut p, &mut a, false), Next::Now);
         }
-        assert_eq!(after_close(4007, &mut p, &mut a, false), Next::Now);
+        assert_eq!(after_close(4007, true, &mut p, &mut a, false), Next::Now);
         assert_eq!((p, a), (0, 0));
     }
 
@@ -463,14 +487,14 @@ mod tests {
     fn close_code_table() {
         let (mut p, mut a) = (0, 0);
         assert_eq!(
-            after_close(1006, &mut p, &mut a, false),
+            after_close(1006, true, &mut p, &mut a, false),
             Next::Backoff(None)
         );
         assert_eq!(
-            after_close(4008, &mut p, &mut a, false),
+            after_close(4008, true, &mut p, &mut a, false),
             Next::Backoff(None)
         );
-        match after_close(4004, &mut p, &mut a, false) {
+        match after_close(4004, true, &mut p, &mut a, false) {
             Next::Exit(exit::REFUSED, m) => {
                 // 4004 covers a revoked key, a disabled site and a switch to a public URL.
                 assert!(m.contains("AuthProxy disconnected this connector"), "{m}");
@@ -485,47 +509,96 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(
-            after_close(4006, &mut p, &mut a, false),
+            after_close(4006, true, &mut p, &mut a, false),
             Next::Exit(exit::REFUSED, _)
         ));
         assert!(matches!(
-            after_close(4003, &mut p, &mut a, false),
+            after_close(4003, true, &mut p, &mut a, false),
             Next::Exit(exit::CONFLICT, _)
         ));
         assert!(matches!(
-            after_close(4010, &mut p, &mut a, false),
+            after_close(4010, true, &mut p, &mut a, false),
             Next::Exit(exit::UPGRADE, _)
         ));
         assert_eq!(
-            after_close(1000, &mut p, &mut a, true),
+            after_close(1000, true, &mut p, &mut a, true),
             Next::Exit(exit::OK, String::new())
         );
         assert_eq!(
-            after_close(4005, &mut p, &mut a, false),
+            after_close(4005, true, &mut p, &mut a, false),
             Next::Backoff(Some(Duration::from_secs(60)))
         );
         // 4000/4002: reconnect once, then exit.
         assert_eq!(
-            after_close(4000, &mut p, &mut a, false),
+            after_close(4000, true, &mut p, &mut a, false),
             Next::Backoff(None)
         );
         assert!(matches!(
-            after_close(4002, &mut p, &mut a, false),
+            after_close(4002, true, &mut p, &mut a, false),
             Next::Exit(exit::ERROR, _)
         ));
         // 4011: 60 s twice, exit on the third.
         assert_eq!(
-            after_close(4011, &mut p, &mut a, false),
+            after_close(4011, true, &mut p, &mut a, false),
             Next::Backoff(Some(Duration::from_secs(60)))
         );
         assert_eq!(
-            after_close(4011, &mut p, &mut a, false),
+            after_close(4011, true, &mut p, &mut a, false),
             Next::Backoff(Some(Duration::from_secs(60)))
         );
         assert!(matches!(
-            after_close(4011, &mut p, &mut a, false),
+            after_close(4011, true, &mut p, &mut a, false),
             Next::Exit(exit::ERROR, _)
         ));
+    }
+
+    #[test]
+    fn a_protocol_error_this_connector_detected_never_ends_the_tunnel() {
+        // 2026-12-06: a relay that reused a stream id after a wake closed every reconnect with a
+        // self-detected 4000, and "twice in a row" ended the tunnel. Those keep reconnecting.
+        let (mut p, mut a) = (0, 0);
+        for code in [4000, 4002, 4000, 4000, 4002] {
+            assert_eq!(
+                after_close(code, false, &mut p, &mut a, false),
+                Next::Backoff(None)
+            );
+        }
+        assert_eq!(p, 0);
+        // The relay's own 4000 still counts: once, then exit.
+        assert_eq!(
+            after_close(4000, true, &mut p, &mut a, false),
+            Next::Backoff(None)
+        );
+        assert_eq!(
+            after_close(4000, false, &mut p, &mut a, false),
+            Next::Backoff(None)
+        );
+        assert!(matches!(
+            after_close(4000, true, &mut p, &mut a, false),
+            Next::Exit(exit::ERROR, _)
+        ));
+    }
+
+    #[test]
+    fn the_close_warning_names_who_closed_the_tunnel() {
+        let ours = close_message(4000, "OPEN with an even or reused stream id", false);
+        assert!(!ours.contains("The relay closed"), "{ours}");
+        assert!(
+            ours.starts_with("This connector closed the tunnel"),
+            "{ours}"
+        );
+        assert!(
+            ours.contains("(4000: OPEN with an even or reused stream id)"),
+            "{ours}"
+        );
+        assert_eq!(
+            close_message(1006, "", true),
+            "The relay closed the tunnel (1006)."
+        );
+        assert_eq!(
+            close_message(4008, "stale keepalive", true),
+            "The relay closed the tunnel (4008: stale keepalive)."
+        );
     }
 
     #[test]
