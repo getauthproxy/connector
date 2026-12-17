@@ -12,8 +12,8 @@ These are bugs if they don't hold; reports are welcome.
 
 - **It only connects out.** One WebSocket to the AuthProxy relay, verified TLS (Mozilla roots
   compiled in, no opt-out). It listens on no port.
-- **It only reaches its target.** Each request goes to the `--to` origin, whatever the request
-  says. The relay can't use it to reach other hosts on your network.
+- **It only reaches its target.** Each request, and each WebSocket, goes to the `--to` origin,
+  whatever the request says. The relay can't use it to reach other hosts on your network.
 - **No request smuggling.** Request heads are validated (methods, targets, header names and values:
   no CR, LF or NUL) before anything is written to the local socket, and the body length is
   enforced against `content-length`.

@@ -204,6 +204,14 @@ https`, `X-Forwarded-For`, and AuthProxy's identity headers. The connector speak
 app, one connection per request, and streams both ways: server-sent events, MCP Streamable HTTP and
 NDJSON arrive as your app writes them.
 
+**WebSockets** (from 0.2.0; needs AuthProxy with `TUNNEL_WS` on, so the relay offers them): a
+WebSocket to the site reaches your app as an ordinary RFC 6455 handshake to the `--to` target,
+with the same `Host` / `Origin` rules and the client's `Sec-WebSocket-Protocol` list (no
+compression is offered). A refusal (any status but 101) goes back to the browser as it is.
+Messages stream both ways under the tunnel's flow control, up to 1 MiB each; text must be UTF-8
+(else close 1007). Pings from your app are answered by the connector. The access log has one line
+per socket, when it closes: path, close code, duration and message counts, never contents.
+
 **Cookies:** AuthProxy drops `Set-Cookie` headers that have a `Domain` attribute or use a name
 reserved for AuthProxy. The connector warns once when your app sends one.
 
@@ -258,6 +266,7 @@ specification, shared with the relay; `cargo test` runs all of it. In this repos
 | `src/net.rs` | TCP/TLS streams shared by a reader and a writer thread |
 | `src/tunnel.rs` | One relay connection: the session thread and one worker per request |
 | `src/http1.rs` | The local leg: HTTP/1.1 to your app |
+| `src/wsleg.rs` | The local leg of a WebSocket: its handshake, and the pumps both ways |
 | `src/supervisor.rs` | Reconnects, back-off, close codes |
 | `src/api.rs`, `src/oauth.rs` | Credentials, connect tickets, device-grant login |
 
