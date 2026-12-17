@@ -6,17 +6,24 @@
 //! 6 u16 reserved (MUST be 0) · 8 payload
 //! ```
 //!
+//! ADR-052 §3.1 (feature `ws`): flags are checked per type. WS_MESSAGE (0x32) has bit 0 = 0 and
+//! may set bit 1 (binary) and bit 2 (more); every other type keeps "bits 1–7 MUST be 0". The
+//! WebSocket frames 0x30–0x33 decode only with [`decode_frame_with`]`(_, true)`, i.e. on a
+//! connection where both HELLO and WELCOME listed `ws`; anywhere else they stay an unknown type
+//! (4000), as for a v1 peer.
+//!
 //! [`decode_frame`] validates everything a frame can get wrong on its own; every such error
 //! closes the connection with 4000 (4010 for a HELLO of another version). What depends on
 //! connection state (direction, stream ids, credit) is the session's job. Heads are returned raw:
 //! a bad head is a stream error, and the session decides whether the stream is still live before
 //! it looks at one.
 
-use super::codes::close_code;
+use super::codes::{close_code, is_sendable_ws_close_code};
 use super::constants::{
-    frame_type, EXTENSION_TYPE_MIN, FLAG_END_STREAM, FRAME_HEADER_SIZE, MAX_HANDSHAKE_PAYLOAD,
-    MAX_MESSAGE, MAX_NOTICE_PAYLOAD, MAX_PAYLOAD, MAX_REASON_BYTES, MAX_STREAM_ID, MAX_WINDOW,
-    MIN_WINDOW, PROTOCOL_VERSION, STREAM_WINDOW,
+    frame_type, is_keepalive_token, EXTENSION_TYPE_MIN, FLAG_END_STREAM, FLAG_WS_BINARY,
+    FLAG_WS_MORE, FRAME_HEADER_SIZE, MAX_HANDSHAKE_PAYLOAD, MAX_MESSAGE, MAX_NOTICE_PAYLOAD,
+    MAX_PAYLOAD, MAX_REASON_BYTES, MAX_STREAM_ID, MAX_WINDOW, MAX_WS_CLOSE_REASON, MIN_WINDOW,
+    PROTOCOL_VERSION, STREAM_WINDOW,
 };
 use super::wire_json::{int_in, own, parse_object, printable_id};
 use crate::json::Json;
@@ -33,6 +40,9 @@ pub struct Hello {
     pub window: Option<u32>,
     /// Requested connection window.
     pub conn_window: Option<u32>,
+    /// ADR-052 §3.1: the per-connection keepalive token (22 base64url characters). A connector
+    /// that lists `ws` sends one; with `ws` negotiated the keepalive becomes `ka:<k>` / `ka-ok:<k>`.
+    pub keepalive: Option<String>,
 }
 
 /// WELCOME (relay → CLI): the limits in force.
@@ -89,6 +99,29 @@ pub enum Frame<'a> {
         stream: u32,
         increment: u32,
     },
+    /// WS_OPEN (relay → connector): a request head, no body.
+    WsOpen {
+        stream: u32,
+        head: &'a [u8],
+    },
+    /// WS_ACCEPT (connector → relay): a response head with status 101.
+    WsAccept {
+        stream: u32,
+        head: &'a [u8],
+    },
+    /// WS_MESSAGE (both ways): one fragment of a message; `more` = the message continues.
+    WsMessage {
+        stream: u32,
+        binary: bool,
+        more: bool,
+        data: &'a [u8],
+    },
+    /// WS_CLOSE (both ways).
+    WsClose {
+        stream: u32,
+        code: u16,
+        reason: String,
+    },
     /// A type ≥ 0x80: v1 negotiates no extension, so it is ignored.
     Extension {
         type_byte: u8,
@@ -129,8 +162,14 @@ fn be_u32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
-/// Decodes one binary WebSocket message.
+/// Decodes one binary WebSocket message on a connection without feature `ws`.
 pub fn decode_frame(message: &[u8]) -> Result<Frame<'_>, DecodeError> {
+    decode_frame_with(message, false)
+}
+
+/// Decodes one binary WebSocket message. `ws`: both HELLO and WELCOME listed `ws` (ADR-052
+/// §3.1), so the WebSocket frames 0x30–0x33 are known types.
+pub fn decode_frame_with(message: &[u8], ws: bool) -> Result<Frame<'_>, DecodeError> {
     if message.len() < FRAME_HEADER_SIZE {
         return malformed("message shorter than 8 bytes");
     }
@@ -142,11 +181,23 @@ pub fn decode_frame(message: &[u8]) -> Result<Frame<'_>, DecodeError> {
     let stream = be_u32(&message[2..6]);
     let reserved = be_u16(&message[6..8]);
     let payload = &message[FRAME_HEADER_SIZE..];
-    if flags & !FLAG_END_STREAM != 0 {
+    let ws_type = frame_type::WS.contains(&ty);
+    let ws = ws && ws_type;
+    // Flags per type (ADR-052 §3.1): only WS_MESSAGE defines bits 1 and 2, and it has no
+    // END_STREAM.
+    let allowed_flags = if ws && ty == frame_type::WS_MESSAGE {
+        FLAG_WS_BINARY | FLAG_WS_MORE
+    } else {
+        FLAG_END_STREAM
+    };
+    if flags & !allowed_flags != 0 {
         return malformed("reserved flag bits set");
     }
     if reserved != 0 {
         return malformed("reserved field not zero");
+    }
+    if ws_type && !ws {
+        return malformed("unknown frame type");
     }
     if ty >= EXTENSION_TYPE_MIN {
         // Its flags bit 0 and stream id are the extension's own business.
@@ -163,7 +214,14 @@ pub fn decode_frame(message: &[u8]) -> Result<Frame<'_>, DecodeError> {
     );
     let stream_type = matches!(
         ty,
-        frame_type::OPEN | frame_type::HEAD | frame_type::DATA | frame_type::RESET
+        frame_type::OPEN
+            | frame_type::HEAD
+            | frame_type::DATA
+            | frame_type::RESET
+            | frame_type::WS_OPEN
+            | frame_type::WS_ACCEPT
+            | frame_type::WS_MESSAGE
+            | frame_type::WS_CLOSE
     );
     let end_stream_type = matches!(ty, frame_type::OPEN | frame_type::HEAD | frame_type::DATA);
     if connection_type && stream != 0 {
@@ -267,7 +325,43 @@ pub fn decode_frame(message: &[u8]) -> Result<Frame<'_>, DecodeError> {
             end,
             data: payload,
         }),
-        // 0x05–0x0F, 0x15–0x7F, and the WebSocket passthrough range 0x30–0x33 reserved for v1.1.
+        frame_type::WS_OPEN => Ok(Frame::WsOpen {
+            stream,
+            head: payload,
+        }),
+        frame_type::WS_ACCEPT => Ok(Frame::WsAccept {
+            stream,
+            head: payload,
+        }),
+        frame_type::WS_MESSAGE => Ok(Frame::WsMessage {
+            stream,
+            binary: flags & FLAG_WS_BINARY != 0,
+            more: flags & FLAG_WS_MORE != 0,
+            data: payload,
+        }),
+        frame_type::WS_CLOSE => {
+            // `u16 code, u16 reasonLen, reason`: the reason fills the rest exactly.
+            if payload.len() < 4 {
+                return malformed("WS_CLOSE payload invalid");
+            }
+            let code = be_u16(&payload[0..2]);
+            let len = usize::from(be_u16(&payload[2..4]));
+            if len > MAX_WS_CLOSE_REASON || payload.len() - 4 != len {
+                return malformed("WS_CLOSE payload invalid");
+            }
+            if !is_sendable_ws_close_code(code) {
+                return malformed("WS_CLOSE code not sendable");
+            }
+            let Ok(reason) = std::str::from_utf8(&payload[4..]) else {
+                return malformed("WS_CLOSE reason is not UTF-8");
+            };
+            Ok(Frame::WsClose {
+                stream,
+                code,
+                reason: reason.to_string(),
+            })
+        }
+        // 0x05–0x0F, 0x15–0x2F, 0x34–0x7F; and 0x30–0x33 when `ws` was not negotiated (above).
         _ => malformed("unknown frame type"),
     }
 }
@@ -309,7 +403,8 @@ fn optional_window(value: Option<&Json>) -> Option<Option<u32>> {
     }
 }
 
-/// HELLO: `v` must be 1; `cli` and `os` printable ids; windows, when present, 1…2³¹−1.
+/// HELLO: `v` must be 1; `cli` and `os` printable ids; windows, when present, 1…2³¹−1;
+/// `keepalive`, when present, 22 base64url characters (ADR-052).
 pub fn validate_hello(json: &Json) -> Option<Hello> {
     let v = int_in(own(json, "v"), 1, 1)?;
     let cli = printable_id(own(json, "cli"), 64)?;
@@ -317,6 +412,10 @@ pub fn validate_hello(json: &Json) -> Option<Hello> {
     let features = read_features(own(json, "features"))?;
     let window = optional_window(own(json, "window"))?;
     let conn_window = optional_window(own(json, "connWindow"))?;
+    let keepalive = match own(json, "keepalive") {
+        None => None,
+        Some(k) => Some(k.as_str().filter(|t| is_keepalive_token(t))?.to_string()),
+    };
     Some(Hello {
         v: v as u32,
         cli: cli.to_string(),
@@ -324,6 +423,7 @@ pub fn validate_hello(json: &Json) -> Option<Hello> {
         features,
         window,
         conn_window,
+        keepalive,
     })
 }
 
@@ -447,6 +547,9 @@ pub fn encode_hello(hello: &Hello) -> Result<Vec<u8>, EncodeError> {
     }
     if let Some(w) = hello.conn_window {
         fields.push(("connWindow".to_string(), Json::Num(w.to_string())));
+    }
+    if let Some(k) = &hello.keepalive {
+        fields.push(("keepalive".to_string(), str_json(k)));
     }
     let json = Json::Obj(fields);
     if validate_hello(&json).is_none() {
@@ -576,6 +679,69 @@ pub(crate) fn data_frame(stream: u32, data: &[u8], end: bool) -> Vec<u8> {
     raw_frame(frame_type::DATA, flags_for(end), stream, data)
 }
 
+// ---- ADR-052 §3.1: the WebSocket frames --------------------------------------------------------
+
+/// WS_OPEN (relay → connector; here for tests and tools): a request head, no END_STREAM.
+pub fn encode_ws_open(stream: u32, head: &[u8]) -> Result<Vec<u8>, EncodeError> {
+    check_stream(stream)?;
+    encode_raw_frame(frame_type::WS_OPEN, 0, stream, head)
+}
+
+/// WS_ACCEPT (connector → relay): a response head, status 101 + at most `sec-websocket-protocol`.
+pub fn encode_ws_accept(stream: u32, head: &[u8]) -> Result<Vec<u8>, EncodeError> {
+    check_stream(stream)?;
+    encode_raw_frame(frame_type::WS_ACCEPT, 0, stream, head)
+}
+
+fn ws_message_flags(binary: bool, more: bool) -> u8 {
+    (if binary { FLAG_WS_BINARY } else { 0 }) | (if more { FLAG_WS_MORE } else { 0 })
+}
+
+/// WS_MESSAGE (both ways): one fragment of a message; `more` = the message continues.
+pub fn encode_ws_message(
+    stream: u32,
+    data: &[u8],
+    binary: bool,
+    more: bool,
+) -> Result<Vec<u8>, EncodeError> {
+    check_stream(stream)?;
+    encode_raw_frame(
+        frame_type::WS_MESSAGE,
+        ws_message_flags(binary, more),
+        stream,
+        data,
+    )
+}
+
+pub(crate) fn ws_message_frame(stream: u32, data: &[u8], binary: bool, more: bool) -> Vec<u8> {
+    raw_frame(
+        frame_type::WS_MESSAGE,
+        ws_message_flags(binary, more),
+        stream,
+        data,
+    )
+}
+
+/// WS_CLOSE (both ways): `u16 code, u16 reasonLen, reason`. The reason is truncated to 123 bytes
+/// on a code point boundary; the code must be sendable (1000–1003, 1007–1014, 3000–4999).
+pub fn encode_ws_close(stream: u32, code: u16, reason: &str) -> Result<Vec<u8>, EncodeError> {
+    check_stream(stream)?;
+    if !is_sendable_ws_close_code(code) {
+        return Err(EncodeError("WS close code not sendable"));
+    }
+    Ok(ws_close_frame(stream, code, reason))
+}
+
+/// Callers check the code with `is_sendable_ws_close_code` first.
+pub(crate) fn ws_close_frame(stream: u32, code: u16, reason: &str) -> Vec<u8> {
+    let msg = utf8_truncate(reason, MAX_WS_CLOSE_REASON);
+    let mut payload = Vec::with_capacity(4 + msg.len());
+    payload.extend_from_slice(&code.to_be_bytes());
+    payload.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+    payload.extend_from_slice(msg.as_bytes());
+    raw_frame(frame_type::WS_CLOSE, 0, stream, &payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,6 +755,7 @@ mod tests {
             features: vec![],
             window: None,
             conn_window: Some(65_536),
+            keepalive: None,
         };
         let bytes = encode_hello(&hello).unwrap();
         assert_eq!(
@@ -607,6 +774,7 @@ mod tests {
             features: vec![],
             window: None,
             conn_window: None,
+            keepalive: None,
         };
         assert!(encode_hello(&hello).is_err());
         hello.cli = "ok".into();
@@ -615,6 +783,50 @@ mod tests {
         hello.window = None;
         hello.features = vec!["f".into(); 33];
         assert!(encode_hello(&hello).is_err());
+        hello.features = vec!["ws".into()];
+        hello.keepalive = Some("short".into());
+        assert!(encode_hello(&hello).is_err());
+        hello.keepalive = Some("AAAAAAAAAAAAAAAAAAAAA+".into());
+        assert!(encode_hello(&hello).is_err());
+        hello.keepalive = Some("AAAAAAAAAAAAAAAAAAAA-_".into());
+        let bytes = encode_hello(&hello).unwrap();
+        assert_eq!(decode_frame(&bytes).unwrap(), Frame::Hello(hello));
+    }
+
+    #[test]
+    fn ws_frames_decode_only_with_the_feature() {
+        let msg = encode_ws_message(3, b"hi", true, true).unwrap();
+        assert_eq!(msg[1], FLAG_WS_BINARY | FLAG_WS_MORE);
+        assert_eq!(decode_frame(&msg).unwrap_err().close, 4000);
+        assert_eq!(
+            decode_frame_with(&msg, true).unwrap(),
+            Frame::WsMessage {
+                stream: 3,
+                binary: true,
+                more: true,
+                data: b"hi"
+            }
+        );
+        // Bits 1–2 stay reserved on every other type, even with `ws`.
+        let data = raw_frame(frame_type::DATA, FLAG_WS_BINARY, 1, b"");
+        assert_eq!(decode_frame_with(&data, true).unwrap_err().close, 4000);
+    }
+
+    #[test]
+    fn ws_close_round_trips_and_truncates_the_reason() {
+        let reason = "é".repeat(100); // 200 bytes
+        let bytes = encode_ws_close(1, 4321, &reason).unwrap();
+        match decode_frame_with(&bytes, true).unwrap() {
+            Frame::WsClose { code, reason, .. } => {
+                assert_eq!(code, 4321);
+                assert_eq!(reason, "é".repeat(61));
+            }
+            other => panic!("{other:?}"),
+        }
+        for bad in [999, 1004, 1005, 1006, 1015, 2999, 5000] {
+            assert!(encode_ws_close(1, bad, "").is_err(), "{bad}");
+        }
+        assert!(encode_ws_close(0, 1000, "").is_err());
     }
 
     #[test]

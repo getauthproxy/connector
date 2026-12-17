@@ -10,7 +10,11 @@
 		"HEAD": 17,
 		"DATA": 18,
 		"RESET": 19,
-		"WINDOW": 20
+		"WINDOW": 20,
+		"WS_OPEN": 48,
+		"WS_ACCEPT": 49,
+		"WS_MESSAGE": 50,
+		"WS_CLOSE": 51
 	},
 	"extensionTypeMin": 128,
 	"reservedTypes": [
@@ -19,6 +23,40 @@
 		50,
 		51
 	],
+	"ws": {
+		"feature": "ws",
+		"frameTypes": [
+			48,
+			49,
+			50,
+			51
+		],
+		"flags": {
+			"binary": 2,
+			"more": 4
+		},
+		"acceptStatus": 101,
+		"maxMessage": 1048576,
+		"maxCloseReasonBytes": 123,
+		"keepaliveTokenPattern": "^[A-Za-z0-9_-]{22}$",
+		"keepalivePrefix": "ka:",
+		"keepaliveReplyPrefix": "ka-ok:",
+		"lifetimeSeconds": 86400,
+		"idleSeconds": 3600,
+		"closeCodes": {
+			"NORMAL": 1000,
+			"GOING_AWAY": 1001,
+			"PROTOCOL_ERROR": 1002,
+			"UNSUPPORTED_DATA": 1003,
+			"INVALID_PAYLOAD": 1007,
+			"POLICY_VIOLATION": 1008,
+			"MESSAGE_TOO_BIG": 1009,
+			"INTERNAL_ERROR": 1011,
+			"SERVICE_RESTART": 1012,
+			"TRY_AGAIN_LATER": 1013
+		},
+		"sendableCloseCodes": "1000-1003, 1007-1014, 3000-4999"
+	},
 	"limits": {
 		"frameHeader": 8,
 		"maxPayload": 65536,

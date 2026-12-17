@@ -1,23 +1,28 @@
 //! Runs the shared `authproxy-tunnel.v1` vectors (`vectors/*.json`, format in
 //! `vectors/README.md`) against the Rust port. Mirrors the TypeScript runner
 //! (`packages/tunnel-protocol/test/runner.ts` and `vectors.test.ts`). Only `role: "connector"`
-//! scenarios run: the relay engine is not ported.
+//! scenarios run: the relay engine is not ported. Feature `ws` (ADR-052 §3.1) is covered the same
+//! way: its frames, tables and header vectors, and every connector `ws-` scenario.
 //!
 //! `cargo test --test vectors -- --nocapture` prints how many vectors each file ran.
 
 use authproxy_connector::json::{self, Json};
 use authproxy_connector::protocol::{
-    clamp_windows, close_action, conn_window_for, decode_frame, decode_request_head,
-    decode_response_head, encode_data, encode_goaway, encode_head, encode_open, encode_reset,
-    encode_window, format_notice, frame_type, parse_notice, reset_code_info,
-    sanitize_terminal_text, strip_relay_request_headers, strip_request_headers,
-    strip_response_headers, CloseAction, ConnectorSession, Event, Frame, HeadFailure, Header,
-    HelloFields, RelayError, RequestHead, ResponseHead, SendHeadError, StreamState, CLOSE_CODES,
-    CONNECT_ERRORS, EXTENSION_TYPE_MIN, FRAME_HEADER_SIZE, MAX_HANDSHAKE_PAYLOAD, MAX_HEAD,
-    MAX_HEADERS, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_MESSAGE, MAX_METHOD, MAX_NOTICE_PAYLOAD,
-    MAX_PAYLOAD, MAX_REASON_BYTES, MAX_STATUS, MAX_STREAM_ID, MAX_TARGET, MAX_WINDOW, MIN_STATUS,
-    MIN_WINDOW, PROTOCOL_VERSION, RESERVED_TYPES, RESET_CODES, STREAM_WINDOW, SUBPROTOCOL,
-    TIER_FREE, TIER_PRO,
+    clamp_windows, close_action, conn_window_for, decode_frame_with, decode_request_head,
+    decode_response_head, decode_ws_accept_head, encode_data, encode_goaway, encode_head,
+    encode_open, encode_reset, encode_window, encode_ws_accept, encode_ws_close, encode_ws_message,
+    encode_ws_open, format_notice, frame_type, is_keepalive_token, is_sendable_ws_close_code,
+    parse_notice, reset_code_info, sanitize_terminal_text, strip_relay_request_headers,
+    strip_request_headers, strip_response_headers, strip_websocket_handshake_headers, timeouts,
+    CloseAction, ConnectorSession, Event, Frame, HeadFailure, Header, HelloFields, RelayError,
+    RequestHead, ResponseHead, SendHeadError, StreamState, CLOSE_CODES, CONNECT_ERRORS,
+    EXTENSION_TYPE_MIN, FEATURE_WS, FLAG_WS_BINARY, FLAG_WS_MORE, FRAME_HEADER_SIZE,
+    KEEPALIVE_PREFIX, KEEPALIVE_REPLY_PREFIX, KEEPALIVE_TOKEN_PATTERN, MAX_HANDSHAKE_PAYLOAD,
+    MAX_HEAD, MAX_HEADERS, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_MESSAGE, MAX_METHOD,
+    MAX_NOTICE_PAYLOAD, MAX_PAYLOAD, MAX_REASON_BYTES, MAX_STATUS, MAX_STREAM_ID, MAX_TARGET,
+    MAX_WINDOW, MAX_WS_CLOSE_REASON, MAX_WS_MESSAGE, MIN_STATUS, MIN_WINDOW, PROTOCOL_VERSION,
+    RESERVED_TYPES, RESET_CODES, STREAM_WINDOW, SUBPROTOCOL, TIER_FREE, TIER_PRO, WS_ACCEPT_STATUS,
+    WS_CLOSE_CODES,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -203,6 +208,9 @@ fn frame_view(f: &Frame<'_>, want: &Json) -> Json {
             if let Some(w) = h.conn_window {
                 hello.push(("connWindow", num(w)));
             }
+            if let Some(k) = &h.keepalive {
+                hello.push(("keepalive", s(k)));
+            }
             obj(vec![("type", s("hello")), ("hello", obj(hello))])
         }
         Frame::Welcome(w) => {
@@ -274,6 +282,39 @@ fn frame_view(f: &Frame<'_>, want: &Json) -> Json {
             ("stream", num(*stream)),
             ("increment", num(*increment)),
         ]),
+        Frame::WsOpen { stream, .. } => obj(vec![("type", s("ws_open")), ("stream", num(*stream))]),
+        Frame::WsAccept { stream, .. } => {
+            obj(vec![("type", s("ws_accept")), ("stream", num(*stream))])
+        }
+        Frame::WsMessage {
+            stream,
+            binary,
+            more,
+            data,
+        } => {
+            let body = if want.get("dataHex").is_some() {
+                ("dataHex", s(&hex_encode(data)))
+            } else {
+                ("dataLen", num(data.len() as u64))
+            };
+            obj(vec![
+                ("type", s("ws_message")),
+                ("stream", num(*stream)),
+                ("binary", Json::Bool(*binary)),
+                ("more", Json::Bool(*more)),
+                body,
+            ])
+        }
+        Frame::WsClose {
+            stream,
+            code,
+            reason,
+        } => obj(vec![
+            ("type", s("ws_close")),
+            ("stream", num(*stream)),
+            ("code", num(*code)),
+            ("reason", s(reason)),
+        ]),
         Frame::Extension { .. } => obj(vec![("type", s("extension"))]),
     }
 }
@@ -306,7 +347,8 @@ fn frames_json() {
             seen_types.insert(bytes[0]);
         }
         let want = v.get("expect").expect("expect");
-        let decoded = decode_frame(&bytes);
+        let ws = v.get("ws").and_then(Json::as_bool) == Some(true);
+        let decoded = decode_frame_with(&bytes, ws);
         if let Some(close) = want.get("close") {
             let got = decoded.as_ref().err().map(|e| u64::from(e.close));
             fails.check(got == Some(u(close)), || {
@@ -336,8 +378,39 @@ fn frames_json() {
                 view.to_compact()
             )
         });
+        if let Frame::WsAccept { head, .. } = &f {
+            match (
+                want.get("wsAcceptError").and_then(Json::as_str),
+                decode_ws_accept_head(head),
+            ) {
+                (Some(kind), Err(e)) => {
+                    fails.check(e.kind.as_str() == kind, || {
+                        format!("{name}: want WS_ACCEPT head error {kind}, got {e}")
+                    });
+                }
+                (None, Ok(protocol)) => {
+                    let got = obj(vec![(
+                        "protocol",
+                        protocol.as_deref().map_or(Json::Null, s),
+                    )]);
+                    let wa = want.get("wsAccept").expect("wsAccept");
+                    fails.check(json_eq(&got, wa), || {
+                        format!(
+                            "{name}: WS_ACCEPT head\n  want {}\n  got  {}",
+                            wa.to_compact(),
+                            got.to_compact()
+                        )
+                    });
+                }
+                (w, got) => {
+                    fails.check(false, || {
+                        format!("{name}: WS_ACCEPT head want {w:?}, got {got:?}")
+                    });
+                }
+            }
+        }
         let head: Option<Result<Json, HeadFailure>> = match &f {
-            Frame::Open { head, .. } => {
+            Frame::Open { head, .. } | Frame::WsOpen { head, .. } => {
                 Some(decode_request_head(head).map(|h| request_head_view(&h)))
             }
             Frame::Head { head, .. } => {
@@ -383,6 +456,19 @@ fn frames_json() {
                 code,
                 message,
             } => Some(encode_goaway(*last_stream_id, *code, message)),
+            Frame::WsOpen { stream, head } => Some(encode_ws_open(*stream, head)),
+            Frame::WsAccept { stream, head } => Some(encode_ws_accept(*stream, head)),
+            Frame::WsMessage {
+                stream,
+                binary,
+                more,
+                data,
+            } => Some(encode_ws_message(*stream, data, *binary, *more)),
+            Frame::WsClose {
+                stream,
+                code,
+                reason,
+            } => Some(encode_ws_close(*stream, *code, reason)),
             _ => None,
         };
         if let Some(again) = again {
@@ -413,7 +499,7 @@ fn headers_json_vectors() {
     let doc = load("headers.json");
     let vectors = list(&doc, "vectors");
     let mut fails = Fails::default();
-    let mut counts = [0usize; 3];
+    let mut counts = [0usize; 4];
     for v in vectors {
         let name = name_of(v);
         let input = headers_from(v.get("in").expect("in"));
@@ -431,6 +517,10 @@ fn headers_json_vectors() {
                 counts[2] += 1;
                 strip_relay_request_headers(&input)
             }
+            Some("ws") => {
+                counts[3] += 1;
+                strip_websocket_handshake_headers(&input)
+            }
             other => panic!("{name}: unknown fn {other:?}"),
         };
         fails.check(got == want, || {
@@ -442,11 +532,12 @@ fn headers_json_vectors() {
         });
     }
     println!(
-        "headers.json: {} vectors (response {}, request {}, relay {})",
+        "headers.json: {} vectors (response {}, request {}, relay {}, ws {})",
         vectors.len(),
         counts[0],
         counts[1],
-        counts[2]
+        counts[2],
+        counts[3]
     );
     assert!(!vectors.is_empty());
     fails.finish("headers.json");
@@ -631,6 +722,119 @@ fn tables_json() {
         || "reservedTypes".into(),
     );
 
+    // ADR-052 §3.1: feature `ws`.
+    let ws = t.get("ws").expect("ws");
+    fails.check(ws.get_str("feature") == Some(FEATURE_WS), || {
+        "ws.feature".into()
+    });
+    let ws_types: Vec<u64> = list(ws, "frameTypes").iter().map(u).collect();
+    fails.check(
+        ws_types
+            == frame_type::WS
+                .iter()
+                .map(|&b| u64::from(b))
+                .collect::<Vec<_>>(),
+        || "ws.frameTypes".into(),
+    );
+    let flags = ws.get("flags").expect("ws.flags");
+    eq(
+        &mut fails,
+        "ws.flags.binary",
+        u64::from(FLAG_WS_BINARY),
+        flags.get("binary"),
+    );
+    eq(
+        &mut fails,
+        "ws.flags.more",
+        u64::from(FLAG_WS_MORE),
+        flags.get("more"),
+    );
+    eq(
+        &mut fails,
+        "ws.acceptStatus",
+        u64::from(WS_ACCEPT_STATUS),
+        ws.get("acceptStatus"),
+    );
+    eq(
+        &mut fails,
+        "ws.maxMessage",
+        MAX_WS_MESSAGE as u64,
+        ws.get("maxMessage"),
+    );
+    eq(
+        &mut fails,
+        "ws.maxCloseReasonBytes",
+        MAX_WS_CLOSE_REASON as u64,
+        ws.get("maxCloseReasonBytes"),
+    );
+    fails.check(
+        ws.get_str("keepaliveTokenPattern") == Some(KEEPALIVE_TOKEN_PATTERN),
+        || "ws.keepaliveTokenPattern".into(),
+    );
+    fails.check(
+        ws.get_str("keepalivePrefix") == Some(KEEPALIVE_PREFIX)
+            && ws.get_str("keepaliveReplyPrefix") == Some(KEEPALIVE_REPLY_PREFIX),
+        || "ws keepalive prefixes".into(),
+    );
+    eq(
+        &mut fails,
+        "ws.lifetimeSeconds",
+        timeouts::WS_LIFETIME_SECONDS,
+        ws.get("lifetimeSeconds"),
+    );
+    eq(
+        &mut fails,
+        "ws.idleSeconds",
+        timeouts::WS_IDLE_SECONDS,
+        ws.get("idleSeconds"),
+    );
+    let ws_codes = ws
+        .get("closeCodes")
+        .and_then(Json::as_object)
+        .expect("ws.closeCodes");
+    let keys: Vec<&str> = ws_codes.iter().map(|(k, _)| k.as_str()).collect();
+    let ours: Vec<&str> = WS_CLOSE_CODES.iter().map(|(n, _)| *n).collect();
+    fails.check(keys == ours, || {
+        format!("ws.closeCodes keys {keys:?} vs {ours:?}")
+    });
+    for (n, code) in WS_CLOSE_CODES {
+        eq(
+            &mut fails,
+            n,
+            u64::from(code),
+            ws.get("closeCodes").and_then(|c| c.get(n)),
+        );
+    }
+    // "1000-1003, 1007-1014, 3000-4999", checked over every u16.
+    let ranges: Vec<(u16, u16)> = ws
+        .get_str("sendableCloseCodes")
+        .expect("ws.sendableCloseCodes")
+        .split(',')
+        .map(|r| {
+            let (a, b) = r.trim().split_once('-').expect("range");
+            (a.parse().expect("code"), b.parse().expect("code"))
+        })
+        .collect();
+    for code in 0..=u16::MAX {
+        let listed = ranges.iter().any(|(a, b)| (*a..=*b).contains(&code));
+        if listed != is_sendable_ws_close_code(code) {
+            fails.check(false, || format!("ws close code {code} sendable mismatch"));
+        }
+    }
+    // The pattern, against the implementation.
+    for (token, ok) in [
+        ("AAAAAAAAAAAAAAAAAAAAAA", true),
+        ("abcdefghijklmnopqrs-_9", true),
+        ("AAAAAAAAAAAAAAAAAAAAA", false),
+        ("AAAAAAAAAAAAAAAAAAAAAAA", false),
+        ("AAAAAAAAAAAAAAAAAAAAA+", false),
+        ("AAAAAAAAAAAAAAAAAAAAA=", false),
+    ] {
+        fails.check(is_keepalive_token(token) == ok, || {
+            format!("keepalive token {token:?}")
+        });
+    }
+
     let limits = t.get("limits").expect("limits");
     let ours: [(&str, u64); 18] = [
         ("frameHeader", FRAME_HEADER_SIZE as u64),
@@ -812,7 +1016,7 @@ fn frame_bytes(d: &Json) -> Vec<u8> {
     if let Some(j) = d.get("json") {
         return header8(t, f, st, j.to_compact().as_bytes());
     }
-    if let Some(r) = d.get("reset") {
+    if let Some(r) = d.get("reset").or_else(|| d.get("wsClose")) {
         let mut p = (field(r, "code") as u16).to_be_bytes().to_vec();
         p.extend_from_slice(&[0, 0]);
         return header8(t, f, st, &p);
@@ -824,9 +1028,13 @@ fn frame_bytes(d: &Json) -> Vec<u8> {
     header8(t, f, st, &p)
 }
 
-/// Compares a frame the engine sent with a descriptor: JSON semantically, RESET/GOAWAY by code.
+/// Compares a frame the engine sent with a descriptor: JSON semantically, RESET / GOAWAY /
+/// WS_CLOSE by code.
 fn match_frame(actual: &[u8], d: &Json) -> Result<(), String> {
-    let semantic = d.get("json").is_some() || d.get("reset").is_some() || d.get("goaway").is_some();
+    let semantic = d.get("json").is_some()
+        || d.get("reset").is_some()
+        || d.get("goaway").is_some()
+        || d.get("wsClose").is_some();
     if !semantic {
         let want = hex_encode(&frame_bytes(d));
         let got = hex_encode(actual);
@@ -867,7 +1075,7 @@ fn match_frame(actual: &[u8], d: &Json) -> Result<(), String> {
             ))
         };
     }
-    if let Some(r) = d.get("reset") {
+    if let Some(r) = d.get("reset").or_else(|| d.get("wsClose")) {
         let code = p
             .get(0..2)
             .map(|c| u64::from(u16::from_be_bytes([c[0], c[1]])));
@@ -875,7 +1083,7 @@ fn match_frame(actual: &[u8], d: &Json) -> Result<(), String> {
             Ok(())
         } else {
             Err(format!(
-                "reset code: want {}, got {code:?}",
+                "reset / WS_CLOSE code: want {}, got {code:?}",
                 field(r, "code")
             ))
         };
@@ -935,19 +1143,50 @@ fn event_view(e: &Event) -> Json {
         ]),
         Event::Notice(n) => obj(vec![ty("notice"), ("line", s(&format_notice(n)))]),
         Event::Close { code, .. } => obj(vec![ty("close"), ("code", num(*code))]),
+        Event::WsOpen { stream, head } => obj(vec![
+            ty("ws_open"),
+            ("stream", num(*stream)),
+            ("target", s(&head.target)),
+            ("headers", headers_json(&head.headers)),
+        ]),
+        Event::WsMessage {
+            stream,
+            data,
+            binary,
+            more,
+        } => obj(vec![
+            ty("ws_message"),
+            ("stream", num(*stream)),
+            ("len", num(data.len() as u64)),
+            ("binary", Json::Bool(*binary)),
+            ("more", Json::Bool(*more)),
+        ]),
+        Event::WsClose {
+            stream, code, by, ..
+        } => obj(vec![
+            ty("ws_close"),
+            ("stream", num(*stream)),
+            ("code", num(*code)),
+            ("by", s(by.as_str())),
+        ]),
     }
 }
+
+/// The keepalive token the scenarios negotiate `ws` with (ADR-052).
+const VECTOR_KEEPALIVE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
 
 fn setup(sc: &Json) -> ConnectorSession {
     let mut session = ConnectorSession::default();
     if let Some(est) = sc.get("established") {
+        let ws = est.get("ws").and_then(Json::as_bool) == Some(true);
         session
             .hello(HelloFields {
                 cli: "vector".into(),
                 os: "test".into(),
-                features: vec![],
+                features: if ws { vec![FEATURE_WS.into()] } else { vec![] },
                 window: None,
                 conn_window: None,
+                keepalive: ws.then(|| VECTOR_KEEPALIVE.to_string()),
             })
             .expect("hello");
         let welcome = obj(vec![
@@ -959,7 +1198,10 @@ fn setup(sc: &Json) -> ConnectorSession {
             ("window", num(field(est, "window"))),
             ("connWindow", num(field(est, "connWindow"))),
             ("maxFrame", num(est.get("maxFrame").map_or(65_536, u))),
-            ("features", Json::Arr(vec![])),
+            (
+                "features",
+                Json::Arr(if ws { vec![s(FEATURE_WS)] } else { vec![] }),
+            ),
         ]);
         session.receive(&header8(2, 0, 0, welcome.to_compact().as_bytes()));
         assert!(session.closed().is_none(), "{}: setup closed", name_of(sc));
@@ -993,6 +1235,7 @@ fn run_op(session: &mut ConnectorSession, step: &Json) -> Result<(), String> {
                     features: strs("features"),
                     window: step.get("window").map(|j| u(j) as u32),
                     conn_window: step.get("connWindow").map(|j| u(j) as u32),
+                    keepalive: step.get_str("keepalive").map(str::to_string),
                 })
                 .map_err(usage)
         }
@@ -1037,6 +1280,29 @@ fn run_op(session: &mut ConnectorSession, step: &Json) -> Result<(), String> {
         "goAway" => session
             .go_away(field(step, "code") as u16, "")
             .map_err(usage),
+        "acceptWs" => session
+            .accept_websocket(field(step, "stream") as u32, step.get_str("protocol"))
+            .map_err(|e| match e {
+                SendHeadError::Usage(u) => usage(u),
+                SendHeadError::Head(h) => format!("head:{}", h.as_str()),
+            }),
+        "sendWs" => {
+            let byte = step.get("fill").map_or(0x61, |j| u(j) as u8);
+            let data = vec![byte; field(step, "len") as usize];
+            let flag = |k: &str| step.get(k).and_then(Json::as_bool).unwrap_or(false);
+            session
+                .send_ws_message(
+                    field(step, "stream") as u32,
+                    &data,
+                    flag("binary"),
+                    flag("more"),
+                )
+                .map_err(usage)
+        }
+        "closeWs" => session
+            .close_websocket(field(step, "stream") as u32, field(step, "code") as u16, "")
+            .map(|_| ())
+            .map_err(usage),
         other => panic!("op {other} is not a connector op"),
     }
 }
@@ -1049,6 +1315,7 @@ fn check_state(session: &ConnectorSession, want: &Json) -> Result<(), String> {
             "connPendingCredit" => num(session.conn_pending_credit()),
             "connUncredited" => num(session.conn_uncredited()),
             "activeStreams" => num(session.active_streams() as u64),
+            "activeWsStreams" => num(session.active_ws_streams() as u64),
             "quiescent" => Json::Bool(session.is_quiescent()),
             "streams" => {
                 for (id, sv) in v.as_object().expect("streams object") {
@@ -1062,6 +1329,7 @@ fn check_state(session: &ConnectorSession, want: &Json) -> Result<(), String> {
                             "pending" => num(info.map_or(0, |i| i.pending)),
                             "recvCredit" => num(info.map_or(0, |i| i.recv_credit)),
                             "sendCredit" => num(info.map_or(0, |i| i.send_credit)),
+                            "kind" => info.map_or(Json::Null, |i| s(i.kind.as_str())),
                             other => panic!("unknown stream state key {other}"),
                         }
                     };
@@ -1241,6 +1509,14 @@ fn scenarios_json() {
         "oversize-message-closes",
         "unknown-type-closes",
         "unknown-extension-ignored",
+        // ADR-052 §9 PR 2
+        "ws-open-accept",
+        "ws-refused-head",
+        "ws-fragment-credit",
+        "ws-reset-credit",
+        "ws-without-feature",
+        "ws-message-too-big",
+        "ws-credit-after-local-close",
     ] {
         fails.check(names.contains(n), || format!("missing scenario {n}"));
     }

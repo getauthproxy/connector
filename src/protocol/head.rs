@@ -24,7 +24,7 @@
 use super::codes::reset_code;
 use super::constants::{
     MAX_HEAD, MAX_HEADERS, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_METHOD, MAX_STATUS, MAX_TARGET,
-    MIN_STATUS,
+    MIN_STATUS, WS_ACCEPT_STATUS,
 };
 use std::fmt;
 
@@ -520,6 +520,81 @@ pub fn strip_relay_request_headers(headers: &[Header]) -> Vec<Header> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------------------------
+// ADR-052 §3.1: WebSocket heads.
+
+/// The handshake headers each end of a WebSocket builds for itself, never carried in WS_OPEN /
+/// WS_ACCEPT. `sec-websocket-protocol` (the client's list, then the server's choice) travels.
+const WS_HANDSHAKE: [&[u8]; 6] = [
+    b"upgrade",
+    b"connection",
+    b"sec-websocket-key",
+    b"sec-websocket-version",
+    b"sec-websocket-extensions",
+    b"sec-websocket-accept",
+];
+
+/// Removes the WebSocket handshake headers (any case); `sec-websocket-protocol` stays.
+pub fn strip_websocket_handshake_headers(headers: &[Header]) -> Vec<Header> {
+    headers
+        .iter()
+        .filter(|(name, _)| !WS_HANDSHAKE.contains(&lower(name).as_slice()))
+        .cloned()
+        .collect()
+}
+
+/// A subprotocol value: one RFC 9110 token (the server picks exactly one of the client's list),
+/// at most 256 bytes.
+pub fn is_websocket_protocol(value: &[u8]) -> bool {
+    !value.is_empty() && value.len() <= MAX_HEADER_NAME && is_token(value)
+}
+
+/// Encodes a WS_ACCEPT payload: the response-head layout with status 101 and at most one header,
+/// `sec-websocket-protocol`. Fails (protocol) for a subprotocol that is not a token.
+pub fn encode_ws_accept_head(protocol: Option<&str>) -> Result<Vec<u8>, HeadFailure> {
+    let mut out = Vec::with_capacity(32);
+    out.extend_from_slice(&WS_ACCEPT_STATUS.to_be_bytes());
+    let headers = match protocol {
+        None => Vec::new(),
+        Some(p) => match byte_string_encode(p) {
+            Some(b) if is_websocket_protocol(&b) => vec![(b"sec-websocket-protocol".to_vec(), b)],
+            _ => return fail(HeadError::Protocol, "subprotocol is not a token"),
+        },
+    };
+    encode_headers(&mut out, &headers)?;
+    Ok(out)
+}
+
+/// Decodes a WS_ACCEPT payload: status must be 101; the only header kept is one
+/// `sec-websocket-protocol`, which must be a single token (anything else in the head is dropped;
+/// a second protocol or a non-token is refused). Returns the chosen subprotocol, if any.
+pub fn decode_ws_accept_head(payload: &[u8]) -> Result<Option<String>, HeadFailure> {
+    if payload.len() > MAX_HEAD {
+        return fail(HeadError::TooLarge, "head too large");
+    }
+    let mut r = Reader::new(payload);
+    let Some(status) = r.u16() else {
+        return fail(HeadError::Protocol, "truncated status");
+    };
+    if status != WS_ACCEPT_STATUS {
+        return fail(HeadError::Protocol, "WS_ACCEPT status is not 101");
+    }
+    let headers = decode_headers(&mut r)?;
+    let mut protocols = headers
+        .iter()
+        .filter(|(name, _)| name.as_slice() == b"sec-websocket-protocol")
+        .map(|(_, v)| v);
+    let first = protocols.next();
+    if protocols.next().is_some() {
+        return fail(HeadError::Protocol, "more than one sec-websocket-protocol");
+    }
+    match first {
+        None => Ok(None),
+        Some(p) if is_websocket_protocol(p) => Ok(Some(byte_string(p))),
+        Some(_) => fail(HeadError::Protocol, "subprotocol is not a token"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,5 +676,38 @@ mod tests {
             (b"c".to_vec(), b"3".to_vec()),
         ];
         assert_eq!(strip_request_headers(&headers), vec![h("c", "3")]);
+    }
+
+    #[test]
+    fn ws_accept_heads() {
+        let head = encode_ws_accept_head(Some("chat")).unwrap();
+        assert_eq!(decode_ws_accept_head(&head).unwrap(), Some("chat".into()));
+        let none = encode_ws_accept_head(None).unwrap();
+        assert_eq!(none, [0, 101, 0, 0]);
+        assert_eq!(decode_ws_accept_head(&none).unwrap(), None);
+        for bad in ["", "a b", "a,b", "é"] {
+            assert_eq!(
+                encode_ws_accept_head(Some(bad)).unwrap_err().kind,
+                HeadError::Protocol,
+                "{bad:?}"
+            );
+        }
+        assert!(encode_ws_accept_head(Some(&"a".repeat(257))).is_err());
+        // A 200 is not an accept (a refusal is a HEAD).
+        assert!(decode_ws_accept_head(&[0, 200, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn ws_handshake_headers_are_stripped_in_any_case() {
+        let out = strip_websocket_handshake_headers(&[
+            h("Upgrade", "websocket"),
+            h("SEC-WEBSOCKET-KEY", "x"),
+            h("sec-websocket-protocol", "chat"),
+            h("cookie", "a=1"),
+        ]);
+        assert_eq!(
+            out,
+            vec![h("sec-websocket-protocol", "chat"), h("cookie", "a=1")]
+        );
     }
 }

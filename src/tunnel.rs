@@ -378,6 +378,7 @@ impl SessionThread<'_> {
             features: vec![],
             window: Some(HELLO_WINDOW),
             conn_window: Some(HELLO_CONN_WINDOW),
+            keepalive: None,
         };
         if self.engine.hello(hello).is_err() {
             return Outcome::Lost("could not start the handshake".into());
@@ -704,6 +705,7 @@ impl SessionThread<'_> {
             }
             Event::Notice(n) => log::warn(&format_notice(&n)),
             Event::Pong | Event::Quiescent | Event::Close { .. } => {}
+            Event::WsOpen { .. } | Event::WsMessage { .. } | Event::WsClose { .. } => {}
         }
     }
 

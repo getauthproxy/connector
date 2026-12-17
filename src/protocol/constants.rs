@@ -19,9 +19,14 @@ pub mod frame_type {
     pub const DATA: u8 = 0x12;
     pub const RESET: u8 = 0x13;
     pub const WINDOW: u8 = 0x14;
+    /// WebSocket frames (ADR-052 §3.1): only on a connection where both sides listed `ws`.
+    pub const WS_OPEN: u8 = 0x30;
+    pub const WS_ACCEPT: u8 = 0x31;
+    pub const WS_MESSAGE: u8 = 0x32;
+    pub const WS_CLOSE: u8 = 0x33;
 
-    /// Every v1 frame type with its name, in `tables.json` order.
-    pub const ALL: [(&str, u8); 9] = [
+    /// Every frame type with its name, in `tables.json` order.
+    pub const ALL: [(&str, u8); 13] = [
         ("HELLO", HELLO),
         ("WELCOME", WELCOME),
         ("GOAWAY", GOAWAY),
@@ -31,16 +36,52 @@ pub mod frame_type {
         ("DATA", DATA),
         ("RESET", RESET),
         ("WINDOW", WINDOW),
+        ("WS_OPEN", WS_OPEN),
+        ("WS_ACCEPT", WS_ACCEPT),
+        ("WS_MESSAGE", WS_MESSAGE),
+        ("WS_CLOSE", WS_CLOSE),
     ];
+
+    /// The WebSocket frame types, in `tables.json` (`ws.frameTypes`) order.
+    pub const WS: [u8; 4] = [WS_OPEN, WS_ACCEPT, WS_MESSAGE, WS_CLOSE];
 }
 
 /// First type byte of the extension range: unknown extension frames are ignored (§3.2).
 pub const EXTENSION_TYPE_MIN: u8 = 0x80;
-/// The WebSocket passthrough types reserved for v1.1 (feature `ws`, not negotiable in v1).
+/// The WebSocket types: decoded only with feature `ws` negotiated (ADR-052 §3.1); on any other
+/// connection they stay unknown types (close 4000), as for a v1 peer.
 pub const RESERVED_TYPES: [u8; 4] = [0x30, 0x31, 0x32, 0x33];
 
-/// Flag bit 0. Bits 1–7 are reserved and MUST be 0.
+/// Flag bit 0. Bits 1–7 are reserved and MUST be 0, except on WS_MESSAGE (below).
 pub const FLAG_END_STREAM: u8 = 0x01;
+/// WS_MESSAGE only (ADR-052 §3.1): bit 1 = binary (0 = text), bit 2 = the message continues.
+/// Bit 0 MUST be 0 there.
+pub const FLAG_WS_BINARY: u8 = 0x02;
+pub const FLAG_WS_MORE: u8 = 0x04;
+
+/// The feature both HELLO and WELCOME list to use the WebSocket frames (ADR-052 §3.1).
+pub const FEATURE_WS: &str = "ws";
+/// Largest WebSocket message, reassembled from its WS_MESSAGE frames: 1 MiB (over it: close 1009).
+pub const MAX_WS_MESSAGE: usize = 1_048_576;
+/// Largest WS_CLOSE reason in UTF-8 bytes (RFC 6455 §5.5: 125-byte control payload − 2-byte code).
+pub const MAX_WS_CLOSE_REASON: usize = 123;
+/// The only WS_ACCEPT status.
+pub const WS_ACCEPT_STATUS: u16 = 101;
+/// With `ws` negotiated the keepalive text messages are `ka:<k>` / `ka-ok:<k>` (ADR-052 §3.1), so
+/// the relay's object-wide auto-response can never swallow a browser's own `ping`.
+pub const KEEPALIVE_PREFIX: &str = "ka:";
+pub const KEEPALIVE_REPLY_PREFIX: &str = "ka-ok:";
+/// `tables.json` → `ws.keepaliveTokenPattern`, which [`is_keepalive_token`] implements.
+pub const KEEPALIVE_TOKEN_PATTERN: &str = "^[A-Za-z0-9_-]{22}$";
+
+/// The per-connection keepalive token a `ws` connector sends in HELLO: 16 random bytes, base64url
+/// without padding, so 22 characters of `[A-Za-z0-9_-]`.
+pub fn is_keepalive_token(token: &str) -> bool {
+    token.len() == 22
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 pub const FRAME_HEADER_SIZE: usize = 8;
 /// Largest payload of any frame: 64 KiB.
@@ -91,6 +132,9 @@ pub mod timeouts {
     pub const STREAM_IDLE_PROGRESS_BYTES: u64 = 64;
     pub const GO_AWAY_GRACE_SECONDS: u64 = 10;
     pub const CONNECT_NONCE_SECONDS: u64 = 10;
+    /// ADR-052 §3.1: a WebSocket stream's lifetime and idle timeout (enforced by the relay).
+    pub const WS_LIFETIME_SECONDS: u64 = 86_400;
+    pub const WS_IDLE_SECONDS: u64 = 3_600;
 }
 
 /// Per-site limits by `subscription_tier` (ADR-040 §9, amended by ADR-043: `pro` is the "Raised"
@@ -115,6 +159,9 @@ pub const TIER_PRO: TierLimits = TierLimits {
 
 /// The most streams a CLI accepts by default, whatever WELCOME says: the top tier.
 pub const DEFAULT_MAX_STREAMS_CAP: u32 = TIER_PRO.max_streams;
+/// The most WebSocket streams a CLI accepts at once by default (the Raised tier's 128; the relay
+/// enforces the site's real cap). Never counted in `max_streams` (ADR-052 §3.1).
+pub const DEFAULT_MAX_WS_STREAMS_CAP: u32 = 128;
 
 /// The connection window for a stream cap: `max_streams × 256 KiB`.
 pub fn conn_window_for(max_streams: u32) -> u64 {
