@@ -15,16 +15,21 @@
 //!   bytes waits for credit ([`Budget`]), so TCP pushes back on the app (§3.5).
 //! - Each `read()` of the app is forwarded at once (no coalescing timer): SSE and token streams
 //!   flow as written (§3.8).
+//! - WebSockets (ADR-052, feature `ws`): a WS_OPEN gets a worker that does the handshake with the
+//!   app; after its 101 the worker pumps frames both ways ([`crate::wsleg`]) under the same
+//!   credit rules, and a refusal goes back as an ordinary HTTP response.
 
 use crate::config;
 use crate::http1::{self, BodyKind, ReadError, RequestFraming, ResponseReader, Target};
 use crate::log;
 use crate::net::{self, Closer};
 use crate::protocol::{
-    self, format_notice, reset_code, ConnectorSession, Event, Header, HelloFields, RequestHead,
-    ResponseHead, SendHeadError, Welcome,
+    self, format_notice, forwardable_ws_close_code, reset_code, ws_close_code, ConnectorSession,
+    Event, Header, HelloFields, RequestHead, ResponseHead, SendHeadError, Welcome, WsCloseBy,
+    FEATURE_WS,
 };
-use crate::ws::{self, Message};
+use crate::ws::{self, Message, WsReader, WsWriter};
+use crate::wsleg::{self, ClosedBy, Down, UpEvent};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -148,6 +153,25 @@ pub enum Input {
         stream: u32,
         n: u64,
     },
+    /// ADR-052: the app accepted the WebSocket (a valid 101) with this subprotocol.
+    WsAccepted {
+        stream: u32,
+        protocol: Option<String>,
+    },
+    /// ADR-052: a piece of the app's message for the client.
+    WsSend {
+        stream: u32,
+        data: Vec<u8>,
+        binary: bool,
+        more: bool,
+    },
+    /// ADR-052: the app's side of the WebSocket ended (its close, a rule it broke, or a lost
+    /// socket: 1006).
+    WsClosed {
+        stream: u32,
+        code: u16,
+        reason: String,
+    },
     Shutdown,
 }
 
@@ -245,6 +269,32 @@ struct StreamCtl {
     pending: VecDeque<(Vec<u8>, bool)>,
     /// The response's END_STREAM went out.
     response_done: bool,
+    /// ADR-052: a WebSocket stream (before its 101 it is served like a request, so a refusal is an
+    /// ordinary response).
+    ws: Option<WsCtl>,
+}
+
+/// The session thread's view of one WebSocket.
+struct WsCtl {
+    /// To the worker that writes to the app.
+    down: Sender<Down>,
+    stats: Arc<wsleg::Stats>,
+    /// The app's side, in order, waiting for credit.
+    queue: VecDeque<Up>,
+    /// WS_ACCEPT went out.
+    accepted: bool,
+    /// Our WS_CLOSE went out.
+    local_closed: bool,
+    /// The relay's WS_CLOSE arrived.
+    peer_closed: bool,
+    /// The client's message being written to the app: `Some(None)` binary, `Some(Some(_))` text
+    /// (with its UTF-8 check).
+    in_msg: Option<Option<wsleg::Utf8Stream>>,
+}
+
+enum Up {
+    Msg(Vec<u8>, bool, bool),
+    Close(u16, String),
 }
 
 impl StreamCtl {
@@ -334,9 +384,23 @@ pub fn run(
     };
     let outcome = s.run(&rx, on_welcome);
 
-    // Tear down: every local leg, then the socket (unblocks the reader thread).
+    // Tear down: every local leg, then the socket (unblocks the reader thread). An open
+    // WebSocket gets a close frame first (1001), sent by its worker before it ends.
     for (_, mut st) in s.streams.drain() {
-        st.cancel();
+        match st.ws.take() {
+            Some(w) if w.accepted && !w.local_closed => {
+                w.stats
+                    .record_close(ws_close_code::GOING_AWAY, ClosedBy::Connector);
+                let _ = w.down.send(Down::Close {
+                    code: ws_close_code::GOING_AWAY,
+                    reason: "the tunnel connection ended".into(),
+                    await_echo: false,
+                });
+                let _ = w.down.send(Down::Finish);
+                st.budget.cancel();
+            }
+            _ => st.cancel(),
+        }
     }
     let welcome = s.welcome.take();
     let goaway_code = s.goaway_code;
@@ -372,13 +436,17 @@ enum Step {
 
 impl SessionThread<'_> {
     fn run(&mut self, rx: &Receiver<Input>, on_welcome: &mut dyn FnMut(&Welcome)) -> Outcome {
+        // ADR-052: WebSockets, with a fresh keepalive token for this connection.
+        let Ok(token) = ws::new_keepalive_token() else {
+            return Outcome::Lost("no OS randomness".into());
+        };
         let hello = HelloFields {
             cli: config::cli_version(),
             os: config::platform(),
-            features: vec![],
+            features: vec![FEATURE_WS.to_string()],
             window: Some(HELLO_WINDOW),
             conn_window: Some(HELLO_CONN_WINDOW),
-            keepalive: None,
+            keepalive: Some(token),
         };
         if self.engine.hello(hello).is_err() {
             return Outcome::Lost("could not start the handshake".into());
@@ -410,6 +478,7 @@ impl SessionThread<'_> {
                         return Outcome::Shutdown;
                     }
                     let _ = self.engine.go_away(0, "bye");
+                    self.close_all_ws(ws_close_code::GOING_AWAY, "the connector is shutting down");
                     shutdown_deadline = Some(Instant::now() + SHUTDOWN_GRACE);
                     Step::Continue
                 }
@@ -456,7 +525,7 @@ impl SessionThread<'_> {
                     }
                     Keepalive::Ping => {
                         next_ping = Instant::now() + ping_every;
-                        if let Err(e) = self.writer.text("ping") {
+                        if let Err(e) = self.writer.text(&self.engine.keepalive_text()) {
                             return Outcome::Lost(e.to_string());
                         }
                     }
@@ -471,7 +540,9 @@ impl SessionThread<'_> {
                 };
             }
             if let Some(d) = shutdown_deadline {
-                if self.engine.active_streams() == 0 || Instant::now() >= d {
+                let idle =
+                    self.engine.active_streams() == 0 && self.engine.active_ws_streams() == 0;
+                if idle || Instant::now() >= d {
                     let _ = self.writer.close(1000, "bye");
                     return Outcome::Shutdown;
                 }
@@ -522,7 +593,7 @@ impl SessionThread<'_> {
                 self.engine.receive(&b)
             }
             Input::Ws(Message::Text(t)) => {
-                if t == "pong" {
+                if self.engine.is_keepalive_answer(&t) {
                     *last_pong = Instant::now();
                 }
                 self.engine.receive_text(&t);
@@ -580,6 +651,37 @@ impl SessionThread<'_> {
             Input::Consumed { stream, n } => {
                 let _ = self.engine.consume(stream, n);
             }
+            Input::WsAccepted { stream, protocol } => self.ws_accepted(stream, protocol),
+            Input::WsSend {
+                stream,
+                data,
+                binary,
+                more,
+            } => {
+                let n = data.len();
+                if let Some(st) = self.streams.get_mut(&stream) {
+                    match st.ws.as_mut() {
+                        Some(w) if w.accepted && !w.local_closed => {
+                            w.queue.push_back(Up::Msg(data, binary, more));
+                        }
+                        // Nobody will send it: free its room so the reader isn't stuck.
+                        _ => st.budget.release(n),
+                    }
+                }
+                self.flush_stream(stream);
+            }
+            Input::WsClosed {
+                stream,
+                code,
+                reason,
+            } => {
+                if let Some(w) = self.streams.get_mut(&stream).and_then(|st| st.ws.as_mut()) {
+                    if w.accepted {
+                        w.queue.push_back(Up::Close(code, reason));
+                    }
+                }
+                self.flush_stream(stream);
+            }
             Input::Shutdown => {}
         }
         Step::Continue
@@ -596,6 +698,9 @@ impl SessionThread<'_> {
         let Some(st) = self.streams.get_mut(&stream) else {
             return;
         };
+        if st.ws.as_ref().is_some_and(|w| w.accepted) {
+            return self.flush_ws(stream);
+        }
         let mut done = false;
         let mut failed = false;
         while let Some((data, end)) = st.pending.front_mut() {
@@ -640,6 +745,224 @@ impl SessionThread<'_> {
         } else if done {
             self.response_finished(stream);
         }
+    }
+
+    /// ADR-052: sends what the app said, in order, as the credit allows: message pieces as
+    /// WS_MESSAGE, then its close as WS_CLOSE.
+    fn flush_ws(&mut self, stream: u32) {
+        let Some(StreamCtl {
+            ws: Some(w),
+            budget,
+            ..
+        }) = self.streams.get_mut(&stream)
+        else {
+            return;
+        };
+        let mut failed = false;
+        while let Some(front) = w.queue.front_mut() {
+            match front {
+                Up::Close(code, reason) => {
+                    // After the client's own close, a lost app socket is just the end of it.
+                    let code = if w.peer_closed && *code == ws_close_code::ABNORMAL {
+                        ws_close_code::NORMAL
+                    } else {
+                        forwardable_ws_close_code(*code)
+                    };
+                    let reason = reason.clone();
+                    let _ = self.engine.close_websocket(stream, code, &reason);
+                    w.local_closed = true;
+                    w.queue.clear();
+                    budget.release(usize::MAX);
+                    break;
+                }
+                Up::Msg(data, binary, more) => {
+                    let (binary, more) = (*binary, *more);
+                    if data.is_empty() {
+                        if self
+                            .engine
+                            .send_ws_message(stream, &[], binary, more)
+                            .is_err()
+                        {
+                            failed = true;
+                            break;
+                        }
+                        w.queue.pop_front();
+                        continue;
+                    }
+                    let window = self.engine.send_window(stream) as usize;
+                    if window == 0 {
+                        break;
+                    }
+                    let n = window.min(data.len());
+                    let last = n == data.len();
+                    // A piece split for credit continues the same message.
+                    let piece_more = if last { more } else { true };
+                    if self
+                        .engine
+                        .send_ws_message(stream, &data[..n], binary, piece_more)
+                        .is_err()
+                    {
+                        failed = true;
+                        break;
+                    }
+                    budget.release(n);
+                    if last {
+                        w.queue.pop_front();
+                    } else {
+                        data.drain(..n);
+                    }
+                }
+            }
+        }
+        if failed {
+            self.cancel(stream);
+        } else {
+            self.maybe_finish_ws(stream);
+        }
+    }
+
+    /// ADR-052: both WS_CLOSEs crossed: the worker sends the app's last bytes and stops.
+    fn maybe_finish_ws(&mut self, stream: u32) {
+        let done = self
+            .streams
+            .get(&stream)
+            .and_then(|st| st.ws.as_ref())
+            .is_some_and(|w| w.local_closed && w.peer_closed);
+        if done {
+            if let Some(st) = self.streams.remove(&stream) {
+                if let Some(w) = st.ws {
+                    let _ = w.down.send(Down::Finish);
+                }
+            }
+        }
+    }
+
+    /// ADR-052: closes a WebSocket both ways now (the connector's own decision: a client message
+    /// that is not UTF-8, or a shutdown).
+    fn close_ws_both(&mut self, stream: u32, code: u16, reason: &str) {
+        let Some(StreamCtl {
+            ws: Some(w),
+            budget,
+            ..
+        }) = self.streams.get_mut(&stream)
+        else {
+            return;
+        };
+        if !w.accepted || w.local_closed {
+            return;
+        }
+        let _ = self.engine.close_websocket(stream, code, reason);
+        w.local_closed = true;
+        w.queue.clear();
+        budget.release(usize::MAX);
+        w.stats.record_close(code, ClosedBy::Connector);
+        let _ = w.down.send(Down::Close {
+            code,
+            reason: reason.to_string(),
+            await_echo: false,
+        });
+        self.maybe_finish_ws(stream);
+    }
+
+    /// Graceful shutdown: every open WebSocket is closed `code` both ways.
+    fn close_all_ws(&mut self, code: u16, reason: &str) {
+        let ids: Vec<u32> = self
+            .streams
+            .iter()
+            .filter(|(_, st)| st.ws.as_ref().is_some_and(|w| w.accepted))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.close_ws_both(id, code, reason);
+        }
+    }
+
+    /// ADR-052: the app answered 101: accept the stream.
+    fn ws_accepted(&mut self, stream: u32, protocol: Option<String>) {
+        let Some(w) = self.streams.get_mut(&stream).and_then(|st| st.ws.as_mut()) else {
+            return;
+        };
+        match self.engine.accept_websocket(stream, protocol.as_deref()) {
+            Ok(()) => w.accepted = true,
+            Err(SendHeadError::Head(e)) => {
+                let _ = self
+                    .engine
+                    .reset(stream, e.reset_code(), "WebSocket subprotocol refused");
+                self.cancel(stream);
+            }
+            Err(SendHeadError::Usage(_)) => self.cancel(stream),
+        }
+    }
+
+    /// ADR-052: a fragment of the client's message, for the app.
+    fn ws_message(&mut self, stream: u32, data: Vec<u8>, binary: bool, more: bool) {
+        let n = data.len() as u64;
+        let mut delivered = false;
+        let mut invalid = false;
+        if let Some(w) = self.streams.get_mut(&stream).and_then(|st| st.ws.as_mut()) {
+            if w.accepted && !w.local_closed {
+                let check = w
+                    .in_msg
+                    .get_or_insert_with(|| (!binary).then(wsleg::Utf8Stream::default));
+                let ok = check.as_mut().is_none_or(|u| u.push(&data, !more));
+                if !more {
+                    w.in_msg = None;
+                }
+                if ok {
+                    delivered = w.down.send(Down::Fragment { data, binary, more }).is_ok();
+                } else {
+                    invalid = true;
+                }
+            }
+        }
+        if !delivered && n > 0 {
+            // Nobody will write these bytes: they are discarded, so credit them (§3.5).
+            let _ = self.engine.consume(stream, n);
+        }
+        if invalid {
+            self.close_ws_both(
+                stream,
+                ws_close_code::INVALID_PAYLOAD,
+                "a text message is not UTF-8",
+            );
+        }
+    }
+
+    /// ADR-052: a WS_CLOSE from the relay, or one the engine sent for a broken message rule.
+    fn ws_close(&mut self, stream: u32, code: u16, reason: String, by: WsCloseBy) {
+        let Some(StreamCtl {
+            ws: Some(w),
+            budget,
+            ..
+        }) = self.streams.get_mut(&stream)
+        else {
+            return;
+        };
+        match by {
+            WsCloseBy::Peer => {
+                w.peer_closed = true;
+                w.stats.record_close(code, ClosedBy::Client);
+                // The app answers with its own close; until then it may still send.
+                let _ = w.down.send(Down::Close {
+                    code,
+                    reason,
+                    await_echo: true,
+                });
+            }
+            WsCloseBy::Engine => {
+                // Our WS_CLOSE already went out.
+                w.local_closed = true;
+                w.queue.clear();
+                budget.release(usize::MAX);
+                w.stats.record_close(code, ClosedBy::Connector);
+                let _ = w.down.send(Down::Close {
+                    code,
+                    reason,
+                    await_echo: false,
+                });
+            }
+        }
+        self.maybe_finish_ws(stream);
     }
 
     /// The response ended. The request may still be uploading (an app can answer first): the
@@ -688,6 +1011,9 @@ impl SessionThread<'_> {
             }
             Event::Reset { stream, code, .. } => {
                 log::debug(&format!("reset {stream} code={code}"));
+                if let Some(w) = self.streams.get(&stream).and_then(|st| st.ws.as_ref()) {
+                    w.stats.record_close(code, ClosedBy::Reset);
+                }
                 self.cancel(stream)
             }
             Event::Credit { stream } => {
@@ -705,7 +1031,25 @@ impl SessionThread<'_> {
             }
             Event::Notice(n) => log::warn(&format_notice(&n)),
             Event::Pong | Event::Quiescent | Event::Close { .. } => {}
-            Event::WsOpen { .. } | Event::WsMessage { .. } | Event::WsClose { .. } => {}
+            Event::WsOpen { stream, head } => {
+                log::debug(&format!("ws open {stream}"));
+                self.open_ws(stream, head)
+            }
+            Event::WsMessage {
+                stream,
+                data,
+                binary,
+                more,
+            } => self.ws_message(stream, data, binary, more),
+            Event::WsClose {
+                stream,
+                code,
+                reason,
+                by,
+            } => {
+                log::debug(&format!("ws close {stream} code={code} by={}", by.as_str()));
+                self.ws_close(stream, code, reason, by)
+            }
         }
     }
 
@@ -747,6 +1091,57 @@ impl SessionThread<'_> {
                 closer,
                 pending: VecDeque::new(),
                 response_done: false,
+                ws: None,
+            },
+        );
+    }
+
+    /// ADR-052: a WebSocket to the app. Its worker answers with `WsAccepted` after the app's 101,
+    /// or with an ordinary response (HEAD + DATA) when the app refuses.
+    fn open_ws(&mut self, stream: u32, head: RequestHead) {
+        let Some(public) = self.public.clone() else {
+            let _ = self.engine.reset(stream, reset_code::INTERNAL, "");
+            return;
+        };
+        let budget = Budget::new();
+        let closer = Arc::new(Mutex::new(None));
+        let (down_tx, down_rx) = mpsc::channel();
+        let stats = Arc::new(wsleg::Stats::default());
+        let worker = Worker {
+            stream,
+            head,
+            end: true,
+            cfg: self.cfg.clone(),
+            public,
+            tx: self.tx.clone(),
+            budget: budget.clone(),
+            closer: closer.clone(),
+        };
+        let (reader_down, worker_stats) = (down_tx.clone(), stats.clone());
+        let spawned = std::thread::Builder::new()
+            .name(format!("ws-{stream}"))
+            .spawn(move || worker.run_ws(down_rx, reader_down, worker_stats));
+        if spawned.is_err() {
+            let _ = self.engine.reset(stream, reset_code::INTERNAL, "");
+            return;
+        }
+        self.streams.insert(
+            stream,
+            StreamCtl {
+                body_tx: None,
+                budget,
+                closer,
+                pending: VecDeque::new(),
+                response_done: false,
+                ws: Some(WsCtl {
+                    down: down_tx,
+                    stats,
+                    queue: VecDeque::new(),
+                    accepted: false,
+                    local_closed: false,
+                    peer_closed: false,
+                    in_msg: None,
+                }),
             },
         );
     }
@@ -929,17 +1324,18 @@ impl Worker {
         }
     }
 
-    fn serve(&self, body_rx: Option<Receiver<Body>>) -> Served {
+    /// Connects to the configured target, and only to it (§3.8). On failure the stream is
+    /// already RESET and the access-log outcome is returned.
+    fn connect(&self) -> Result<(net::ReadHalf, net::WriteHalf, Closer), Served> {
         let t = &self.cfg.target;
-        // 1. Connect: only ever to the configured target (§3.8).
         let tcp = match net::connect_tcp(&t.host, t.port, LOCAL_CONNECT_TIMEOUT) {
             Ok(s) => s,
             Err(e) => {
                 self.fail(reset_code::LOCAL_CONNECT_FAILED);
-                return Served::Failed(format!(
+                return Err(Served::Failed(format!(
                     "502 local app unreachable at {} ({e})",
                     t.origin()
-                ));
+                )));
             }
         };
         let _ = tcp.set_read_timeout(Some(LOCAL_HEAD_TIMEOUT));
@@ -953,29 +1349,39 @@ impl Worker {
         } else {
             net::split_plain(tcp).map_err(net::ConnectError::Connect)
         };
-        let (read_half, mut write_half, closer) = match split {
+        let (read_half, write_half, closer) = match split {
             Ok(s) => s,
             Err(net::ConnectError::Tls(e)) => {
                 self.fail(reset_code::LOCAL_TLS);
-                return Served::Failed(format!("502 local TLS failed ({e}); --local-insecure-tls accepts a self-signed certificate"));
+                return Err(Served::Failed(format!("502 local TLS failed ({e}); --local-insecure-tls accepts a self-signed certificate")));
             }
             Err(net::ConnectError::Timeout) => {
                 self.fail(reset_code::LOCAL_TIMEOUT);
-                return Served::Failed("504 local TLS handshake timed out".into());
+                return Err(Served::Failed("504 local TLS handshake timed out".into()));
             }
             Err(net::ConnectError::Connect(e)) => {
                 self.fail(reset_code::LOCAL_CONNECT_FAILED);
-                return Served::Failed(format!("502 local connection failed ({e})"));
+                return Err(Served::Failed(format!("502 local connection failed ({e})")));
             }
         };
         {
             let mut slot = self.closer.lock().unwrap_or_else(|e| e.into_inner());
             if self.budget.cancelled() {
                 closer.close();
-                return Served::Cancelled(None);
+                return Err(Served::Cancelled(None));
             }
             *slot = Some(closer.clone());
         }
+        Ok((read_half, write_half, closer))
+    }
+
+    fn serve(&self, body_rx: Option<Receiver<Body>>) -> Served {
+        let t = &self.cfg.target;
+        // 1. Connect.
+        let (read_half, mut write_half, closer) = match self.connect() {
+            Ok(c) => c,
+            Err(outcome) => return outcome,
+        };
 
         // 2. The request head.
         let declared = self
@@ -1035,6 +1441,16 @@ impl Worker {
             Ok(h) => h,
             Err(e) => return self.read_failed(e, None),
         };
+        self.forward_response(r, head, closer)
+    }
+
+    /// Sends the app's response (its head is read) to the relay: HEAD, then the body as DATA.
+    fn forward_response(
+        &self,
+        mut r: ResponseReader,
+        head: http1::ResponseHead,
+        closer: &Closer,
+    ) -> Served {
         closer.set_read_timeout(None);
         let kind = match http1::body_kind(&head, &self.head.method) {
             Ok(k) => k,
@@ -1167,6 +1583,163 @@ enum Served {
     Done { status: u16, bytes: u64 },
     Cancelled(Option<u16>),
     Failed(String),
+}
+
+/// How long a WebSocket handshake may take: the relay waits 30 s for WS_ACCEPT or HEAD.
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl Worker {
+    /// ADR-052: one WebSocket through the local leg (`Ok`: it was accepted, and has ended). `down` feeds the writer half (this thread,
+    /// after the 101); `reader_down` is the reader's way to it (pongs, the close echo).
+    fn run_ws(self, down: Receiver<Down>, reader_down: Sender<Down>, stats: Arc<wsleg::Stats>) {
+        let started = Instant::now();
+        let outcome = self.serve_ws(down, reader_down, &stats);
+        if !self.cfg.access_log {
+            return;
+        }
+        let target = truncate(&self.head.target, 120);
+        let line = match outcome {
+            Ok(()) => wsleg::access_line(&target, &stats, started.elapsed()),
+            Err(Served::Done { status, bytes }) => format!(
+                "WS {target} → refused {status} · {} ms · {}",
+                started.elapsed().as_millis(),
+                human_bytes(bytes)
+            ),
+            Err(Served::Cancelled(_)) => format!(
+                "WS {target} → cancelled by the client after {} ms",
+                started.elapsed().as_millis()
+            ),
+            Err(Served::Failed(what)) => format!(
+                "WS {target} → {what} after {} ms",
+                started.elapsed().as_millis()
+            ),
+        };
+        log::access(&line);
+    }
+
+    fn serve_ws(
+        &self,
+        down: Receiver<Down>,
+        reader_down: Sender<Down>,
+        stats: &Arc<wsleg::Stats>,
+    ) -> Result<(), Served> {
+        // 1. Connect: only the configured target (ADR-040 §3.8).
+        let (read_half, mut write_half, closer) = self.connect()?;
+        closer.set_read_timeout(Some(WS_HANDSHAKE_TIMEOUT));
+        // 2. The handshake, with our own key, the Host / Origin rules of an HTTP request, the
+        //    client's subprotocol list, and no extension.
+        let Ok(key) = ws::new_key() else {
+            self.fail(reset_code::INTERNAL);
+            closer.close();
+            return Err(Served::Failed("502 no OS randomness".into()));
+        };
+        let headers = local_request_headers(
+            &self.head.headers,
+            self.cfg.host_mode,
+            &self.cfg.target,
+            &self.public.host,
+            &self.public.origin,
+        );
+        let offered = wsleg::offered_protocols(&self.head.headers);
+        let raw = wsleg::handshake_request(&self.head.target, &headers, &key);
+        if write_half
+            .write_all(&raw)
+            .and_then(|_| write_half.flush())
+            .is_err()
+        {
+            closer.close();
+            if self.budget.cancelled() {
+                return Err(Served::Cancelled(None));
+            }
+            self.fail(reset_code::LOCAL_RESET);
+            return Err(Served::Failed(
+                "502 the local app closed the connection".into(),
+            ));
+        }
+        let mut r = ResponseReader::new(read_half);
+        let head = match r.read_upgrade_head() {
+            Ok(h) => h,
+            Err(e) => {
+                let out = self.read_failed(e, None);
+                closer.close();
+                return Err(out);
+            }
+        };
+        if head.status != 101 {
+            // A refusal: back to the client as an ordinary response.
+            let out = self.forward_response(r, head, &closer);
+            closer.close();
+            return Err(out);
+        }
+        let protocol = match wsleg::check_upgrade(&head, &key, &offered) {
+            Ok(p) => p,
+            Err(why) => {
+                self.fail(reset_code::LOCAL_RESET);
+                closer.close();
+                return Err(Served::Failed(format!(
+                    "502 invalid WebSocket handshake from the local app ({why})"
+                )));
+            }
+        };
+        closer.set_read_timeout(None);
+        if self
+            .tx
+            .send(Input::WsAccepted {
+                stream: self.stream,
+                protocol,
+            })
+            .is_err()
+        {
+            closer.close();
+            return Err(Served::Cancelled(Some(101)));
+        }
+        // 3. The pumps: the reader on its own thread, the writer here.
+        let (read_half, buffered) = r.into_parts();
+        let mut reader = WsReader::from_parts(read_half, buffered);
+        let (tx, budget, stream, up_stats) = (
+            self.tx.clone(),
+            self.budget.clone(),
+            self.stream,
+            stats.clone(),
+        );
+        let reader_thread = std::thread::Builder::new()
+            .name(format!("ws-up-{stream}"))
+            .spawn(move || {
+                let up_tx = tx.clone();
+                wsleg::pump_up(
+                    &mut reader,
+                    &reader_down,
+                    &up_stats,
+                    |n| budget.acquire(n),
+                    |e| {
+                        let input = match e {
+                            UpEvent::Piece { data, binary, more } => Input::WsSend {
+                                stream,
+                                data,
+                                binary,
+                                more,
+                            },
+                            UpEvent::Close { code, reason } => Input::WsClosed {
+                                stream,
+                                code,
+                                reason,
+                            },
+                        };
+                        up_tx.send(input).is_ok()
+                    },
+                );
+            });
+        let mut writer = WsWriter::new(write_half);
+        let tx = self.tx.clone();
+        wsleg::pump_down(&mut writer, &down, &closer, stats, |n| {
+            let _ = tx.send(Input::Consumed { stream, n });
+        });
+        closer.close();
+        if let Ok(t) = reader_thread {
+            let _ = t.join();
+        }
+        Ok(())
+    }
 }
 
 /// Writes the request body to the app and credits each piece once written (§3.5).
@@ -1369,3 +1942,7 @@ mod tests {
         assert_eq!(truncate("/abc", 2), "/a…");
     }
 }
+
+#[cfg(test)]
+#[path = "tunnel_ws_test.rs"]
+mod ws_e2e;

@@ -1,0 +1,438 @@
+//! End to end through [`super::run`] (ADR-052): a scripted relay on one side, a local WebSocket
+//! echo app on the other, both on loopback with std sockets only.
+//!
+//! The relay speaks `authproxy-tunnel.v1` with feature `ws`; the app is a tiny RFC 6455 server:
+//! it pings the connector first (the connector must answer it itself, never over the tunnel),
+//! echoes every message, closes with 4001 when asked, and refuses `/refuse` with a 403.
+
+use super::*;
+use crate::protocol::{
+    decode_frame_with, decode_ws_accept_head, encode_request_head, encode_welcome, encode_ws_close,
+    encode_ws_message, encode_ws_open, frame_type, Frame, SUBPROTOCOL,
+};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::channel;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+// ---- server-side RFC 6455 framing (the connector is the client on both legs) -------------------
+
+fn read_head(s: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut b = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        s.read_exact(&mut b).unwrap();
+        buf.push(b[0]);
+    }
+    String::from_utf8(buf).unwrap()
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+/// One client frame (it must be masked): (fin, opcode, payload).
+fn read_frame(s: &mut TcpStream) -> (bool, u8, Vec<u8>) {
+    let mut h = [0u8; 2];
+    s.read_exact(&mut h).unwrap();
+    assert_eq!(h[1] & 0x80, 0x80, "client frames are masked");
+    let len = match h[1] & 0x7f {
+        126 => {
+            let mut b = [0u8; 2];
+            s.read_exact(&mut b).unwrap();
+            u16::from_be_bytes(b) as usize
+        }
+        127 => {
+            let mut b = [0u8; 8];
+            s.read_exact(&mut b).unwrap();
+            u64::from_be_bytes(b) as usize
+        }
+        n => n as usize,
+    };
+    let mut mask = [0u8; 4];
+    s.read_exact(&mut mask).unwrap();
+    let mut p = vec![0u8; len];
+    s.read_exact(&mut p).unwrap();
+    for (i, b) in p.iter_mut().enumerate() {
+        *b ^= mask[i & 3];
+    }
+    (h[0] & 0x80 != 0, h[0] & 0x0f, p)
+}
+
+fn write_frame(s: &mut TcpStream, fin: bool, opcode: u8, payload: &[u8]) {
+    let mut out = vec![if fin { 0x80 } else { 0 } | opcode];
+    if payload.len() < 126 {
+        out.push(payload.len() as u8);
+    } else if payload.len() <= 0xffff {
+        out.push(126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    s.write_all(&out).unwrap();
+}
+
+fn upgrade(s: &mut TcpStream, key: &str, protocol: Option<&str>) {
+    let mut resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n",
+        ws::accept_for(key)
+    );
+    if let Some(p) = protocol {
+        resp.push_str(&format!("Sec-WebSocket-Protocol: {p}\r\n"));
+    }
+    resp.push_str("\r\n");
+    s.write_all(resp.as_bytes()).unwrap();
+}
+
+// ---- the local app ------------------------------------------------------------------------------
+
+/// What the app saw, for the test to check.
+#[derive(Debug)]
+enum AppSaw {
+    Request(String),
+    Pong(Vec<u8>),
+    Close(u16),
+}
+
+fn echo_app(seen: Sender<AppSaw>) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for conn in l.incoming() {
+            let Ok(mut s) = conn else { return };
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                s.set_read_timeout(Some(TIMEOUT)).unwrap();
+                let req = read_head(&mut s);
+                let _ = seen.send(AppSaw::Request(req.clone()));
+                if req.starts_with("GET /refuse ") {
+                    s.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno")
+                        .unwrap();
+                    return;
+                }
+                let key = header(&req, "sec-websocket-key").unwrap().to_string();
+                let offered = header(&req, "sec-websocket-protocol").unwrap_or("");
+                let protocol = offered.split(',').map(str::trim).find(|p| *p == "chat");
+                upgrade(&mut s, &key, protocol);
+                // A ping first: the connector answers it itself.
+                write_frame(&mut s, true, 0x9, b"are-you-there");
+                let mut msg: Option<(u8, Vec<u8>)> = None;
+                loop {
+                    let (fin, op, p) = read_frame(&mut s);
+                    match op {
+                        0xA => {
+                            let _ = seen.send(AppSaw::Pong(p));
+                        }
+                        0x8 => {
+                            let code = u16::from_be_bytes([p[0], p[1]]);
+                            let _ = seen.send(AppSaw::Close(code));
+                            write_frame(&mut s, true, 0x8, &p[..2]);
+                            return;
+                        }
+                        0x0..=0x2 => {
+                            let (first, mut data) = msg.take().unwrap_or((op, Vec::new()));
+                            data.extend_from_slice(&p);
+                            if !fin {
+                                msg = Some((first, data));
+                                continue;
+                            }
+                            if data == b"close-me" {
+                                let mut c = 4001u16.to_be_bytes().to_vec();
+                                c.extend_from_slice(b"done");
+                                write_frame(&mut s, true, 0x8, &c);
+                                continue;
+                            }
+                            // Echo it, in two frames when it is large.
+                            if data.len() > 100_000 {
+                                let (a, b) = data.split_at(70_000);
+                                write_frame(&mut s, false, first, a);
+                                write_frame(&mut s, true, 0x0, b);
+                            } else {
+                                write_frame(&mut s, true, first, &data);
+                            }
+                        }
+                        _ => panic!("opcode {op}"),
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+// ---- the relay ----------------------------------------------------------------------------------
+
+struct Relay {
+    s: TcpStream,
+}
+
+impl Relay {
+    fn send(&mut self, frame: &[u8]) {
+        write_frame(&mut self.s, true, 0x2, frame);
+    }
+
+    /// The next protocol frame from the connector, skipping WINDOW frames and keepalives.
+    fn next(&mut self) -> Vec<u8> {
+        loop {
+            let (fin, op, p) = read_frame(&mut self.s);
+            assert!(fin);
+            if op == 0x2 && p[0] != frame_type::WINDOW {
+                return p;
+            }
+        }
+    }
+
+    fn next_decoded(&mut self) -> Frame<'static> {
+        let bytes: &'static [u8] = Box::leak(self.next().into_boxed_slice());
+        decode_frame_with(bytes, true).unwrap()
+    }
+
+    /// A whole message from the connector's WS_MESSAGE fragments.
+    fn message(&mut self, stream: u32) -> (bool, Vec<u8>) {
+        let mut out = Vec::new();
+        loop {
+            match self.next_decoded() {
+                Frame::WsMessage {
+                    stream: s,
+                    binary,
+                    more,
+                    data,
+                } => {
+                    assert_eq!(s, stream);
+                    assert!(data.len() <= protocol::MAX_PAYLOAD);
+                    out.extend_from_slice(data);
+                    if !more {
+                        return (binary, out);
+                    }
+                }
+                other => panic!("want WS_MESSAGE, got {other:?}"),
+            }
+        }
+    }
+
+    fn ws_open(&mut self, stream: u32, target: &str) {
+        let head = encode_request_head(&RequestHead {
+            method: "GET".into(),
+            target: target.into(),
+            headers: vec![
+                (b"sec-websocket-protocol".to_vec(), b"chat, other".to_vec()),
+                (
+                    b"origin".to_vec(),
+                    b"https://app-x7k.on.authproxy.app".to_vec(),
+                ),
+            ],
+        })
+        .unwrap();
+        self.send(&encode_ws_open(stream, &head).unwrap());
+    }
+}
+
+fn start_relay() -> (String, Receiver<Relay>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let req = read_head(&mut s);
+        let key = header(&req, "sec-websocket-key").unwrap().to_string();
+        upgrade(&mut s, &key, Some(SUBPROTOCOL));
+        let _ = tx.send(Relay { s });
+    });
+    (format!("ws://127.0.0.1:{port}/v1/connect"), rx)
+}
+
+#[test]
+fn websockets_through_the_tunnel() {
+    let (seen_tx, seen) = channel();
+    let app_port = echo_app(seen_tx);
+    let (url, relay_rx) = start_relay();
+    let conn = ws::connect(&url, &[], SUBPROTOCOL, TIMEOUT).unwrap();
+    let cfg = Arc::new(RunConfig {
+        target: Target::parse(&format!("http://127.0.0.1:{app_port}")).unwrap(),
+        host_mode: HostMode::Rewrite,
+        local_insecure_tls: false,
+        access_log: false,
+        max_streams: 64,
+    });
+    let ctl = Control::new();
+    let runner = std::thread::spawn(move || run(conn, &cfg, &ctl, &mut |_| {}).outcome);
+    let mut relay = relay_rx.recv_timeout(TIMEOUT).unwrap();
+
+    // HELLO offers ws with a fresh keepalive token; WELCOME accepts it.
+    let Frame::Hello(hello) = decode_frame_with(&relay.next(), false).unwrap() else {
+        panic!("want HELLO");
+    };
+    assert_eq!(hello.features, vec!["ws".to_string()]);
+    assert!(protocol::is_keepalive_token(
+        hello.keepalive.as_deref().unwrap()
+    ));
+    relay.send(
+        &encode_welcome(&Welcome {
+            connector_id: "tc_test".into(),
+            site_url: "https://app-x7k.on.authproxy.app".into(),
+            max_streams: 64,
+            window: 262_144,
+            conn_window: 4_194_304,
+            max_frame: 65_536,
+            ping_seconds: 30,
+            max_frames_per_sec: 2_000,
+            features: vec!["ws".into()],
+            deprecated: false,
+        })
+        .unwrap(),
+    );
+
+    // 1. A refusal comes back as an ordinary response.
+    relay.ws_open(1, "/refuse");
+    match relay.next_decoded() {
+        Frame::Head { stream: 1, .. } => {}
+        other => panic!("want HEAD, got {other:?}"),
+    }
+    let mut body = Vec::new();
+    loop {
+        match relay.next_decoded() {
+            Frame::Data {
+                stream: 1,
+                end,
+                data,
+            } => {
+                body.extend_from_slice(data);
+                if end {
+                    break;
+                }
+            }
+            other => panic!("want DATA, got {other:?}"),
+        }
+    }
+    assert_eq!(body, b"no");
+    let Ok(AppSaw::Request(req)) = seen.recv_timeout(TIMEOUT) else {
+        panic!()
+    };
+    assert!(req.starts_with("GET /refuse HTTP/1.1\r\n"));
+
+    // 2. Accepted, with the subprotocol the app chose; Host and Origin rewritten.
+    relay.ws_open(3, "/echo?x=1");
+    match relay.next_decoded() {
+        Frame::WsAccept { stream: 3, head } => {
+            assert_eq!(decode_ws_accept_head(head).unwrap(), Some("chat".into()));
+        }
+        other => panic!("want WS_ACCEPT, got {other:?}"),
+    }
+    let Ok(AppSaw::Request(req)) = seen.recv_timeout(TIMEOUT) else {
+        panic!()
+    };
+    assert!(req.starts_with("GET /echo?x=1 HTTP/1.1\r\n"), "{req}");
+    assert_eq!(
+        header(&req, "host"),
+        Some(format!("127.0.0.1:{app_port}").as_str())
+    );
+    assert_eq!(
+        header(&req, "origin"),
+        Some(format!("http://127.0.0.1:{app_port}").as_str())
+    );
+    assert_eq!(
+        header(&req, "x-forwarded-host"),
+        Some("app-x7k.on.authproxy.app")
+    );
+    assert_eq!(header(&req, "sec-websocket-protocol"), Some("chat, other"));
+    assert_eq!(header(&req, "sec-websocket-version"), Some("13"));
+    assert!(header(&req, "sec-websocket-extensions").is_none());
+    // The app's ping was answered locally.
+    match seen.recv_timeout(TIMEOUT) {
+        Ok(AppSaw::Pong(p)) => assert_eq!(p, b"are-you-there"),
+        other => panic!("want the pong, got {other:?}"),
+    }
+
+    // A text message in two fragments, echoed.
+    relay.send(&encode_ws_message(3, b"hel", false, true).unwrap());
+    relay.send(&encode_ws_message(3, b"lo \xe2\x82", false, true).unwrap());
+    relay.send(&encode_ws_message(3, b"\xac", false, false).unwrap());
+    assert_eq!(relay.message(3), (false, "hello €".as_bytes().to_vec()));
+
+    // A 200 KiB binary message: fragments both ways, credit both ways.
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let chunks: Vec<&[u8]> = big.chunks(65_536).collect();
+    for (i, c) in chunks.iter().enumerate() {
+        relay.send(&encode_ws_message(3, c, true, i + 1 < chunks.len()).unwrap());
+    }
+    assert_eq!(relay.message(3), (true, big));
+
+    // 3. The app closes first: WS_CLOSE with its code; the relay's answer ends the stream.
+    relay.send(&encode_ws_message(3, b"close-me", false, false).unwrap());
+    match relay.next_decoded() {
+        Frame::WsClose {
+            stream: 3, code, ..
+        } => assert_eq!(code, 4001),
+        other => panic!("want WS_CLOSE, got {other:?}"),
+    }
+    relay.send(&encode_ws_close(3, 4001, "").unwrap());
+    match seen.recv_timeout(TIMEOUT) {
+        Ok(AppSaw::Close(code)) => assert_eq!(code, 4001), // the connector's echo
+        other => panic!("want the close echo, got {other:?}"),
+    }
+
+    // 4. The client closes first, after a text message that is not UTF-8 on another socket.
+    relay.ws_open(5, "/echo");
+    assert!(matches!(
+        relay.next_decoded(),
+        Frame::WsAccept { stream: 5, .. }
+    ));
+    let _ = seen.recv_timeout(TIMEOUT); // request
+    let _ = seen.recv_timeout(TIMEOUT); // pong
+    relay.send(&encode_ws_message(5, b"\xff", false, false).unwrap());
+    match relay.next_decoded() {
+        Frame::WsClose {
+            stream: 5, code, ..
+        } => assert_eq!(code, 1007),
+        other => panic!("want WS_CLOSE 1007, got {other:?}"),
+    }
+    match seen.recv_timeout(TIMEOUT) {
+        Ok(AppSaw::Close(code)) => assert_eq!(code, 1007),
+        other => panic!("want close 1007 at the app, got {other:?}"),
+    }
+    relay.send(&encode_ws_close(5, 1007, "").unwrap());
+
+    relay.ws_open(7, "/echo");
+    assert!(matches!(
+        relay.next_decoded(),
+        Frame::WsAccept { stream: 7, .. }
+    ));
+    let _ = seen.recv_timeout(TIMEOUT);
+    let _ = seen.recv_timeout(TIMEOUT);
+    relay.send(&encode_ws_close(7, 1001, "tab closed").unwrap());
+    match seen.recv_timeout(TIMEOUT) {
+        Ok(AppSaw::Close(code)) => assert_eq!(code, 1001),
+        other => panic!("want close 1001 at the app, got {other:?}"),
+    }
+    // The app's echo goes back as the connector's WS_CLOSE.
+    match relay.next_decoded() {
+        Frame::WsClose {
+            stream: 7, code, ..
+        } => assert_eq!(code, 1001),
+        other => panic!("want WS_CLOSE, got {other:?}"),
+    }
+
+    // The relay ends the connection.
+    let mut close = 1000u16.to_be_bytes().to_vec();
+    close.extend_from_slice(b"bye");
+    write_frame(&mut relay.s, true, 0x8, &close);
+    let outcome = runner.join().unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Closed {
+                code: 1000,
+                by_peer: true,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+}

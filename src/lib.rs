@@ -9,6 +9,7 @@
 //! |---|---|
 //! | [`protocol`] | `authproxy-tunnel.v1`: frames, heads, flow control (sans-IO), shared vectors |
 //! | [`ws`] | RFC 6455 client |
+//! | [`wsleg`] | the local leg of a tunnelled WebSocket (ADR-052) |
 //! | [`net`] | TCP/TLS streams a reader and a writer thread share |
 //! | [`tunnel`] | one relay connection: the session thread and the stream workers |
 //! | [`http1`] | the local leg: HTTP/1.1 to the `--to` target |
@@ -36,6 +37,7 @@ pub mod tls;
 pub mod tunnel;
 pub mod urlenc;
 pub mod ws;
+pub mod wsleg;
 
 #[cfg(test)]
 pub mod testutil;
