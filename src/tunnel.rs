@@ -1808,7 +1808,7 @@ impl Worker {
         if !self.cfg.access_log {
             return;
         }
-        let target = truncate(&self.head.target, 120);
+        let target = ws_log_target(&self.head.target);
         let line = match outcome {
             Ok(()) => wsleg::access_line(&target, &stats, started.elapsed()),
             Err(Served::Done { status, bytes }) => format!(
@@ -1992,6 +1992,12 @@ fn upload(
             }
         }
     }
+}
+
+/// A WebSocket's target for the access line: the path only, since a WebSocket's query often
+/// carries a token (`?token=…`), and a socket's line is printed when it ends, maybe hours later.
+fn ws_log_target(target: &str) -> String {
+    truncate(target.split_once('?').map_or(target, |(path, _)| path), 120)
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -2184,6 +2190,17 @@ mod tests {
         // A lower rate later keeps no more than its own bucket.
         p.set_limit(20, later);
         assert!(p.tokens <= 1.0);
+    }
+
+    #[test]
+    fn websocket_access_lines_have_no_query() {
+        assert_eq!(ws_log_target("/socket?token=secret&x=1"), "/socket");
+        assert_eq!(ws_log_target("/socket"), "/socket");
+        assert_eq!(ws_log_target("/?"), "/");
+        assert_eq!(
+            ws_log_target(&format!("/{}", "a".repeat(200))).len(),
+            120 + "…".len()
+        );
     }
 
     #[test]
