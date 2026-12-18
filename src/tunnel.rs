@@ -1907,11 +1907,13 @@ impl Worker {
         // 3. The pumps: the reader on its own thread, the writer here.
         let (read_half, buffered) = r.into_parts();
         let mut reader = WsReader::from_parts(read_half, buffered);
-        let (tx, budget, stream, up_stats) = (
+        let pong = Arc::new(wsleg::PongSlot::default());
+        let (tx, budget, stream, up_stats, up_pong) = (
             self.tx.clone(),
             self.budget.clone(),
             self.stream,
             stats.clone(),
+            pong.clone(),
         );
         let reader_thread = std::thread::Builder::new()
             .name(format!("ws-up-{stream}"))
@@ -1920,6 +1922,7 @@ impl Worker {
                 wsleg::pump_up(
                     &mut reader,
                     &reader_down,
+                    &up_pong,
                     &up_stats,
                     |n| budget.acquire(n),
                     |e| {
@@ -1942,7 +1945,7 @@ impl Worker {
             });
         let mut writer = WsWriter::new(write_half);
         let tx = self.tx.clone();
-        wsleg::pump_down(&mut writer, &down, &closer, stats, |n| {
+        wsleg::pump_down(&mut writer, &down, &pong, &closer, stats, |n| {
             let _ = tx.send(Input::Consumed { stream, n });
         });
         closer.close();

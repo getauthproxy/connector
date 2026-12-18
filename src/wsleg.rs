@@ -167,8 +167,8 @@ pub enum Down {
         binary: bool,
         more: bool,
     },
-    /// Answer the app's ping.
-    Pong(Vec<u8>),
+    /// Answer the app's ping: the payload waits in the [`PongSlot`].
+    Pong,
     /// Send the app a close frame (once). `await_echo`: the client closed first, so the app has
     /// [`CLOSE_ECHO_WAIT`] to answer before its socket is closed.
     Close {
@@ -178,6 +178,28 @@ pub enum Down {
     },
     /// Both sides closed: stop.
     Finish,
+}
+
+/// The pong the app is owed. Only the latest ping needs an answer (RFC 6455 §5.5.3), so a ping
+/// replaces the one still waiting, and the writer's channel carries at most one [`Down::Pong`] at a
+/// time, however fast the app pings (and however slowly it reads).
+#[derive(Debug, Default)]
+pub struct PongSlot(Mutex<Option<Vec<u8>>>);
+
+impl PongSlot {
+    /// Keeps `payload` as the pong to send. True when nothing was waiting: the writer must be told.
+    pub fn offer(&self, payload: Vec<u8>) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(payload)
+            .is_none()
+    }
+
+    /// The pong to send, if any.
+    pub fn take(&self) -> Option<Vec<u8>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
 }
 
 /// What [`pump_up`] reports from the app.
@@ -264,15 +286,17 @@ pub fn human_duration(d: Duration) -> String {
 
 /// Reads the app's frames until its side ends. `acquire(n)` waits until `n` more bytes fit in the
 /// stream's buffer (false: the stream is gone); `emit` hands an event to the session (false: the
-/// session is gone). Pings are answered through `down`, and so is the echo of the app's close.
+/// session is gone). Pings are answered through `down` and `pong`, and the app's close is echoed
+/// through `down`.
 pub fn pump_up(
     reader: &mut WsReader,
     down: &Sender<Down>,
+    pong: &PongSlot,
     stats: &Stats,
     acquire: impl FnMut(usize) -> bool,
     mut emit: impl FnMut(UpEvent) -> bool,
 ) {
-    if let Some((code, reason)) = read_app(reader, down, stats, acquire, &mut emit) {
+    if let Some((code, reason)) = read_app(reader, down, pong, stats, acquire, &mut emit) {
         // The app broke a rule: close both sides with the code that says which.
         let _ = down.send(Down::Close {
             code,
@@ -291,6 +315,7 @@ pub fn pump_up(
 fn read_app(
     reader: &mut WsReader,
     down: &Sender<Down>,
+    pong: &PongSlot,
     stats: &Stats,
     mut acquire: impl FnMut(usize) -> bool,
     emit: &mut impl FnMut(UpEvent) -> bool,
@@ -316,7 +341,9 @@ fn read_app(
         };
         match f.opcode {
             OP_PING => {
-                let _ = down.send(Down::Pong(f.payload));
+                if pong.offer(f.payload) {
+                    let _ = down.send(Down::Pong);
+                }
                 continue;
             }
             OP_PONG => continue,
@@ -430,6 +457,7 @@ fn read_app(
 pub fn pump_down(
     writer: &mut WsWriter,
     rx: &Receiver<Down>,
+    pong: &PongSlot,
     closer: &Closer,
     stats: &Stats,
     mut consumed: impl FnMut(u64),
@@ -473,9 +501,12 @@ pub fn pump_down(
                 }
                 consumed(data.len() as u64);
             }
-            Down::Pong(p) => {
-                if !close_sent && !broken {
-                    broken = writer.pong(&p).is_err();
+            Down::Pong => {
+                // Taken even when it won't be sent, so the next ping tells the writer again.
+                if let Some(p) = pong.take() {
+                    if !close_sent && !broken {
+                        broken = writer.pong(&p).is_err();
+                    }
                 }
             }
             Down::Close {
@@ -610,8 +641,9 @@ mod tests {
         );
     }
 
-    /// `pump_up` over a socket whose server side writes `script` (raw, unmasked frames).
-    fn pump_script(script: Vec<u8>) -> (Vec<UpEvent>, Vec<Down>, Stats) {
+    /// `pump_up` over a socket whose server side writes `script` (raw, unmasked frames). Also
+    /// returns the pong left waiting.
+    fn pump_script(script: Vec<u8>) -> (Vec<UpEvent>, Vec<Down>, Stats, Option<Vec<u8>>) {
         use std::io::Write;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -626,10 +658,12 @@ mod tests {
         let mut reader = WsReader::from_parts(read_half, Vec::new());
         let (down_tx, down_rx) = std::sync::mpsc::channel();
         let stats = Stats::default();
+        let pong = PongSlot::default();
         let mut events = Vec::new();
         pump_up(
             &mut reader,
             &down_tx,
+            &pong,
             &stats,
             |_| true,
             |e| {
@@ -640,7 +674,7 @@ mod tests {
         closer.close();
         server.join().unwrap();
         drop(down_tx);
-        (events, down_rx.iter().collect(), stats)
+        (events, down_rx.iter().collect(), stats, pong.take())
     }
 
     fn frame(fin: bool, op: u8, payload: &[u8]) -> Vec<u8> {
@@ -674,7 +708,7 @@ mod tests {
         script.extend(frame(true, OP_BINARY, &[7; 70_000]));
         script.extend(frame(true, OP_BINARY, b""));
         script.extend(frame(true, OP_CLOSE, &[0x0f, 0xa1, b'x']));
-        let (events, down, stats) = pump_script(script);
+        let (events, down, stats, pong) = pump_script(script);
         assert_eq!(
             events,
             vec![
@@ -689,10 +723,56 @@ mod tests {
                 },
             ]
         );
-        assert!(matches!(&down[0], Down::Pong(p) if p == b"p"));
+        assert!(matches!(&down[0], Down::Pong));
+        assert_eq!(pong.as_deref(), Some(&b"p"[..]));
         assert!(matches!(down[1], Down::Close { code: 4001, .. }));
         assert_eq!(stats.messages(), (0, 3));
         assert_eq!(stats.closed(), Some((4001, ClosedBy::App)));
+    }
+
+    #[test]
+    fn pings_wait_as_one_pong() {
+        // An app that pings far faster than it reads: one pong waits, the latest.
+        let mut script = Vec::new();
+        for i in 0..1_000 {
+            script.extend(frame(true, OP_PING, format!("{i}").as_bytes()));
+        }
+        script.extend(frame(true, OP_CLOSE, &[0x03, 0xe8]));
+        let (_, down, _, pong) = pump_script(script);
+        assert_eq!(down.len(), 2, "{down:?}");
+        assert!(matches!(down[0], Down::Pong));
+        assert!(matches!(down[1], Down::Close { code: 1000, .. }));
+        assert_eq!(pong.as_deref(), Some(&b"999"[..]));
+    }
+
+    #[test]
+    fn pump_down_answers_the_latest_ping() {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut app, _) = l.accept().unwrap();
+        let (_r, write_half, closer) = crate::net::split_plain(tcp).unwrap();
+        let mut writer = WsWriter::new(write_half);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pong = PongSlot::default();
+        assert!(pong.offer(b"one".to_vec()));
+        tx.send(Down::Pong).unwrap();
+        assert!(!pong.offer(b"two".to_vec())); // replaces "one", no second wake
+        tx.send(Down::Pong).unwrap(); // a stray wake finds nothing: nothing is sent
+        tx.send(Down::Finish).unwrap();
+        pump_down(&mut writer, &rx, &pong, &closer, &Stats::default(), |_| {});
+        closer.close();
+        let mut got = Vec::new();
+        app.read_to_end(&mut got).unwrap();
+        // One masked pong, "two".
+        assert_eq!(got.len(), 2 + 4 + 3, "{got:?}");
+        assert_eq!(got[0], 0x80 | OP_PONG);
+        let unmasked: Vec<u8> = got[6..]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ got[2 + (i & 3)])
+            .collect();
+        assert_eq!(unmasked, b"two");
     }
 
     #[test]
@@ -720,7 +800,7 @@ mod tests {
             (frame(true, OP_CLOSE, &[0x03, 0xe8, 0xff]), 1007),
         ];
         for (script, want) in cases {
-            let (events, down, stats) = pump_script(script);
+            let (events, down, stats, _) = pump_script(script);
             assert!(
                 matches!(events.last(), Some(UpEvent::Close { code, .. }) if *code == want),
                 "{want}: {events:?}"
@@ -729,7 +809,7 @@ mod tests {
             assert_eq!(stats.closed(), Some((want, ClosedBy::Connector)));
         }
         // A close without a code is 1005 for the client, and echoed 1000.
-        let (events, down, _) = pump_script(frame(true, OP_CLOSE, b""));
+        let (events, down, _, _) = pump_script(frame(true, OP_CLOSE, b""));
         assert_eq!(
             events,
             vec![UpEvent::Close {
@@ -739,7 +819,7 @@ mod tests {
         );
         assert!(matches!(down[0], Down::Close { code: 1000, .. }));
         // A lost socket is 1006.
-        let (events, _, _) = pump_script(frame(false, OP_BINARY, b"x"));
+        let (events, _, _, _) = pump_script(frame(false, OP_BINARY, b"x"));
         assert_eq!(
             events,
             vec![
