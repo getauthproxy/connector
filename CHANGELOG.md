@@ -11,14 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- WebSockets through the tunnel (feature ws) ([#10](https://github.com/getauthproxy/connector/pull/10))
-
-### Added
-
 - WebSockets through the tunnel (ADR-052, protocol feature `ws`): the connector offers `ws` with a
   per-connection keepalive token (`ka:<k>` / `ka-ok:<k>`), opens each WebSocket to the `--to`
   target with its own RFC 6455 handshake, and pumps messages both ways under flow control. Needs
-  AuthProxy with `TUNNEL_WS` on; with an older relay nothing changes.
+  AuthProxy with `TUNNEL_WS` on; with an older relay nothing changes. ([#10](https://github.com/getauthproxy/connector/pull/10))
+
+### Changed
+
+- The connector paces the frames it sends below the relay's frame rate (from WELCOME), so a chatty
+  app slows down instead of getting the whole connection closed. A page load still goes out at once.
+  ([#10](https://github.com/getauthproxy/connector/pull/10))
 
 ## [0.1.1](https://github.com/getauthproxy/connector/compare/v0.1.0...v0.1.1) - 2026-12-06
 
