@@ -474,8 +474,8 @@ fn websockets_through_the_tunnel() {
 }
 
 /// S1: every app message is a frame the relay counts (ADR-040 §3.12): a chatty app must not push
-/// the connector over WELCOME's `maxFramesPerSec` (the relay would close the whole connection
-/// 4011), and must not keep another socket's frames waiting.
+/// the connector over WELCOME's `maxFramesPerSec` for long (the relay would close the whole
+/// connection 4011), and must not keep another socket's frames waiting.
 #[test]
 fn a_chatty_app_is_paced_below_the_frame_rate() {
     const RATE: usize = 400;
@@ -542,17 +542,34 @@ fn a_chatty_app_is_paced_below_the_frame_rate() {
         other_echo_before_chatty_end,
         "the other socket waited for the flood"
     );
-    // Never more than the rate in any 1 s window, over a few seconds.
-    let mut j = 0;
-    for i in 0..sent_at.len() {
-        while j < sent_at.len() && sent_at[j].duration_since(sent_at[i]) < Duration::from_secs(1) {
-            j += 1;
+    // The relay's bucket (2 s of frames, refilled at the rate, ADR-040 §3.12) never runs dry, so
+    // it never starts its 5 s count to 4011.
+    let mut tokens = 2.0 * RATE as f64;
+    let mut last = sent_at[0];
+    for (i, at) in sent_at.iter().enumerate() {
+        tokens =
+            (tokens + at.duration_since(last).as_secs_f64() * RATE as f64).min(2.0 * RATE as f64);
+        last = *at;
+        tokens -= 1.0;
+        assert!(tokens >= 0.0, "the relay's bucket ran dry at frame {i}");
+    }
+    // Sustained: any N s carry at most the relay's 2 s bucket plus 90 % of the rate per further
+    // second (the connector's bucket is 0.8 s of 90 % of the rate).
+    for n in 1..=3u32 {
+        let window = Duration::from_secs(u64::from(n));
+        let most = 2 * RATE + RATE * 9 * (n as usize - 1) / 10;
+        let mut j = 0;
+        for i in 0..sent_at.len() {
+            j = j.max(i);
+            while j < sent_at.len() && sent_at[j].duration_since(sent_at[i]) < window {
+                j += 1;
+            }
+            assert!(
+                j - i <= most,
+                "{} frames in the {n} s from frame {i}",
+                j - i
+            );
         }
-        assert!(
-            j - i <= RATE,
-            "{} frames in the 1 s from frame {i} (rate {RATE})",
-            j - i
-        );
     }
     let span = sent_at.last().unwrap().duration_since(sent_at[0]);
     assert!(span >= Duration::from_secs(2), "{span:?}");
@@ -659,4 +676,47 @@ fn teardown_closes_a_websocket_whose_app_does_not_read() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// S1: pacing costs nothing to a burst a page load makes: 400 frames from a fresh connection at
+/// the Free rate go at once (0.1.x sent them unpaced).
+#[test]
+fn a_fresh_connection_sends_a_burst_at_once() {
+    const N: usize = 400;
+    let (seen_tx, _seen) = channel();
+    let app_port = echo_app(seen_tx);
+    let (mut relay, runner) = start_connector(app_port);
+    let Frame::Hello(_) = decode_frame_with(&relay.next(), false).unwrap() else {
+        panic!("want HELLO");
+    };
+    relay.send(&welcome(2_000));
+    let frames = relay.collect();
+    relay.ws_open(1, &format!("/chatty?n={N}"));
+    let (mut first, mut got) = (None, 0);
+    let last = loop {
+        let (at, op, p) = frames.recv_timeout(TIMEOUT).expect("a frame");
+        if op != 0x2 {
+            continue;
+        }
+        match decode_frame_with(&p, true).unwrap() {
+            Frame::WsMessage { stream: 1, .. } => {
+                first.get_or_insert(at);
+                got += 1;
+                if got == N {
+                    break at;
+                }
+            }
+            Frame::WsAccept { stream: 1, .. } | Frame::Window { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    // Paced at 1,800/s from a 50 ms bucket, they took ~170 ms.
+    let took = last.duration_since(first.unwrap());
+    assert!(took < Duration::from_millis(100), "{took:?}");
+    relay.close();
+    let outcome = runner.join().unwrap();
+    assert!(
+        matches!(outcome, Outcome::Closed { code: 1000, .. }),
+        "{outcome:?}"
+    );
 }

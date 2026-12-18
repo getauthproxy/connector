@@ -267,29 +267,50 @@ impl Budget {
 
 /// The share of WELCOME's `maxFramesPerSec` the connector allows itself.
 const PACE_SHARE: f64 = 0.9;
+/// The bucket: this many seconds of the paced rate.
+const PACE_BURST_SECS: f64 = 0.8;
+/// While the relay averages over the connection's life (its first 10 s), the connector keeps its
+/// own average under this share of the rate.
+const PACE_YOUNG_SHARE: f64 = 0.95;
+const PACE_YOUNG: Duration = Duration::from_secs(10);
+/// Data frames one stream may send in a row before the others get their turn.
+const PACE_ROUND: usize = 16;
 
 /// Paces the frames the connector sends below WELCOME's `maxFramesPerSec` (ADR-040 §3.12).
 ///
-/// The relay counts every message the connector sends (each frame and each keepalive) and closes
-/// the whole connection with 4011 after 5 s over the rate, which stops every stream of the site
-/// for a minute. A chatty app (one WS_MESSAGE per message it writes) could get there alone, so
-/// the session thread spends one token per frame from a bucket filled at 90 % of the rate:
+/// The relay counts every message the connector sends (each frame and each keepalive), in a
+/// bucket of 2 s of frames refilled at the rate, and closes the whole connection with 4011 after
+/// 5 s without a token, which stops every stream of the site for a minute. A chatty app (one
+/// WS_MESSAGE per message it writes) could get there alone, so the session thread spends one token
+/// per frame from a bucket filled at 90 % of the rate:
 ///
 /// - Data (DATA and WS_MESSAGE) takes its token before it is framed, and waits when there is none:
 ///   the stream's [`Budget`] then fills, its worker blocks, and TCP pushes back on the app.
 /// - Everything else (HEAD, WINDOW, RESET, WS_ACCEPT, WS_CLOSE, keepalives, GOAWAY) is never held
-///   back: it is charged when written, and the debt it leaves delays data instead.
-/// - The bucket holds 50 ms of tokens, so no 1 s window carries more than 95 % of the rate.
-/// - Once data waited, it resumes when 10 ms of tokens are back, one stream after another.
+///   back: it is charged when written, and the debt it leaves (at most one bucket) delays data.
+/// - The bucket holds 0.8 s of the paced rate, so a page load goes at once. Any T seconds carry at
+///   most (0.8 + T) × 90 % of the rate, plus the frames past the debt floor: the relay's bucket
+///   never empties, and its 10 s average stays under the rate (≤ 97.2 %).
+/// - The relay weighs small non-final DATA 4× while that average is over the rate, and until the
+///   connection is 10 s old it averages over the connection's life: so in that time data also waits
+///   once the frames since WELCOME reach 95 % of the rate per second begun.
+/// - Once data waited, it resumes when 10 ms of tokens are back; one stream sends at most
+///   [`PACE_ROUND`] frames in a row, then the others get their turn.
 struct Pacer {
-    /// Frames per second, and the bucket's size. `None` until WELCOME: no data goes before it.
-    rate: Option<(f64, f64)>,
+    /// WELCOME's rate, the paced rate, and the bucket's size. `None` until WELCOME: no data goes
+    /// before it.
+    rate: Option<(f64, f64, f64)>,
     tokens: f64,
     last: Instant,
+    /// When WELCOME came, and the frames charged since then (for the first 10 s).
+    start: Instant,
+    since_start: u64,
     /// Tokens taken for data frames that the engine holds and `flush_frames` hasn't written.
     taken: usize,
     /// Data waits for tokens.
     held: bool,
+    /// A stream used its round with data left: another round is due at once.
+    more: bool,
     /// The stream that sent the last paced frame: the next round starts after it.
     last_stream: u32,
 }
@@ -300,28 +321,34 @@ impl Pacer {
             rate: None,
             tokens: 0.0,
             last: now,
+            start: now,
+            since_start: 0,
             taken: 0,
             held: false,
+            more: false,
             last_stream: 0,
         }
     }
 
     /// WELCOME's `maxFramesPerSec` (at least 1, the frame decoder checks).
     fn set_limit(&mut self, max_frames_per_sec: u32, now: Instant) {
-        let rate = (f64::from(max_frames_per_sec) * PACE_SHARE).max(1.0);
-        let burst = (rate / 20.0).max(1.0);
-        // A full bucket to start with (the relay's starts with 2 s of frames).
-        self.tokens = if self.rate.is_none() {
-            burst
+        let relay = f64::from(max_frames_per_sec).max(1.0);
+        let rate = relay * PACE_SHARE;
+        let burst = (rate * PACE_BURST_SECS).max(1.0);
+        if self.rate.is_none() {
+            // A full bucket to start with (the relay's starts with 2 s of frames).
+            self.tokens = burst;
+            self.start = now;
+            self.since_start = 0;
         } else {
-            self.tokens.min(burst)
-        };
-        self.rate = Some((rate, burst));
+            self.tokens = self.tokens.min(burst);
+        }
+        self.rate = Some((relay, rate, burst));
         self.last = now;
     }
 
     fn refill(&mut self, now: Instant) {
-        if let Some((rate, burst)) = self.rate {
+        if let Some((_, rate, burst)) = self.rate {
             let dt = now.saturating_duration_since(self.last).as_secs_f64();
             self.tokens = (self.tokens + dt * rate).min(burst);
         }
@@ -331,22 +358,40 @@ impl Pacer {
     /// The level at which held data resumes: 10 ms of tokens.
     fn resume_level(&self) -> f64 {
         self.rate
-            .map_or(1.0, |(rate, burst)| (rate / 100.0).clamp(1.0, burst))
+            .map_or(1.0, |(_, rate, burst)| (rate / 100.0).clamp(1.0, burst))
     }
 
-    /// Takes the token of one data frame on `stream`. False: none left, the data waits.
-    fn take(&mut self, stream: u32, now: Instant) -> bool {
+    /// In the connection's first 10 s: how many more frames fit in this second's allowance.
+    fn young_room(&self, now: Instant) -> Option<f64> {
+        let (relay, _, _) = self.rate?;
+        let age = now.saturating_duration_since(self.start);
+        if age >= PACE_YOUNG {
+            return None;
+        }
+        let seconds = (age.as_secs() + 1) as f64;
+        Some((relay * PACE_YOUNG_SHARE * seconds).floor() - self.since_start as f64)
+    }
+
+    /// Takes the token of one data frame on `stream`, the `round`-th in a row there. False: the
+    /// data waits (no token left, or the stream's round is over and [`Self::more`] is set).
+    fn take(&mut self, stream: u32, now: Instant, round: &mut usize) -> bool {
         if self.rate.is_none() {
             return true;
         }
         if self.held {
             return false;
         }
+        if *round >= PACE_ROUND {
+            self.more = true;
+            return false;
+        }
         self.refill(now);
-        if self.tokens >= 1.0 {
+        if self.tokens >= 1.0 && self.young_room(now).is_none_or(|r| r >= 1.0) {
             self.tokens -= 1.0;
             self.taken += 1;
+            self.since_start += 1;
             self.last_stream = stream;
+            *round += 1;
             true
         } else {
             self.held = true;
@@ -355,31 +400,38 @@ impl Pacer {
     }
 
     /// The frame [`Self::take`] was for was not sent after all.
-    fn give_back(&mut self) {
+    fn give_back(&mut self, round: &mut usize) {
         if self.rate.is_some() && self.taken > 0 {
             self.tokens += 1.0;
             self.taken -= 1;
+            self.since_start = self.since_start.saturating_sub(1);
+            *round = round.saturating_sub(1);
         }
     }
 
-    /// `n` frames were written: those no token was taken for are charged now (never held back).
+    /// `n` frames were written: those no token was taken for are charged now (never held back),
+    /// down to a debt of one bucket.
     fn sent(&mut self, n: usize, now: Instant) {
-        if self.rate.is_none() {
+        let Some((_, _, burst)) = self.rate else {
             return;
-        }
+        };
         self.refill(now);
         let untaken = n.saturating_sub(self.taken);
         self.taken = self.taken.saturating_sub(n);
-        self.tokens -= untaken as f64;
+        self.since_start += untaken as u64;
+        self.tokens = (self.tokens - untaken as f64).max(-burst);
     }
 
-    /// Held data may go again (and the caller flushes it).
+    /// Held data may go again, or a round is due (and the caller flushes every stream).
     fn resume(&mut self, now: Instant) -> bool {
+        if std::mem::take(&mut self.more) && !self.held {
+            return true;
+        }
         if !self.held {
             return false;
         }
         self.refill(now);
-        if self.tokens >= self.resume_level() {
+        if self.tokens >= self.resume_level() && self.young_room(now).is_none_or(|r| r >= 1.0) {
             self.held = false;
             true
         } else {
@@ -387,17 +439,26 @@ impl Pacer {
         }
     }
 
-    /// How long until held data may go again (`None`: nothing is held).
+    /// How long until held data may go again, or a round is due (`None`: nothing waits).
     fn wait(&self, now: Instant) -> Option<Duration> {
-        let (rate, burst) = self.rate?;
+        let (_, rate, burst) = self.rate?;
         if !self.held {
-            return None;
+            return self.more.then_some(Duration::ZERO);
         }
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         let have = (self.tokens + elapsed * rate).min(burst);
         let need = (self.resume_level() - have).max(0.0);
         // Rounded up to the next millisecond, so the wake finds the tokens there.
-        Some(Duration::from_millis((need / rate * 1000.0).ceil() as u64))
+        let tokens = Duration::from_millis((need / rate * 1000.0).ceil() as u64);
+        // A full second's allowance waits for the next second since WELCOME.
+        let young = match self.young_room(now) {
+            Some(r) if r < 1.0 => {
+                let age = now.saturating_duration_since(self.start);
+                Duration::from_secs(age.as_secs() + 1) - age
+            }
+            _ => Duration::ZERO,
+        };
+        Some(tokens.max(young))
     }
 }
 
@@ -875,8 +936,9 @@ impl SessionThread<'_> {
         }
     }
 
-    /// The frame rate allows data again: every stream flushes, starting after the one that sent
-    /// last, so a chatty stream can't keep the others waiting.
+    /// The frame rate allows data again, or a stream used its round: every stream flushes (one
+    /// round each), starting after the one that sent last, so a chatty stream can't keep the
+    /// others waiting.
     fn flush_paced(&mut self) {
         let mut ids: Vec<u32> = self.streams.keys().copied().collect();
         ids.sort_unstable();
@@ -902,15 +964,16 @@ impl SessionThread<'_> {
         let mut done = false;
         let mut failed = false;
         let now = Instant::now();
+        let mut round = 0;
         while let Some((data, end)) = st.pending.front_mut() {
             let end = *end;
             if data.is_empty() {
                 if end {
-                    if !self.pacer.take(stream, now) {
+                    if !self.pacer.take(stream, now, &mut round) {
                         break;
                     }
                     if self.engine.send_data(stream, &[], true).is_err() {
-                        self.pacer.give_back();
+                        self.pacer.give_back(&mut round);
                         failed = true;
                         break;
                     }
@@ -920,7 +983,7 @@ impl SessionThread<'_> {
                 continue;
             }
             let window = self.engine.send_window(stream) as usize;
-            if window == 0 || !self.pacer.take(stream, now) {
+            if window == 0 || !self.pacer.take(stream, now, &mut round) {
                 break;
             }
             let n = window.min(data.len());
@@ -930,7 +993,7 @@ impl SessionThread<'_> {
                 .send_data(stream, &data[..n], last && end)
                 .is_err()
             {
-                self.pacer.give_back();
+                self.pacer.give_back(&mut round);
                 failed = true;
                 break;
             }
@@ -964,6 +1027,7 @@ impl SessionThread<'_> {
         };
         let mut failed = false;
         let now = Instant::now();
+        let mut round = 0;
         while let Some(front) = w.queue.front_mut() {
             match front {
                 Up::Close(code, reason) => {
@@ -983,7 +1047,7 @@ impl SessionThread<'_> {
                 Up::Msg(data, binary, more) => {
                     let (binary, more) = (*binary, *more);
                     if data.is_empty() {
-                        if !self.pacer.take(stream, now) {
+                        if !self.pacer.take(stream, now, &mut round) {
                             break;
                         }
                         if self
@@ -991,7 +1055,7 @@ impl SessionThread<'_> {
                             .send_ws_message(stream, &[], binary, more)
                             .is_err()
                         {
-                            self.pacer.give_back();
+                            self.pacer.give_back(&mut round);
                             failed = true;
                             break;
                         }
@@ -999,7 +1063,7 @@ impl SessionThread<'_> {
                         continue;
                     }
                     let window = self.engine.send_window(stream) as usize;
-                    if window == 0 || !self.pacer.take(stream, now) {
+                    if window == 0 || !self.pacer.take(stream, now, &mut round) {
                         break;
                     }
                     let n = window.min(data.len());
@@ -1011,7 +1075,7 @@ impl SessionThread<'_> {
                         .send_ws_message(stream, &data[..n], binary, piece_more)
                         .is_err()
                     {
-                        self.pacer.give_back();
+                        self.pacer.give_back(&mut round);
                         failed = true;
                         break;
                     }
@@ -2155,41 +2219,115 @@ mod tests {
         );
     }
 
+    /// Takes up to `n` data frames at `now`, a fresh round per stream turn; returns how many went.
+    fn take_n(p: &mut Pacer, n: usize, now: Instant) -> usize {
+        let mut round = 0;
+        (0..n)
+            .take_while(|_| {
+                if round == PACE_ROUND {
+                    round = 0;
+                }
+                p.take(1, now, &mut round)
+            })
+            .count()
+    }
+
     #[test]
     fn pacer_holds_data_never_control_frames() {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let mut p = Pacer::new(t0);
         // Before WELCOME nothing is paced (and no data can be sent anyway).
-        assert!(p.take(1, t0));
+        assert!(p.take(1, t0, &mut 0));
         p.sent(1, t0);
         assert_eq!(p.wait(t0), None);
-        // 2,000 frames/s: 1,800 for the connector, a bucket of 90 (50 ms), resumes at 18 (10 ms).
+        // 2,000 frames/s: 1,800 for the connector, a bucket of 1,440 (0.8 s), resumes at 18.
         p.set_limit(2_000, t0);
-        for _ in 0..90 {
-            assert!(p.take(1, t0));
-        }
-        p.give_back();
-        assert!(p.take(1, t0));
-        assert!(!p.take(3, t0), "an empty bucket holds data");
+        assert_eq!(take_n(&mut p, 2_000, t0), 1_440);
         assert_eq!(p.last_stream, 1);
-        p.sent(90, t0); // the data frames: their tokens were taken already
+        assert!(!p.take(3, t0, &mut 0), "an empty bucket holds data");
+        p.sent(1_440, t0); // the data frames: their tokens were taken already
         p.sent(5, t0); // 5 control frames go anyway, and leave a debt
-        assert!(!p.take(3, t0 + ms(30)), "held until resumed");
+        assert!(!p.take(3, t0 + ms(30), &mut 0), "held until resumed");
         // 5 + 18 tokens at 1,800/s: 12.8 ms.
         assert_eq!(p.wait(t0), Some(ms(13)));
         assert!(!p.resume(t0 + ms(12)));
         assert!(p.resume(t0 + ms(13)));
         assert_eq!(p.wait(t0 + ms(13)), None);
-        assert!(p.take(3, t0 + ms(13)));
-        // Never more than the bucket, however long it was idle.
+        assert!(p.take(3, t0 + ms(13), &mut 0));
+        // A lower rate later keeps no more than its own bucket.
+        p.set_limit(1, t0 + ms(13));
+        assert!(p.tokens <= 1.0);
+    }
+
+    #[test]
+    fn pacer_lets_a_page_load_through_at_once() {
+        // ~200 small requests (HEAD + DATA each) on a fresh connection: no wait.
+        let t0 = Instant::now();
         let mut p = Pacer::new(t0);
         p.set_limit(2_000, t0);
+        assert_eq!(take_n(&mut p, 400, t0), 400);
+        p.sent(800, t0);
+        assert_eq!(p.wait(t0), None);
+        // And the bucket is refilled within a second, never more than 0.8 s of the rate.
         let later = t0 + Duration::from_secs(60);
-        assert_eq!((0..200).take_while(|_| p.take(1, later)).count(), 90);
-        // A lower rate later keeps no more than its own bucket.
-        p.set_limit(20, later);
-        assert!(p.tokens <= 1.0);
+        assert_eq!(take_n(&mut p, 5_000, later), 1_440);
+    }
+
+    #[test]
+    fn pacer_debt_is_at_most_one_bucket() {
+        let t0 = Instant::now();
+        let t = t0 + Duration::from_secs(60); // past the first 10 s
+        let mut p = Pacer::new(t0);
+        p.set_limit(2_000, t0);
+        // 10,000 control frames at once (HEADs, WINDOWs, WS_CLOSEs at shutdown): the debt stops at
+        // one bucket, so data waits (1,440 + 18) / 1,800 s, not (10,000 − 1,440 + 18) / 1,800 s.
+        p.sent(10_000, t);
+        assert!(!p.take(1, t, &mut 0));
+        assert_eq!(p.wait(t), Some(Duration::from_millis(810)));
+    }
+
+    #[test]
+    fn pacer_rounds_share_the_bucket_between_streams() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0);
+        p.set_limit(2_000, t0);
+        let mut round = 0;
+        for _ in 0..PACE_ROUND {
+            assert!(p.take(1, t0, &mut round));
+        }
+        // The stream's round is over: it waits for the next round, which is due at once.
+        assert!(!p.take(1, t0, &mut round));
+        assert!(!p.held);
+        assert_eq!(p.wait(t0), Some(Duration::ZERO));
+        assert!(p.resume(t0));
+        assert_eq!(p.wait(t0), None);
+        // Another stream in the meantime has a round of its own.
+        assert!(p.take(3, t0, &mut 0));
+    }
+
+    #[test]
+    fn pacer_keeps_a_young_connection_under_the_rate() {
+        // The relay averages over the connection's life until it is 10 s old, and weighs small
+        // frames 4× above the rate: 95 % of the rate per second begun since WELCOME.
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut p = Pacer::new(t0);
+        p.set_limit(2_000, t0);
+        assert_eq!(take_n(&mut p, 2_000, t0), 1_440);
+        // Half a second later 900 tokens are back, but only 1,900 − 1,440 frames fit this second.
+        p.resume(t0 + ms(500));
+        assert_eq!(take_n(&mut p, 2_000, t0 + ms(500)), 460);
+        assert_eq!(p.wait(t0 + ms(500)), Some(ms(500)));
+        assert!(!p.resume(t0 + ms(999)));
+        assert!(p.resume(t0 + ms(1_000)));
+        // From 10 s on, only the bucket counts.
+        let mut p = Pacer::new(t0);
+        p.set_limit(2_000, t0);
+        p.sent(100_000, t0 + Duration::from_secs(9));
+        let t = t0 + Duration::from_secs(11);
+        p.resume(t);
+        assert_eq!(take_n(&mut p, 5_000, t), 1_440);
     }
 
     #[test]
