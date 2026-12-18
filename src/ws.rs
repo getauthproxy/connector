@@ -2,6 +2,9 @@
 //! fragmentation, control frames and the closing handshake. Only what the tunnel needs: one
 //! subprotocol, binary and text messages, no extensions (no permessage-deflate).
 //!
+//! The same reader and writer also serve the local leg of a tunnelled WebSocket (ADR-052, see
+//! [`crate::wsleg`]), frame by frame ([`WsReader::read_frame`], [`WsWriter::write_frame`]).
+//!
 //! The credential travels only in the `Authorization` header of the opening request, never in the
 //! URL. A refusal before the upgrade is plain HTTP with a small JSON body; [`connect`] returns it
 //! as [`HandshakeError::Refused`] so the caller can act on the status and `reason`.
@@ -51,6 +54,41 @@ pub enum Message {
     Pong(Vec<u8>),
     /// The peer's close frame: code (1005 when absent) and reason.
     Close(u16, String),
+}
+
+/// One frame as read: FIN, opcode, payload (unmasked).
+#[derive(Debug, PartialEq)]
+pub struct RawFrame {
+    pub fin: bool,
+    pub opcode: u8,
+    pub payload: Vec<u8>,
+}
+
+/// Why [`WsReader::read_frame`] failed.
+#[derive(Debug)]
+pub enum FrameError {
+    /// EOF or an I/O error.
+    Io(io::Error),
+    /// A frame larger than 1 MiB.
+    TooBig,
+    /// Against RFC 6455 (reserved bits, a masked server frame, a bad control frame).
+    Protocol(&'static str),
+}
+
+impl From<io::Error> for FrameError {
+    fn from(e: io::Error) -> Self {
+        FrameError::Io(e)
+    }
+}
+
+impl From<FrameError> for io::Error {
+    fn from(e: FrameError) -> Self {
+        match e {
+            FrameError::Io(e) => e,
+            FrameError::TooBig => protocol_err("frame too large"),
+            FrameError::Protocol(m) => protocol_err(m),
+        }
+    }
 }
 
 pub struct WsReader {
@@ -252,6 +290,38 @@ pub fn connect(
     })
 }
 
+/// A fresh `Sec-WebSocket-Key`: 16 random bytes, base64.
+pub fn new_key() -> io::Result<String> {
+    let mut b = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| io::Error::other("no OS randomness"))?;
+    Ok(base64(&b))
+}
+
+/// A per-connection keepalive token (ADR-052 §3.1): 16 random bytes, base64url without padding
+/// (22 characters).
+pub fn new_keepalive_token() -> io::Result<String> {
+    let mut b = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| io::Error::other("no OS randomness"))?;
+    Ok(base64url(&b))
+}
+
+/// base64url (RFC 4648 §5) without padding.
+pub fn base64url(data: &[u8]) -> String {
+    base64(data)
+        .chars()
+        .filter(|&c| c != '=')
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            c => c,
+        })
+        .collect()
+}
+
 /// `Sec-WebSocket-Accept` for a key: base64(SHA-1(key + GUID)).
 pub fn accept_for(key: &str) -> String {
     let d = ring::digest::digest(
@@ -307,6 +377,17 @@ fn parse_http_head(head: &[u8]) -> Option<(u16, Vec<(String, String)>)> {
 }
 
 impl WsReader {
+    /// A reader over a socket whose first bytes were already read (`buffered`: what followed the
+    /// 101 head).
+    pub fn from_parts(inner: ReadHalf, buffered: Vec<u8>) -> WsReader {
+        WsReader {
+            inner,
+            buf: buffered,
+            pos: 0,
+            partial: None,
+        }
+    }
+
     fn fill(&mut self) -> io::Result<bool> {
         if self.pos > 0 && self.pos == self.buf.len() {
             self.buf.clear();
@@ -396,7 +477,7 @@ impl WsReader {
             if !self.fill()? {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "the relay connection closed",
+                    "the connection closed",
                 ));
             }
         }
@@ -405,16 +486,23 @@ impl WsReader {
 
     /// Reads one frame: (fin, opcode, payload).
     fn frame(&mut self) -> io::Result<(bool, u8, Vec<u8>)> {
+        let f = self.read_frame()?;
+        Ok((f.fin, f.opcode, f.payload))
+    }
+
+    /// Reads one frame as it is: no reassembly, no opcode check beyond the control-frame rules.
+    /// Frames above 1 MiB are [`FrameError::TooBig`].
+    pub fn read_frame(&mut self) -> Result<RawFrame, FrameError> {
         self.need(2)?;
         let b0 = self.available()[0];
         let b1 = self.available()[1];
         let fin = b0 & 0x80 != 0;
         if b0 & 0x70 != 0 {
-            return Err(protocol_err("reserved bits set"));
+            return Err(FrameError::Protocol("reserved bits set"));
         }
         let opcode = b0 & 0x0f;
         if b1 & 0x80 != 0 {
-            return Err(protocol_err("a server frame was masked"));
+            return Err(FrameError::Protocol("a server frame was masked"));
         }
         let len7 = (b1 & 0x7f) as usize;
         let (len, hdr) = match len7 {
@@ -430,23 +518,27 @@ impl WsReader {
                 b.copy_from_slice(&a[2..10]);
                 let l = u64::from_be_bytes(b);
                 if l > MAX_MESSAGE as u64 {
-                    return Err(protocol_err("frame too large"));
+                    return Err(FrameError::TooBig);
                 }
                 (l as usize, 10)
             }
             n => (n, 2),
         };
         if len > MAX_MESSAGE {
-            return Err(protocol_err("frame too large"));
+            return Err(FrameError::TooBig);
         }
         let is_control = opcode >= 0x8;
         if is_control && (len > 125 || !fin) {
-            return Err(protocol_err("invalid control frame"));
+            return Err(FrameError::Protocol("invalid control frame"));
         }
         self.need(hdr + len)?;
         self.pos += hdr;
         let payload = self.take(len);
-        Ok((fin, opcode, payload))
+        Ok(RawFrame {
+            fin,
+            opcode,
+            payload,
+        })
     }
 
     /// Reads the next complete message, reassembling fragments.
@@ -510,13 +602,26 @@ fn protocol_err(msg: &str) -> io::Error {
 }
 
 impl WsWriter {
+    /// A client writer over a socket that already completed its handshake.
+    pub fn new(inner: WriteHalf) -> WsWriter {
+        WsWriter {
+            inner,
+            rng: SystemRandom::new(),
+        }
+    }
+
     fn frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
+        self.write_frame(true, opcode, payload)
+    }
+
+    /// Writes one masked frame (`fin` false: the message continues in a continuation frame).
+    pub fn write_frame(&mut self, fin: bool, opcode: u8, payload: &[u8]) -> io::Result<()> {
         let mut mask = [0u8; 4];
         self.rng
             .fill(&mut mask)
             .map_err(|_| io::Error::other("no OS randomness"))?;
         let mut out = Vec::with_capacity(payload.len() + 14);
-        out.push(0x80 | opcode);
+        out.push(if fin { 0x80 } else { 0 } | opcode);
         let len = payload.len();
         if len < 126 {
             out.push(0x80 | len as u8);
@@ -544,11 +649,8 @@ impl WsWriter {
     }
     pub fn close(&mut self, code: u16, reason: &str) -> io::Result<()> {
         let mut p = code.to_be_bytes().to_vec();
-        let mut r = reason.as_bytes();
-        if r.len() > 123 {
-            r = &r[..123];
-        }
-        p.extend_from_slice(r);
+        // ≤ 123 bytes, cut on a code point (a close reason must stay valid UTF-8).
+        p.extend_from_slice(crate::protocol::utf8_truncate(reason, 123).as_bytes());
         self.frame(0x8, &p)
     }
 }
@@ -588,6 +690,16 @@ mod tests {
             accept_for("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    #[test]
+    fn keys_and_tokens() {
+        assert_eq!(base64url(&[0xfb, 0xff, 0xfe]), "-__-");
+        assert_eq!(base64url(b"f"), "Zg");
+        let t = new_keepalive_token().unwrap();
+        assert!(crate::protocol::is_keepalive_token(&t), "{t}");
+        assert_ne!(t, new_keepalive_token().unwrap());
+        assert_eq!(new_key().unwrap().len(), 24);
     }
 
     #[test]

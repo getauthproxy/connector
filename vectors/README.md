@@ -110,3 +110,58 @@ sendCredit}}`. `state` is `idle`, `open`, `half_closed_local`, `half_closed_remo
 
 **Invariant** (check after every step while open): `connRecvCredit + Σ held + connPendingCredit
 == connWindow`.
+
+## Feature `ws` (ADR-052 §3.1)
+
+WebSockets ride the same connection when **both** HELLO and WELCOME list `"ws"`. Everything above still
+holds; this section adds what a `ws` peer must do. `tables.json` → `ws` has the numbers.
+
+**Negotiation.** A connector that lists `ws` also sends `"keepalive": "<k>"` in HELLO: 16 random bytes,
+base64url without padding (22 characters, `^[A-Za-z0-9_-]{22}$`), new for each connection. WELCOME may list
+`ws` only when HELLO did (with a token), else the connector closes 4000. Once negotiated, the keepalive text
+messages become `ka:<k>` (connector → relay) and `ka-ok:<k>` (relay → connector); `ping` / `pong` stay legal.
+
+**Frames** (decoded only on a `ws` connection; elsewhere 0x30–0x33 are unknown types, close 4000). In
+`frames.json`, a vector with `"ws": true` is decoded as on a `ws` connection.
+
+| Type | Name | Flags | Payload |
+|---|---|---|---|
+| `0x30` | WS_OPEN (relay → connector) | 0 | A request head (the OPEN layout). Method `GET`. No `upgrade`, `connection`, `sec-websocket-key` / `-version` / `-extensions` / `-accept`: each end builds its own handshake. `sec-websocket-protocol` (the client's list) travels |
+| `0x31` | WS_ACCEPT (connector → relay) | 0 | A response head with status **101** and at most one header, `sec-websocket-protocol` (one token). `frames.json`: `wsAccept: {protocol}` or `wsAcceptError` (`protocol` / `too_large`) |
+| `0x32` | WS_MESSAGE (both ways) | bit1 binary (0 = text), bit2 more (the message continues); bit0 and bits 3–7 MUST be 0 | 0–65,536 bytes: one fragment. `frames.json`: `binary`, `more`, `dataHex` or `dataLen` |
+| `0x33` | WS_CLOSE (both ways) | 0 | `u16 code, u16 reasonLen, reason` (≤ 123 B UTF-8, exactly filling the payload). Codes 1000–1003, 1007–1014, 3000–4999 only |
+
+**Stream rules** (`scenarios.json`, names starting `ws-`):
+- The relay opens a WebSocket stream with WS_OPEN (odd ids, the same counter as OPEN). Its request side
+  has no body: the stream starts `half_closed_local` on the relay, `half_closed_remote` on the connector.
+- The connector answers WS_ACCEPT (both sides then `open`), or **refuses** with an ordinary HEAD (200–599) +
+  DATA + END_STREAM: the stream then ends exactly like an HTTP response.
+- WebSocket streams count against their own cap (relay: `maxWsStreams`, the tier's; connector: its own, 128
+  by default), never `maxStreams`. Over the relay's cap: op error `max_ws_streams`; over the connector's,
+  RESET REFUSED. A non-GET WS_OPEN: RESET PROTOCOL_ERROR.
+- WS_MESSAGE payload bytes use stream and connection credit exactly like DATA (same WINDOWs, same batching,
+  the same §3.5 invariant). After this side sent WS_CLOSE, fragments that still arrive are dropped and
+  credited on the stream **and** the connection, so a peer finishing a message reaches its own WS_CLOSE.
+  After the peer's WS_CLOSE, no stream credit is owed any more.
+- A message is at most **1 MiB** reassembled (16 full fragments); one byte more → the receiver sends WS_CLOSE
+  **1009** (event `ws_close {by: engine}`), drops the fragment (credited). A continuation fragment of the
+  other type → WS_CLOSE **1002** the same way.
+- The stream ends when **both** sides sent WS_CLOSE (retired once its delivered bytes are consumed), or on
+  RESET. RESET PROTOCOL_ERROR for: DATA on an accepted WebSocket; WS_ACCEPT twice or on an HTTP stream; a
+  WS_MESSAGE or WS_CLOSE before WS_ACCEPT; a second WS_CLOSE; a WS_MESSAGE after the peer's WS_CLOSE.
+- Text messages are UTF-8: the **consumer** checks each reassembled text message and closes with 1007 when
+  it is not (the engine passes fragments through).
+
+**More descriptors, ops, events, state:**
+- frame descriptor `wsClose: {code}`: a WS_CLOSE; compare only type, flags, stream and code (the reason text
+  is the implementation's own);
+- `established.ws: true`: the setup's HELLO also lists `"features":["ws"]` with `"keepalive":"AAAAAAAAAAAAAAAAAAAAAA"`,
+  WELCOME lists `"features":["ws"]`; a relay is created with `maxWsStreams` (`scenario.maxWsStreams`, default 4);
+- ops: `hello {…, keepalive?}` · `openWs {target, headers, method? (GET), expectId?}` (relay) ·
+  `acceptWs {stream, protocol}` (connector; `protocol` null for none) · `sendWs {stream, len, binary?, more?,
+  fill?}` · `closeWs {stream, code}`. New usage errors: `ws_not_negotiated`, `max_ws_streams`,
+  `feature_not_offered`, `message_too_large`, `ws_message_type`;
+- events: `ws_open {stream, target, headers}` (after stripping the hop-by-hop and handshake headers) ·
+  `ws_accept {stream, protocol}` · `ws_message {stream, len, binary, more}` · `ws_close {stream, code, by}`
+  (`peer` or `engine`);
+- state: `activeWsStreams`; `streams.<id>.kind` (`http` / `ws`). `activeStreams` counts HTTP streams only.

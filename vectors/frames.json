@@ -1728,6 +1728,505 @@
 			"expect": {
 				"ignored": true
 			}
+		},
+		{
+			"name": "hello-ws-keepalive",
+			"hex": "01000000000000007b2276223a312c22636c69223a22302e322e30222c226f73223a226c696e75782d783634222c226665617475726573223a5b227773225d2c226b656570616c697665223a2241414141414141414141414141414141414141414141227d",
+			"expect": {
+				"frame": {
+					"type": "hello",
+					"hello": {
+						"v": 1,
+						"cli": "0.2.0",
+						"os": "linux-x64",
+						"features": [
+							"ws"
+						],
+						"keepalive": "AAAAAAAAAAAAAAAAAAAAAA"
+					}
+				}
+			}
+		},
+		{
+			"name": "hello-keepalive-21-chars",
+			"hex": "01000000000000007b2276223a312c22636c69223a22302e322e30222c226f73223a2278222c226665617475726573223a5b227773225d2c226b656570616c697665223a22414141414141414141414141414141414141414141227d",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "hello-keepalive-not-base64url",
+			"hex": "01000000000000007b2276223a312c22636c69223a22302e322e30222c226f73223a2278222c226665617475726573223a5b227773225d2c226b656570616c697665223a224141414141414141414141414141414141414141412b227d",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "hello-keepalive-not-string",
+			"hex": "01000000000000007b2276223a312c22636c69223a22302e322e30222c226f73223a2278222c226665617475726573223a5b227773225d2c226b656570616c697665223a317d",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-message-without-feature",
+			"hex": "32000000000100006869",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-without-feature",
+			"hex": "330000000001000003e80000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-open",
+			"ws": true,
+			"hex": "300000000001000003474554000b2f736f636b65743f783d31000200167365632d776562736f636b65742d70726f746f636f6c0010636861742c206772617068716c2d77730006636f6f6b696500056170703d31",
+			"expect": {
+				"frame": {
+					"type": "ws_open",
+					"stream": 1
+				},
+				"head": {
+					"method": "GET",
+					"target": "/socket?x=1",
+					"headers": [
+						[
+							"sec-websocket-protocol",
+							"chat, graphql-ws"
+						],
+						[
+							"cookie",
+							"app=1"
+						]
+					]
+				}
+			}
+		},
+		{
+			"name": "ws-open-end-stream",
+			"ws": true,
+			"hex": "30010000000100000347455400012f0000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-open-flag-bit1",
+			"ws": true,
+			"hex": "30020000000100000347455400012f0000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-open-stream-0",
+			"ws": true,
+			"hex": "30000000000000000347455400012f0000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-accept",
+			"ws": true,
+			"hex": "31000000000100000065000100167365632d776562736f636b65742d70726f746f636f6c000463686174",
+			"expect": {
+				"frame": {
+					"type": "ws_accept",
+					"stream": 1
+				},
+				"wsAccept": {
+					"protocol": "chat"
+				}
+			}
+		},
+		{
+			"name": "ws-accept-no-protocol",
+			"ws": true,
+			"hex": "310000000003000000650000",
+			"expect": {
+				"frame": {
+					"type": "ws_accept",
+					"stream": 3
+				},
+				"wsAccept": {
+					"protocol": null
+				}
+			}
+		},
+		{
+			"name": "ws-accept-extra-headers-dropped",
+			"ws": true,
+			"hex": "31000000000100000065000200167365632d776562736f636b65742d70726f746f636f6c000463686174000a7365742d636f6f6b69650003613d31",
+			"expect": {
+				"frame": {
+					"type": "ws_accept",
+					"stream": 1
+				},
+				"wsAccept": {
+					"protocol": "chat"
+				}
+			}
+		},
+		{
+			"name": "ws-accept-status-200",
+			"ws": true,
+			"hex": "310000000001000000c80000",
+			"expect": {
+				"frame": {
+					"type": "ws_accept",
+					"stream": 1
+				},
+				"wsAcceptError": "protocol"
+			}
+		},
+		{
+			"name": "ws-accept-protocol-not-token",
+			"ws": true,
+			"hex": "31000000000100000065000100167365632d776562736f636b65742d70726f746f636f6c0003612062",
+			"expect": {
+				"frame": {
+					"type": "ws_accept",
+					"stream": 1
+				},
+				"wsAcceptError": "protocol"
+			}
+		},
+		{
+			"name": "ws-accept-two-protocols",
+			"ws": true,
+			"hex": "31000000000100000065000200167365632d776562736f636b65742d70726f746f636f6c00016100167365632d776562736f636b65742d70726f746f636f6c000162",
+			"expect": {
+				"frame": {
+					"type": "ws_accept",
+					"stream": 1
+				},
+				"wsAcceptError": "protocol"
+			}
+		},
+		{
+			"name": "ws-accept-end-stream",
+			"ws": true,
+			"hex": "310100000001000000650000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-message-text",
+			"ws": true,
+			"hex": "320000000001000068656c6c6f",
+			"expect": {
+				"frame": {
+					"type": "ws_message",
+					"stream": 1,
+					"binary": false,
+					"more": false,
+					"dataHex": "68656c6c6f"
+				}
+			}
+		},
+		{
+			"name": "ws-message-binary-more",
+			"ws": true,
+			"hex": "3206000000050000000102",
+			"expect": {
+				"frame": {
+					"type": "ws_message",
+					"stream": 5,
+					"binary": true,
+					"more": true,
+					"dataHex": "000102"
+				}
+			}
+		},
+		{
+			"name": "ws-message-text-more",
+			"ws": true,
+			"hex": "32040000000100006162",
+			"expect": {
+				"frame": {
+					"type": "ws_message",
+					"stream": 1,
+					"binary": false,
+					"more": true,
+					"dataHex": "6162"
+				}
+			}
+		},
+		{
+			"name": "ws-message-empty",
+			"ws": true,
+			"hex": "3200000000010000",
+			"expect": {
+				"frame": {
+					"type": "ws_message",
+					"stream": 1,
+					"binary": false,
+					"more": false,
+					"dataHex": ""
+				}
+			}
+		},
+		{
+			"name": "ws-message-64k",
+			"ws": true,
+			"hex": [
+				"3202000000010000",
+				{
+					"fill": [
+						98,
+						65536
+					]
+				}
+			],
+			"expect": {
+				"frame": {
+					"type": "ws_message",
+					"stream": 1,
+					"binary": true,
+					"more": false,
+					"dataLen": 65536
+				}
+			}
+		},
+		{
+			"name": "ws-message-end-stream",
+			"ws": true,
+			"hex": "320100000001000078",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-message-flag-bit3",
+			"ws": true,
+			"hex": "320800000001000078",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-message-flag-bit7",
+			"ws": true,
+			"hex": "328000000001000078",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-message-stream-0",
+			"ws": true,
+			"hex": "320000000000000078",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-message-reserved-field",
+			"ws": true,
+			"hex": "320000000001000178",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close",
+			"ws": true,
+			"hex": "330000000001000003e80003627965",
+			"expect": {
+				"frame": {
+					"type": "ws_close",
+					"stream": 1,
+					"code": 1000,
+					"reason": "bye"
+				}
+			}
+		},
+		{
+			"name": "ws-close-no-reason",
+			"ws": true,
+			"hex": "330000000001000003e90000",
+			"expect": {
+				"frame": {
+					"type": "ws_close",
+					"stream": 1,
+					"code": 1001,
+					"reason": ""
+				}
+			}
+		},
+		{
+			"name": "ws-close-app-code-4321",
+			"ws": true,
+			"hex": "330000000001000010e10003617070",
+			"expect": {
+				"frame": {
+					"type": "ws_close",
+					"stream": 1,
+					"code": 4321,
+					"reason": "app"
+				}
+			}
+		},
+		{
+			"name": "ws-close-3000",
+			"ws": true,
+			"hex": "33000000000100000bb80000",
+			"expect": {
+				"frame": {
+					"type": "ws_close",
+					"stream": 1,
+					"code": 3000,
+					"reason": ""
+				}
+			}
+		},
+		{
+			"name": "ws-close-reason-123-bytes",
+			"ws": true,
+			"hex": [
+				"330000000001000003e8007b",
+				{
+					"fill": [
+						122,
+						123
+					]
+				}
+			],
+			"expect": {
+				"frame": {
+					"type": "ws_close",
+					"stream": 1,
+					"code": 1000,
+					"reason": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+				}
+			}
+		},
+		{
+			"name": "ws-close-reason-124-bytes",
+			"ws": true,
+			"hex": [
+				"330000000001000003e8007c",
+				{
+					"fill": [
+						122,
+						124
+					]
+				}
+			],
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-code-999",
+			"ws": true,
+			"hex": "330000000001000003e70000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-code-1004",
+			"ws": true,
+			"hex": "330000000001000003ec0000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-code-1005",
+			"ws": true,
+			"hex": "330000000001000003ed0000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-code-1006",
+			"ws": true,
+			"hex": "330000000001000003ee0000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-code-1015",
+			"ws": true,
+			"hex": "330000000001000003f70000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-code-1016",
+			"ws": true,
+			"hex": "330000000001000003f80000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-code-2999",
+			"ws": true,
+			"hex": "33000000000100000bb70000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-code-5000",
+			"ws": true,
+			"hex": "330000000001000013880000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-truncated",
+			"ws": true,
+			"hex": "330000000001000003e8",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-length-mismatch",
+			"ws": true,
+			"hex": "330000000001000003e800046162",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-invalid-utf8",
+			"ws": true,
+			"hex": "330000000001000003e80001ff",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-close-flag-bit1",
+			"ws": true,
+			"hex": "330200000001000003e80000",
+			"expect": {
+				"close": 4000
+			}
+		},
+		{
+			"name": "ws-type-0x34-still-unknown",
+			"ws": true,
+			"hex": "3400000000010000",
+			"expect": {
+				"close": 4000
+			}
 		}
 	]
 }

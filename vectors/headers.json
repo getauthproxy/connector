@@ -300,6 +300,63 @@
 					"*/*"
 				]
 			]
+		},
+		{
+			"name": "ws-handshake-headers",
+			"description": "ADR-052: each end builds its own WebSocket handshake; only the subprotocol list travels.",
+			"fn": "ws",
+			"in": [
+				[
+					"Upgrade",
+					"websocket"
+				],
+				[
+					"connection",
+					"Upgrade"
+				],
+				[
+					"sec-websocket-key",
+					"dGhlIHNhbXBsZSBub25jZQ=="
+				],
+				[
+					"Sec-WebSocket-Version",
+					"13"
+				],
+				[
+					"sec-websocket-extensions",
+					"permessage-deflate"
+				],
+				[
+					"sec-websocket-accept",
+					"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+				],
+				[
+					"sec-websocket-protocol",
+					"chat, graphql-ws"
+				],
+				[
+					"origin",
+					"https://myapp-x7k.on.authproxy.app"
+				],
+				[
+					"cookie",
+					"app=1"
+				]
+			],
+			"out": [
+				[
+					"sec-websocket-protocol",
+					"chat, graphql-ws"
+				],
+				[
+					"origin",
+					"https://myapp-x7k.on.authproxy.app"
+				],
+				[
+					"cookie",
+					"app=1"
+				]
+			]
 		}
 	]
 }

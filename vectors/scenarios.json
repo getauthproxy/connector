@@ -7053,6 +7053,2639 @@
 					"expectSent": []
 				}
 			]
+		},
+		{
+			"name": "ws-negotiation-relay",
+			"description": "HELLO offers ws with a keepalive token; WELCOME lists ws; the keepalive becomes ka:<k>.",
+			"role": "relay",
+			"maxStreams": 16,
+			"maxWsStreams": 4,
+			"steps": [
+				{
+					"recv": {
+						"t": 1,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"v": 1,
+							"cli": "0.2.0",
+							"os": "linux-x64",
+							"features": [
+								"ws"
+							],
+							"keepalive": "AAAAAAAAAAAAAAAAAAAAAA"
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "hello",
+							"window": 262144,
+							"connWindow": 4194304
+						}
+					]
+				},
+				{
+					"op": "welcome",
+					"fields": {
+						"connectorId": "tc_vector",
+						"siteUrl": "https://vector.on.authproxy.app",
+						"pingSeconds": 30,
+						"maxFramesPerSec": 2000,
+						"features": [
+							"ws"
+						]
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 2,
+							"f": 0,
+							"s": 0,
+							"json": {
+								"connectorId": "tc_vector",
+								"siteUrl": "https://vector.on.authproxy.app",
+								"pingSeconds": 30,
+								"maxFramesPerSec": 2000,
+								"maxStreams": 16,
+								"window": 262144,
+								"connWindow": 4194304,
+								"maxFrame": 65536,
+								"features": [
+									"ws"
+								]
+							}
+						}
+					]
+				},
+				{
+					"recvText": "ping"
+				},
+				{
+					"recvText": "ka:AAAAAAAAAAAAAAAAAAAAAA"
+				},
+				{
+					"expectEvents": []
+				},
+				{
+					"recvText": "ka:BBBBBBBBBBBBBBBBBBBBBB"
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "ws-negotiation-not-offered",
+			"description": "HELLO without a keepalive token: WELCOME may not list ws (feature_not_offered); without ws the keepalive stays ping.",
+			"role": "relay",
+			"maxStreams": 16,
+			"maxWsStreams": 4,
+			"steps": [
+				{
+					"recv": {
+						"t": 1,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"v": 1,
+							"cli": "0.2.0",
+							"os": "linux-x64",
+							"features": [
+								"ws"
+							]
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "hello",
+							"window": 262144,
+							"connWindow": 4194304
+						}
+					]
+				},
+				{
+					"op": "welcome",
+					"fields": {
+						"connectorId": "tc_vector",
+						"siteUrl": "https://vector.on.authproxy.app",
+						"pingSeconds": 30,
+						"maxFramesPerSec": 2000,
+						"features": [
+							"ws"
+						]
+					},
+					"error": "feature_not_offered"
+				},
+				{
+					"op": "welcome",
+					"fields": {
+						"connectorId": "tc_vector",
+						"siteUrl": "https://vector.on.authproxy.app",
+						"pingSeconds": 30,
+						"maxFramesPerSec": 2000
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 2,
+							"f": 0,
+							"s": 0,
+							"json": {
+								"connectorId": "tc_vector",
+								"siteUrl": "https://vector.on.authproxy.app",
+								"pingSeconds": 30,
+								"maxFramesPerSec": 2000,
+								"maxStreams": 16,
+								"window": 262144,
+								"connWindow": 4194304,
+								"maxFrame": 65536,
+								"features": []
+							}
+						}
+					]
+				},
+				{
+					"op": "openWs",
+					"target": "/socket",
+					"headers": [],
+					"error": "ws_not_negotiated"
+				},
+				{
+					"recvText": "ka:AAAAAAAAAAAAAAAAAAAAAA"
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "ws-negotiation-connector",
+			"description": "The connector offers ws; WELCOME lists it; ka-ok:<k> is the keepalive answer, pong still is.",
+			"role": "connector",
+			"steps": [
+				{
+					"op": "hello",
+					"cli": "0.2.0",
+					"os": "linux-x64",
+					"features": [
+						"ws"
+					],
+					"keepalive": "AAAAAAAAAAAAAAAAAAAAAA"
+				},
+				{
+					"expectSent": [
+						{
+							"t": 1,
+							"f": 0,
+							"s": 0,
+							"json": {
+								"v": 1,
+								"cli": "0.2.0",
+								"os": "linux-x64",
+								"features": [
+									"ws"
+								],
+								"keepalive": "AAAAAAAAAAAAAAAAAAAAAA"
+							}
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 2,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"connectorId": "tc_vector",
+							"siteUrl": "https://vector.on.authproxy.app",
+							"pingSeconds": 30,
+							"maxFramesPerSec": 2000,
+							"maxStreams": 16,
+							"window": 262144,
+							"connWindow": 4194304,
+							"maxFrame": 65536,
+							"features": [
+								"ws"
+							]
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "welcome"
+						}
+					]
+				},
+				{
+					"recvText": "ka-ok:AAAAAAAAAAAAAAAAAAAAAA"
+				},
+				{
+					"recvText": "pong"
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "pong"
+						},
+						{
+							"type": "pong"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "ws-welcome-feature-not-offered",
+			"description": "A WELCOME that lists ws to a connector that did not offer it closes 4000.",
+			"role": "connector",
+			"steps": [
+				{
+					"op": "hello",
+					"cli": "0.1.1",
+					"os": "linux-x64",
+					"features": []
+				},
+				{
+					"expectSent": [
+						{
+							"t": 1,
+							"f": 0,
+							"s": 0,
+							"json": {
+								"v": 1,
+								"cli": "0.1.1",
+								"os": "linux-x64",
+								"features": []
+							}
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 2,
+						"f": 0,
+						"s": 0,
+						"json": {
+							"connectorId": "tc_vector",
+							"siteUrl": "https://vector.on.authproxy.app",
+							"pingSeconds": 30,
+							"maxFramesPerSec": 2000,
+							"maxStreams": 16,
+							"window": 262144,
+							"connWindow": 4194304,
+							"maxFrame": 65536,
+							"features": [
+								"ws"
+							]
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "ws-without-feature",
+			"description": "Without ws negotiated: no WebSocket stream opens, and a WebSocket frame from the peer is an unknown type (4000).",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304
+			},
+			"maxWsStreams": 4,
+			"steps": [
+				{
+					"op": "openWs",
+					"target": "/socket",
+					"headers": [],
+					"error": "ws_not_negotiated"
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"recv": {
+						"hex": "310000000001000000650000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
+		},
+		{
+			"name": "ws-open-accept",
+			"description": "The relay opens a WebSocket (handshake headers and x-authproxy-tunnel-* removed), the app accepts it, messages flow, both close.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"op": "openWs",
+					"target": "/socket",
+					"headers": [
+						[
+							"Sec-WebSocket-Protocol",
+							"chat"
+						],
+						[
+							"upgrade",
+							"websocket"
+						],
+						[
+							"sec-websocket-key",
+							"dGhlIHNhbXBsZSBub25jZQ=="
+						],
+						[
+							"sec-websocket-version",
+							"13"
+						],
+						[
+							"x-authproxy-tunnel-resume",
+							"x"
+						],
+						[
+							"cookie",
+							"app=1"
+						]
+					],
+					"expectId": 1
+				},
+				{
+					"expectSent": [
+						{
+							"t": 48,
+							"f": 0,
+							"s": 1,
+							"p": "0347455400072f736f636b6574000200167365632d776562736f636b65742d70726f746f636f6c0004636861740006636f6f6b696500056170703d31"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"activeStreams": 0,
+						"activeWsStreams": 1,
+						"streams": {
+							"1": {
+								"state": "half_closed_local",
+								"kind": "ws"
+							}
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 49,
+						"f": 0,
+						"s": 1,
+						"p": "0065000100167365632d776562736f636b65742d70726f746f636f6c000463686174"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_accept",
+							"stream": 1,
+							"protocol": "chat"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"streams": {
+							"1": {
+								"state": "open",
+								"kind": "ws"
+							}
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 0,
+						"s": 1,
+						"p": "6161616161"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 5,
+							"binary": false,
+							"more": false
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 5
+				},
+				{
+					"op": "sendWs",
+					"stream": 1,
+					"len": 3,
+					"binary": true
+				},
+				{
+					"expectSent": [
+						{
+							"t": 50,
+							"f": 2,
+							"s": 1,
+							"p": "616161"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 51,
+						"f": 0,
+						"s": 1,
+						"wsClose": {
+							"code": 1000
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_close",
+							"stream": 1,
+							"code": 1000,
+							"by": "peer"
+						}
+					]
+				},
+				{
+					"op": "closeWs",
+					"stream": 1,
+					"code": 1000
+				},
+				{
+					"expectSent": [
+						{
+							"t": 51,
+							"f": 0,
+							"s": 1,
+							"wsClose": {
+								"code": 1000
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000005"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"quiescent": true,
+						"activeWsStreams": 0,
+						"streams": {
+							"1": {
+								"state": "closed"
+							}
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "ws-open-accept-connector",
+			"description": "The connector side of ws-open-accept: WS_OPEN arrives without handshake headers, the app accepts, the connector closes first.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 48,
+						"f": 0,
+						"s": 1,
+						"p": "0347455400072f736f636b6574000500167365632d776562736f636b65742d70726f746f636f6c000463686174000a636f6e6e656374696f6e0007557067726164650007757067726164650009776562736f636b657400117365632d776562736f636b65742d6b65790001780004686f737400086170702e74657374"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_open",
+							"stream": 1,
+							"target": "/socket",
+							"headers": [
+								[
+									"sec-websocket-protocol",
+									"chat"
+								],
+								[
+									"host",
+									"app.test"
+								]
+							]
+						}
+					]
+				},
+				{
+					"op": "acceptWs",
+					"stream": 1,
+					"protocol": "chat"
+				},
+				{
+					"expectSent": [
+						{
+							"t": 49,
+							"f": 0,
+							"s": 1,
+							"p": "0065000100167365632d776562736f636b65742d70726f746f636f6c000463686174"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"p": "61616161"
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 2,
+						"s": 1,
+						"p": "6161"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 4,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 2,
+							"binary": true,
+							"more": false
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 6
+				},
+				{
+					"op": "sendWs",
+					"stream": 1,
+					"len": 10
+				},
+				{
+					"op": "closeWs",
+					"stream": 1,
+					"code": 1001
+				},
+				{
+					"expectSent": [
+						{
+							"t": 50,
+							"f": 0,
+							"s": 1,
+							"p": "61616161616161616161"
+						},
+						{
+							"t": 51,
+							"f": 0,
+							"s": 1,
+							"wsClose": {
+								"code": 1001
+							}
+						}
+					]
+				},
+				{
+					"op": "sendWs",
+					"stream": 1,
+					"len": 1,
+					"error": "stream_not_writable"
+				},
+				{
+					"recv": {
+						"t": 51,
+						"f": 0,
+						"s": 1,
+						"wsClose": {
+							"code": 1001
+						}
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000006"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_close",
+							"stream": 1,
+							"code": 1001,
+							"by": "peer"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"quiescent": true,
+						"connUncredited": 0
+					}
+				}
+			]
+		},
+		{
+			"name": "ws-refused-head",
+			"description": "The local app refuses the upgrade: an ordinary HEAD + DATA, returned to the browser as the handshake answer.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"op": "openWs",
+					"target": "/socket",
+					"headers": [],
+					"expectId": 1
+				},
+				{
+					"expectSent": [
+						{
+							"t": 48,
+							"f": 0,
+							"s": 1,
+							"p": "0347455400072f736f636b65740000"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 17,
+						"f": 0,
+						"s": 1,
+						"p": "01930001000c636f6e74656e742d74797065000a746578742f706c61696e"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 1,
+						"s": 1,
+						"p": "616161616161616161"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "head",
+							"stream": 1,
+							"status": 403,
+							"headers": [
+								[
+									"content-type",
+									"text/plain"
+								]
+							],
+							"end": false
+						},
+						{
+							"type": "data",
+							"stream": 1,
+							"len": 9,
+							"end": true
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 9
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000009"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 49,
+						"f": 0,
+						"s": 1,
+						"p": "00650000"
+					}
+				},
+				{
+					"expectEvents": []
+				},
+				{
+					"expectState": {
+						"quiescent": true
+					}
+				}
+			]
+		},
+		{
+			"name": "ws-refused-head-connector",
+			"description": "The connector side of ws-refused-head: no WS_ACCEPT, a HEAD and its body end the stream.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 48,
+						"f": 0,
+						"s": 1,
+						"p": "0347455400072f736f636b65740000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_open",
+							"stream": 1,
+							"target": "/socket",
+							"headers": []
+						}
+					]
+				},
+				{
+					"op": "sendHead",
+					"stream": 1,
+					"status": 403,
+					"headers": [
+						[
+							"content-type",
+							"text/plain"
+						]
+					],
+					"end": false
+				},
+				{
+					"op": "sendData",
+					"stream": 1,
+					"len": 9,
+					"end": true
+				},
+				{
+					"expectSent": [
+						{
+							"t": 17,
+							"f": 0,
+							"s": 1,
+							"p": "01930001000c636f6e74656e742d74797065000a746578742f706c61696e"
+						},
+						{
+							"t": 18,
+							"f": 1,
+							"s": 1,
+							"p": "616161616161616161"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"op": "acceptWs",
+					"stream": 1,
+					"protocol": null,
+					"error": "stream_not_writable"
+				}
+			]
+		},
+		{
+			"name": "ws-fragment-credit",
+			"description": "WS_MESSAGE payload uses stream and connection credit like DATA: a 256 KiB message in four fragments fills the stream window; consuming returns it.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"op": "openWs",
+					"target": "/socket",
+					"headers": [],
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 49,
+						"f": 0,
+						"s": 1,
+						"p": "00650000"
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 2,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 48,
+							"f": 0,
+							"s": 1,
+							"p": "0347455400072f736f636b65740000"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_accept",
+							"stream": 1,
+							"protocol": null
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": false
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connUncredited": 262144,
+						"streams": {
+							"1": {
+								"recvCredit": 0,
+								"held": 262144
+							}
+						}
+					}
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 131072
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 1,
+							"p": "00020000"
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 131072
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 1,
+							"p": "00020000"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connPendingCredit": 262144,
+						"streams": {
+							"1": {
+								"recvCredit": 262144,
+								"held": 0
+							}
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 0,
+						"s": 1,
+						"p": "61"
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 4,
+						"s": 1,
+						"p": "61"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 1,
+							"binary": false,
+							"more": false
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 1,
+							"binary": false,
+							"more": true
+						}
+					]
+				},
+				{
+					"op": "cancel",
+					"stream": 1
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 5
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00040002"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connUncredited": 0,
+						"quiescent": true
+					}
+				}
+			]
+		},
+		{
+			"name": "ws-stream-overrun",
+			"description": "A fragment past the stream window resets the stream (FLOW_CONTROL), credited like DATA.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"op": "openWs",
+					"target": "/socket",
+					"headers": [],
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 49,
+						"f": 0,
+						"s": 1,
+						"p": "00650000"
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 2,
+						"s": 1,
+						"p": "61"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 48,
+							"f": 0,
+							"s": 1,
+							"p": "0347455400072f736f636b65740000"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 3
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00040001"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_accept",
+							"stream": 1,
+							"protocol": null
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 3,
+							"by": "engine"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connUncredited": 0
+					}
+				}
+			]
+		},
+		{
+			"name": "ws-reset-credit",
+			"description": "The connector sent 3 × 64 KiB of messages; the relay resets the stream while they are in flight; its WINDOW brings the connection credit back.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 48,
+						"f": 0,
+						"s": 1,
+						"p": "0347455400072f736f636b65740000"
+					}
+				},
+				{
+					"op": "acceptWs",
+					"stream": 1,
+					"protocol": null
+				},
+				{
+					"op": "sendWs",
+					"stream": 1,
+					"len": 65536,
+					"binary": true,
+					"more": true
+				},
+				{
+					"op": "sendWs",
+					"stream": 1,
+					"len": 65536,
+					"binary": true,
+					"more": true
+				},
+				{
+					"op": "sendWs",
+					"stream": 1,
+					"len": 65536,
+					"binary": true
+				},
+				{
+					"expectSent": [
+						{
+							"t": 49,
+							"f": 0,
+							"s": 1,
+							"p": "00650000"
+						},
+						{
+							"t": 50,
+							"f": 6,
+							"s": 1,
+							"fill": [
+								97,
+								65536
+							]
+						},
+						{
+							"t": 50,
+							"f": 6,
+							"s": 1,
+							"fill": [
+								97,
+								65536
+							]
+						},
+						{
+							"t": 50,
+							"f": 2,
+							"s": 1,
+							"fill": [
+								97,
+								65536
+							]
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_open",
+							"stream": 1,
+							"target": "/socket",
+							"headers": []
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connSendCredit": 3997696,
+						"streams": {
+							"1": {
+								"sendCredit": 65536
+							}
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 19,
+						"f": 0,
+						"s": 1,
+						"reset": {
+							"code": 5
+						}
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 5,
+							"by": "peer"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"op": "sendWs",
+					"stream": 1,
+					"len": 1,
+					"error": "stream_not_writable"
+				},
+				{
+					"recv": {
+						"t": 20,
+						"f": 0,
+						"s": 0,
+						"p": "00030000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "credit",
+							"stream": 0
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connSendCredit": 4194304,
+						"quiescent": true
+					}
+				}
+			]
+		},
+		{
+			"name": "ws-message-too-big",
+			"description": "Over 1 MiB reassembled: the receiver closes the WebSocket 1009; fragments the peer sent before seeing it are dropped and credited.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"recv": {
+						"t": 48,
+						"f": 0,
+						"s": 1,
+						"p": "0347455400072f736f636b65740000"
+					}
+				},
+				{
+					"op": "acceptWs",
+					"stream": 1,
+					"protocol": null
+				},
+				{
+					"expectSent": [
+						{
+							"t": 49,
+							"f": 0,
+							"s": 1,
+							"p": "00650000"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 262144
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 1,
+							"p": "00040000"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 262144
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 1,
+							"p": "00040000"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 262144
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 1,
+							"p": "00040000"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 262144
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 1,
+							"p": "00040000"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_open",
+							"stream": 1,
+							"target": "/socket",
+							"headers": []
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 65536,
+							"binary": true,
+							"more": true
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 2,
+						"s": 1,
+						"p": "61"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 51,
+							"f": 0,
+							"s": 1,
+							"wsClose": {
+								"code": 1009
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_close",
+							"stream": 1,
+							"code": 1009,
+							"by": "engine"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connPendingCredit": 1048577
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 2,
+						"s": 1,
+						"p": "6161616161"
+					}
+				},
+				{
+					"expectEvents": []
+				},
+				{
+					"recv": {
+						"t": 51,
+						"f": 0,
+						"s": 1,
+						"wsClose": {
+							"code": 1000
+						}
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00100006"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_close",
+							"stream": 1,
+							"code": 1000,
+							"by": "peer"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connUncredited": 0,
+						"quiescent": true
+					}
+				}
+			]
+		},
+		{
+			"name": "ws-fragment-type-changed",
+			"description": "A continuation fragment of another type (text, then binary): WS close 1002 by the engine.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"op": "openWs",
+					"target": "/socket",
+					"headers": [],
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 49,
+						"f": 0,
+						"s": 1,
+						"p": "00650000"
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 4,
+						"s": 1,
+						"p": "6161"
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 2,
+						"s": 1,
+						"p": "6161"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 48,
+							"f": 0,
+							"s": 1,
+							"p": "0347455400072f736f636b65740000"
+						},
+						{
+							"t": 51,
+							"f": 0,
+							"s": 1,
+							"wsClose": {
+								"code": 1002
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_accept",
+							"stream": 1,
+							"protocol": null
+						},
+						{
+							"type": "ws_message",
+							"stream": 1,
+							"len": 2,
+							"binary": false,
+							"more": true
+						},
+						{
+							"type": "ws_close",
+							"stream": 1,
+							"code": 1002,
+							"by": "engine"
+						}
+					]
+				},
+				{
+					"op": "consume",
+					"stream": 1,
+					"n": 2
+				},
+				{
+					"recv": {
+						"t": 51,
+						"f": 0,
+						"s": 1,
+						"wsClose": {
+							"code": 1002
+						}
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000004"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_close",
+							"stream": 1,
+							"code": 1002,
+							"by": "peer"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "ws-rules",
+			"description": "DATA on an accepted WebSocket, a second WS_ACCEPT, a message after WS_CLOSE, WS_CLOSE before WS_ACCEPT: each resets the stream (PROTOCOL_ERROR).",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"op": "openWs",
+					"target": "/a",
+					"headers": [],
+					"expectId": 1
+				},
+				{
+					"op": "openWs",
+					"target": "/b",
+					"headers": [],
+					"expectId": 3
+				},
+				{
+					"op": "openWs",
+					"target": "/c",
+					"headers": [],
+					"expectId": 5
+				},
+				{
+					"op": "openWs",
+					"target": "/d",
+					"headers": [],
+					"expectId": 7
+				},
+				{
+					"expectSent": [
+						{
+							"t": 48,
+							"f": 0,
+							"s": 1,
+							"p": "0347455400022f610000"
+						},
+						{
+							"t": 48,
+							"f": 0,
+							"s": 3,
+							"p": "0347455400022f620000"
+						},
+						{
+							"t": 48,
+							"f": 0,
+							"s": 5,
+							"p": "0347455400022f630000"
+						},
+						{
+							"t": 48,
+							"f": 0,
+							"s": 7,
+							"p": "0347455400022f640000"
+						}
+					]
+				},
+				{
+					"op": "openWs",
+					"target": "/e",
+					"headers": [],
+					"error": "max_ws_streams"
+				},
+				{
+					"op": "open",
+					"method": "GET",
+					"target": "/plain",
+					"headers": [],
+					"end": true,
+					"expectId": 9
+				},
+				{
+					"expectSent": [
+						{
+							"t": 16,
+							"f": 1,
+							"s": 9,
+							"p": "0347455400062f706c61696e0000"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"activeStreams": 1,
+						"activeWsStreams": 4
+					}
+				},
+				{
+					"recv": {
+						"t": 49,
+						"f": 0,
+						"s": 1,
+						"p": "00650000"
+					}
+				},
+				{
+					"recv": {
+						"t": 18,
+						"f": 0,
+						"s": 1,
+						"p": "616161"
+					}
+				},
+				{
+					"recv": {
+						"t": 49,
+						"f": 0,
+						"s": 3,
+						"p": "00650000"
+					}
+				},
+				{
+					"recv": {
+						"t": 49,
+						"f": 0,
+						"s": 3,
+						"p": "00650000"
+					}
+				},
+				{
+					"recv": {
+						"t": 49,
+						"f": 0,
+						"s": 5,
+						"p": "00650000"
+					}
+				},
+				{
+					"recv": {
+						"t": 51,
+						"f": 0,
+						"s": 5,
+						"wsClose": {
+							"code": 1000
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 0,
+						"s": 5,
+						"p": "61"
+					}
+				},
+				{
+					"recv": {
+						"t": 51,
+						"f": 0,
+						"s": 7,
+						"wsClose": {
+							"code": 1000
+						}
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000003"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 3,
+							"reset": {
+								"code": 1
+							}
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 5,
+							"reset": {
+								"code": 1
+							}
+						},
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000001"
+						},
+						{
+							"t": 19,
+							"f": 0,
+							"s": 7,
+							"reset": {
+								"code": 1
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_accept",
+							"stream": 1,
+							"protocol": null
+						},
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "ws_accept",
+							"stream": 3,
+							"protocol": null
+						},
+						{
+							"type": "reset",
+							"stream": 3,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "ws_accept",
+							"stream": 5,
+							"protocol": null
+						},
+						{
+							"type": "ws_close",
+							"stream": 5,
+							"code": 1000,
+							"by": "peer"
+						},
+						{
+							"type": "reset",
+							"stream": 5,
+							"code": 1,
+							"by": "engine"
+						},
+						{
+							"type": "reset",
+							"stream": 7,
+							"code": 1,
+							"by": "engine"
+						}
+					]
+				},
+				{
+					"expectState": {
+						"activeWsStreams": 0,
+						"activeStreams": 1,
+						"connUncredited": 0
+					}
+				}
+			]
+		},
+		{
+			"name": "ws-messages-after-local-close",
+			"description": "After this side sent WS_CLOSE, messages the peer sent before seeing it are dropped and credited, until its WS_CLOSE.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"op": "openWs",
+					"target": "/socket",
+					"headers": [],
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 49,
+						"f": 0,
+						"s": 1,
+						"p": "00650000"
+					}
+				},
+				{
+					"op": "closeWs",
+					"stream": 1,
+					"code": 1000
+				},
+				{
+					"expectSent": [
+						{
+							"t": 48,
+							"f": 0,
+							"s": 1,
+							"p": "0347455400072f736f636b65740000"
+						},
+						{
+							"t": 51,
+							"f": 0,
+							"s": 1,
+							"wsClose": {
+								"code": 1000
+							}
+						}
+					]
+				},
+				{
+					"op": "sendWs",
+					"stream": 1,
+					"len": 1,
+					"error": "stream_not_writable"
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 0,
+						"s": 1,
+						"p": "6161616161"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_accept",
+							"stream": 1,
+							"protocol": null
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connPendingCredit": 5
+					}
+				},
+				{
+					"recv": {
+						"t": 51,
+						"f": 0,
+						"s": 1,
+						"wsClose": {
+							"code": 4000
+						}
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00000005"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_close",
+							"stream": 1,
+							"code": 4000,
+							"by": "peer"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "ws-credit-after-local-close",
+			"description": "After this side sent WS_CLOSE, dropped fragments still return stream credit (half-window batching), so a peer finishing a large message reaches its own WS_CLOSE.",
+			"role": "relay",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"op": "openWs",
+					"target": "/socket",
+					"headers": [],
+					"expectId": 1
+				},
+				{
+					"recv": {
+						"t": 49,
+						"f": 0,
+						"s": 1,
+						"p": "00650000"
+					}
+				},
+				{
+					"op": "closeWs",
+					"stream": 1,
+					"code": 1001
+				},
+				{
+					"expectSent": [
+						{
+							"t": 48,
+							"f": 0,
+							"s": 1,
+							"p": "0347455400072f736f636b65740000"
+						},
+						{
+							"t": 51,
+							"f": 0,
+							"s": 1,
+							"wsClose": {
+								"code": 1001
+							}
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"expectSent": []
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 6,
+						"s": 1,
+						"fill": [
+							97,
+							65536
+						]
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 1,
+							"p": "00020000"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_accept",
+							"stream": 1,
+							"protocol": null
+						}
+					]
+				},
+				{
+					"expectState": {
+						"connPendingCredit": 131072,
+						"streams": {
+							"1": {
+								"recvCredit": 262144
+							}
+						}
+					}
+				},
+				{
+					"recv": {
+						"t": 50,
+						"f": 2,
+						"s": 1,
+						"p": "61"
+					}
+				},
+				{
+					"recv": {
+						"t": 51,
+						"f": 0,
+						"s": 1,
+						"wsClose": {
+							"code": 1000
+						}
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 20,
+							"f": 0,
+							"s": 0,
+							"p": "00020001"
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "ws_close",
+							"stream": 1,
+							"code": 1000,
+							"by": "peer"
+						},
+						{
+							"type": "quiescent"
+						}
+					]
+				}
+			]
+		},
+		{
+			"name": "ws-connector-refuses-post-and-cap",
+			"description": "The connector refuses a WS_OPEN that is not a GET (PROTOCOL_ERROR); a WS_OPEN on a reused id closes 4000.",
+			"role": "connector",
+			"established": {
+				"maxStreams": 16,
+				"window": 262144,
+				"connWindow": 4194304,
+				"ws": true
+			},
+			"steps": [
+				{
+					"recv": {
+						"hex": "300000000001000004504f535400072f736f636b65740000"
+					}
+				},
+				{
+					"expectSent": [
+						{
+							"t": 19,
+							"f": 0,
+							"s": 1,
+							"reset": {
+								"code": 1
+							}
+						}
+					]
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "reset",
+							"stream": 1,
+							"code": 1,
+							"by": "engine"
+						}
+					]
+				},
+				{
+					"recv": {
+						"t": 48,
+						"f": 0,
+						"s": 1,
+						"p": "0347455400062f616761696e0000"
+					}
+				},
+				{
+					"expectEvents": [
+						{
+							"type": "close",
+							"code": 4000
+						}
+					]
+				},
+				{
+					"expectClosed": 4000
+				}
+			]
 		}
 	]
 }

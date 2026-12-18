@@ -300,8 +300,24 @@ impl ResponseReader {
     }
 
     /// Reads one final (non-1xx) response head. Interim 1xx responses are skipped; a 101 is
-    /// refused (the connector never asks for an upgrade).
+    /// refused (an HTTP stream never asks for an upgrade).
     pub fn read_head(&mut self) -> Result<ResponseHead, ReadError> {
+        self.read_head_inner(false)
+    }
+
+    /// [`Self::read_head`] for a WebSocket handshake (ADR-052): a 101 is returned too. The bytes
+    /// after it are the WebSocket's: take them with [`Self::into_parts`].
+    pub fn read_upgrade_head(&mut self) -> Result<ResponseHead, ReadError> {
+        self.read_head_inner(true)
+    }
+
+    /// The socket and whatever was read past the head (after a 101: the first WebSocket frames).
+    pub fn into_parts(self) -> (ReadHalf, Vec<u8>) {
+        let rest = self.buf[self.pos..].to_vec();
+        (self.inner, rest)
+    }
+
+    fn read_head_inner(&mut self, upgrade: bool) -> Result<ResponseHead, ReadError> {
         loop {
             let raw = loop {
                 if let Some(i) = find(self.avail(), b"\r\n\r\n") {
@@ -318,6 +334,7 @@ impl ResponseReader {
             };
             let head = parse_head(&raw)?;
             match head.status {
+                101 if upgrade => return Ok(head),
                 101 => return Err(ReadError::Malformed("unexpected 101 Switching Protocols")),
                 100..=199 => continue,
                 _ => return Ok(head),

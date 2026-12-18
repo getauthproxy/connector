@@ -327,3 +327,73 @@ pub fn connect_error_action(status: u16) -> Option<ConnectAction> {
         .find(|(s, _, _)| *s == status)
         .map(|(_, _, a)| *a)
 }
+
+/// RFC 6455 close codes carried by WS_CLOSE (ADR-052 §3.1): the ones this protocol itself uses. A
+/// browser's or a local app's own code (3000–4999, or any other registered one) passes through.
+pub mod ws_close_code {
+    pub const NORMAL: u16 = 1000;
+    pub const GOING_AWAY: u16 = 1001;
+    pub const PROTOCOL_ERROR: u16 = 1002;
+    pub const UNSUPPORTED_DATA: u16 = 1003;
+    /// Never on the wire: a close frame without a code.
+    pub const NO_STATUS: u16 = 1005;
+    /// Never on the wire: the connection dropped without a close frame.
+    pub const ABNORMAL: u16 = 1006;
+    pub const INVALID_PAYLOAD: u16 = 1007;
+    pub const POLICY_VIOLATION: u16 = 1008;
+    pub const MESSAGE_TOO_BIG: u16 = 1009;
+    pub const INTERNAL_ERROR: u16 = 1011;
+    pub const SERVICE_RESTART: u16 = 1012;
+    pub const TRY_AGAIN_LATER: u16 = 1013;
+}
+
+/// `tables.json` → `ws.closeCodes`, in its order.
+pub const WS_CLOSE_CODES: [(&str, u16); 10] = [
+    ("NORMAL", ws_close_code::NORMAL),
+    ("GOING_AWAY", ws_close_code::GOING_AWAY),
+    ("PROTOCOL_ERROR", ws_close_code::PROTOCOL_ERROR),
+    ("UNSUPPORTED_DATA", ws_close_code::UNSUPPORTED_DATA),
+    ("INVALID_PAYLOAD", ws_close_code::INVALID_PAYLOAD),
+    ("POLICY_VIOLATION", ws_close_code::POLICY_VIOLATION),
+    ("MESSAGE_TOO_BIG", ws_close_code::MESSAGE_TOO_BIG),
+    ("INTERNAL_ERROR", ws_close_code::INTERNAL_ERROR),
+    ("SERVICE_RESTART", ws_close_code::SERVICE_RESTART),
+    ("TRY_AGAIN_LATER", ws_close_code::TRY_AGAIN_LATER),
+];
+
+/// Whether a close code may go on the wire (RFC 6455 §7.4): 1000–1003, 1007–1014 and 3000–4999.
+/// 1004 is reserved, 1005 / 1006 / 1015 are never sent, 1016–2999 are reserved for the protocol.
+pub fn is_sendable_ws_close_code(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
+}
+
+/// The code to forward for a close the other side saw: 1005 (no status) → 1000, any other code
+/// that must not be sent (1006 abnormal, 1015 TLS, …) → 1011.
+pub fn forwardable_ws_close_code(code: u16) -> u16 {
+    if is_sendable_ws_close_code(code) {
+        code
+    } else if code == ws_close_code::NO_STATUS {
+        ws_close_code::NORMAL
+    } else {
+        ws_close_code::INTERNAL_ERROR
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_close_codes_forward_as_sendable_ones() {
+        assert_eq!(forwardable_ws_close_code(1000), 1000);
+        assert_eq!(forwardable_ws_close_code(4321), 4321);
+        assert_eq!(forwardable_ws_close_code(1005), 1000);
+        assert_eq!(forwardable_ws_close_code(1006), 1011);
+        assert_eq!(forwardable_ws_close_code(1015), 1011);
+        assert_eq!(forwardable_ws_close_code(1004), 1011);
+        assert_eq!(forwardable_ws_close_code(0), 1011);
+        for code in 0..=u16::MAX {
+            assert!(is_sendable_ws_close_code(forwardable_ws_close_code(code)));
+        }
+    }
+}

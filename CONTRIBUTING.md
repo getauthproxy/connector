@@ -41,6 +41,16 @@ make build       # release build for this machine
 `AUTHPROXY_CONNECTOR_DEBUG=1` prints a trace of stream events (ids, codes and sizes, never
 contents) to stderr.
 
+### Fuzzing
+
+`fuzz/` is a [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) package of its own (the
+connector gains no dependency from it): `ws_reassembly` drives WebSocket message reassembly in the
+engine with hostile frames and checks the credit invariant, the 1 MiB cap and the UTF-8 check.
+
+```bash
+cargo +nightly fuzz run ws_reassembly
+```
+
 ### Interop with the relay
 
 The relay is not open source. Its maintainers run this binary against the real relay under local

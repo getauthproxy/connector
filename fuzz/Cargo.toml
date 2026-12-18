@@ -1,0 +1,24 @@
+# cargo-fuzz targets (`cargo +nightly fuzz run ws_reassembly`). A separate package with its own
+# workspace: the connector itself gains no dependency, and `cargo test` at the root never builds it.
+[package]
+name = "authproxy-connector-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+authproxy-connector = { path = ".." }
+
+[[bin]]
+name = "ws_reassembly"
+path = "fuzz_targets/ws_reassembly.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
