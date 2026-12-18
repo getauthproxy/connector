@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/getauthproxy/connector/compare/v0.1.1...v0.2.0) - 2026-12-18
+
+### Added
+
+- WebSockets through the tunnel (feature ws) ([#10](https://github.com/getauthproxy/connector/pull/10))
+
 ### Added
 
 - WebSockets through the tunnel (ADR-052, protocol feature `ws`): the connector offers `ws` with a
