@@ -225,6 +225,27 @@ impl Relay {
         }
     }
 
+    /// Every message the connector sends from now on, with its opcode and when it arrived (read
+    /// on a thread of its own, until the connector's close).
+    fn collect(&self) -> Receiver<(Instant, u8, Vec<u8>)> {
+        let mut reader = self.s.try_clone().unwrap();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || loop {
+            let (_, op, p) = read_frame(&mut reader);
+            let at = Instant::now();
+            if op == 0x8 || tx.send((at, op, p)).is_err() {
+                return;
+            }
+        });
+        rx
+    }
+
+    fn close(&mut self) {
+        let mut close = 1000u16.to_be_bytes().to_vec();
+        close.extend_from_slice(b"bye");
+        write_frame(&mut self.s, true, 0x8, &close);
+    }
+
     fn ws_open(&mut self, stream: u32, target: &str) {
         let head = encode_request_head(&RequestHead {
             method: "GET".into(),
@@ -468,15 +489,7 @@ fn a_chatty_app_is_paced_below_the_frame_rate() {
     relay.send(&welcome(RATE as u32));
 
     // Every message the connector sends from now on, with when it arrived.
-    let mut reader = relay.s.try_clone().unwrap();
-    let (frames_tx, frames) = channel::<(Instant, u8, Vec<u8>)>();
-    std::thread::spawn(move || loop {
-        let (_, op, p) = read_frame(&mut reader);
-        let at = Instant::now();
-        if op == 0x8 || frames_tx.send((at, op, p)).is_err() {
-            return;
-        }
-    });
+    let frames = relay.collect();
     let next = |sent_at: &mut Vec<Instant>| -> Frame<'static> {
         loop {
             let (at, op, p) = frames.recv_timeout(TIMEOUT).expect("a frame");
@@ -544,12 +557,106 @@ fn a_chatty_app_is_paced_below_the_frame_rate() {
     let span = sent_at.last().unwrap().duration_since(sent_at[0]);
     assert!(span >= Duration::from_secs(2), "{span:?}");
 
-    let mut close = 1000u16.to_be_bytes().to_vec();
-    close.extend_from_slice(b"bye");
-    write_frame(&mut relay.s, true, 0x8, &close);
+    relay.close();
     let outcome = runner.join().unwrap();
     assert!(
         matches!(outcome, Outcome::Closed { code: 1000, .. }),
         "{outcome:?}"
     );
+}
+
+/// The names of this process's threads (Linux).
+#[cfg(target_os = "linux")]
+fn thread_names() -> Vec<String> {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+        .map(|n| n.trim().to_string())
+        .collect()
+}
+
+/// S2: the tunnel connection ends while a WebSocket is open and the app doesn't read. The worker
+/// is stuck writing to the app; its close frame can't go out, so the app's socket must be closed
+/// after a grace period, else both of the socket's threads and the socket leak at every reconnect.
+#[cfg(target_os = "linux")]
+#[test]
+fn teardown_closes_a_websocket_whose_app_does_not_read() {
+    const STREAM: u32 = 4097; // unique thread names: ws-4097, ws-up-4097
+                              // An app that accepts the WebSocket, then never reads.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let app_port = l.local_addr().unwrap().port();
+    let (app_tx, app) = channel();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let req = read_head(&mut s);
+        let key = header(&req, "sec-websocket-key").unwrap().to_string();
+        upgrade(&mut s, &key, None);
+        let _ = app_tx.send(s);
+    });
+    let (mut relay, runner) = start_connector(app_port);
+    let Frame::Hello(_) = decode_frame_with(&relay.next(), false).unwrap() else {
+        panic!("want HELLO");
+    };
+    relay.send(&welcome(2_000));
+    let frames = relay.collect();
+    relay.ws_open(STREAM, "/deaf");
+    let decoded = |p: Vec<u8>| -> Frame<'static> {
+        decode_frame_with(Box::leak(p.into_boxed_slice()), true).unwrap()
+    };
+    loop {
+        let (_, _, p) = frames.recv_timeout(TIMEOUT).unwrap();
+        match decoded(p) {
+            Frame::WsAccept { stream: STREAM, .. } => break,
+            Frame::Window { .. } => {}
+            other => panic!("want WS_ACCEPT, got {other:?}"),
+        }
+    }
+    let _app_socket = app.recv_timeout(TIMEOUT).unwrap();
+
+    // Messages for the app, as the credit allows, until the credit stops: the app's socket is full
+    // and the worker is blocked writing to it.
+    let chunk = vec![7u8; 65_536];
+    let (mut credit, mut conn) = (262_144u64, 4_194_304u64);
+    let mut sent = 0u64;
+    loop {
+        while credit >= chunk.len() as u64 && conn >= chunk.len() as u64 {
+            relay.send(&encode_ws_message(STREAM, &chunk, true, false).unwrap());
+            credit -= chunk.len() as u64;
+            conn -= chunk.len() as u64;
+            sent += chunk.len() as u64;
+        }
+        assert!(sent < 512 << 20, "the app's socket never filled");
+        match frames.recv_timeout(Duration::from_millis(1_000)) {
+            Ok((_, 0x2, p)) => {
+                if let Frame::Window { stream, increment } = decoded(p) {
+                    if stream == 0 {
+                        conn += u64::from(increment);
+                    } else {
+                        credit += u64::from(increment);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let alive = |name: &str| thread_names().iter().any(|n| n == name);
+    assert!(alive(&format!("ws-{STREAM}")) && alive(&format!("ws-up-{STREAM}")));
+
+    // The relay ends the connection: the connector tears down.
+    relay.close();
+    let outcome = runner.join().unwrap();
+    assert!(
+        matches!(outcome, Outcome::Closed { code: 1000, .. }),
+        "{outcome:?}"
+    );
+    let deadline = Instant::now() + WS_TEARDOWN_GRACE + Duration::from_secs(3);
+    while alive(&format!("ws-{STREAM}")) || alive(&format!("ws-up-{STREAM}")) {
+        assert!(
+            Instant::now() < deadline,
+            "the socket's threads are still there: {:?}",
+            thread_names()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

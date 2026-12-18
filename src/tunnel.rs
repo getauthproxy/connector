@@ -50,6 +50,10 @@ const LOCAL_HEAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Graceful shutdown: streams in flight get this long after GOAWAY(0) (§3.9).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
+/// At teardown, how long an open WebSocket's worker has to send the app its close frame before
+/// the app's socket is closed (an app that doesn't read would block that write forever).
+const WS_TEARDOWN_GRACE: Duration = Duration::from_secs(2);
+
 /// How the `Host` header reaches the local app (§3.8).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HostMode {
@@ -454,6 +458,31 @@ impl StreamCtl {
     }
 }
 
+/// Closes these local sockets after `grace`, on a thread of its own (the caller doesn't wait).
+fn close_after(grace: Duration, closers: Vec<Arc<Mutex<Option<Closer>>>>) {
+    if closers.is_empty() {
+        return;
+    }
+    let close_all = |closers: &[Arc<Mutex<Option<Closer>>>]| {
+        for c in closers {
+            if let Some(c) = c.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                c.close();
+            }
+        }
+    };
+    let later = closers.clone();
+    let spawned = std::thread::Builder::new()
+        .name("ws-linger".into())
+        .spawn(move || {
+            std::thread::sleep(grace);
+            close_all(&later);
+        });
+    if spawned.is_err() {
+        // No thread for the grace period: close them now.
+        close_all(&closers);
+    }
+}
+
 /// The public site, from WELCOME's `siteUrl`.
 #[derive(Clone)]
 struct Public {
@@ -522,7 +551,9 @@ pub fn run(
     let outcome = s.run(&rx, on_welcome);
 
     // Tear down: every local leg, then the socket (unblocks the reader thread). An open
-    // WebSocket gets a close frame first (1001), sent by its worker before it ends.
+    // WebSocket gets a close frame first (1001), sent by its worker before it ends; an app that
+    // doesn't read could block that write forever, so its socket is closed after a grace period.
+    let mut lingering = Vec::new();
     for (_, mut st) in s.streams.drain() {
         match st.ws.take() {
             Some(w) if w.accepted && !w.local_closed => {
@@ -535,10 +566,12 @@ pub fn run(
                 });
                 let _ = w.down.send(Down::Finish);
                 st.budget.cancel();
+                lingering.push(st.closer.clone());
             }
             _ => st.cancel(),
         }
     }
+    close_after(WS_TEARDOWN_GRACE, lingering);
     let welcome = s.welcome.take();
     let goaway_code = s.goaway_code;
     drop(s);
