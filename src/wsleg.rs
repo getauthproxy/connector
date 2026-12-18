@@ -39,13 +39,18 @@ const OP_PONG: u8 = 0xA;
 
 /// The opening request to the app. `headers` already carry the final Host, Origin and forwarding
 /// headers (`tunnel::local_request_headers`) and no handshake header (the engine strips them):
-/// the connector adds its own, with `key`. The client's `sec-websocket-protocol` list stays.
+/// the connector adds its own, with `key`. The client's `sec-websocket-protocol` list stays. A
+/// handshake has no body, so `content-length` and `transfer-encoding` are dropped: the app would
+/// otherwise wait for a body, or read the first WebSocket frames as one.
 pub fn handshake_request(target: &str, headers: &[Header], key: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + headers.len() * 32);
     out.extend_from_slice(b"GET ");
     out.extend_from_slice(target.as_bytes());
     out.extend_from_slice(b" HTTP/1.1\r\n");
-    for (k, v) in headers {
+    let framing = |k: &[u8]| {
+        k.eq_ignore_ascii_case(b"content-length") || k.eq_ignore_ascii_case(b"transfer-encoding")
+    };
+    for (k, v) in headers.iter().filter(|(k, _)| !framing(k)) {
         out.extend_from_slice(k);
         out.extend_from_slice(b": ");
         out.extend_from_slice(v);
@@ -571,12 +576,25 @@ mod tests {
             "/socket?x=1",
             &[
                 h("host", "localhost:3000"),
+                h("content-length", "5"),
                 h("sec-websocket-protocol", "chat, v2"),
+                h("Transfer-Encoding", "chunked"),
             ],
             "dGhlIHNhbXBsZSBub25jZQ==",
         );
         let text = String::from_utf8(raw).unwrap();
-        assert!(text.starts_with("GET /socket?x=1 HTTP/1.1\r\nhost: localhost:3000\r\n"));
+        // No body framing: a handshake has no body.
+        assert!(
+            !text.to_ascii_lowercase().contains("content-length"),
+            "{text}"
+        );
+        assert!(
+            !text.to_ascii_lowercase().contains("transfer-encoding"),
+            "{text}"
+        );
+        assert!(text.starts_with(
+            "GET /socket?x=1 HTTP/1.1\r\nhost: localhost:3000\r\nsec-websocket-protocol: chat, v2\r\n"
+        ));
         assert!(text.contains("sec-websocket-protocol: chat, v2\r\n"));
         assert!(text.contains("sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n"));
         assert!(!text.to_ascii_lowercase().contains("extensions"));
