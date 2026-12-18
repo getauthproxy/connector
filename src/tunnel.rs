@@ -261,6 +261,142 @@ impl Budget {
     }
 }
 
+/// The share of WELCOME's `maxFramesPerSec` the connector allows itself.
+const PACE_SHARE: f64 = 0.9;
+
+/// Paces the frames the connector sends below WELCOME's `maxFramesPerSec` (ADR-040 §3.12).
+///
+/// The relay counts every message the connector sends (each frame and each keepalive) and closes
+/// the whole connection with 4011 after 5 s over the rate, which stops every stream of the site
+/// for a minute. A chatty app (one WS_MESSAGE per message it writes) could get there alone, so
+/// the session thread spends one token per frame from a bucket filled at 90 % of the rate:
+///
+/// - Data (DATA and WS_MESSAGE) takes its token before it is framed, and waits when there is none:
+///   the stream's [`Budget`] then fills, its worker blocks, and TCP pushes back on the app.
+/// - Everything else (HEAD, WINDOW, RESET, WS_ACCEPT, WS_CLOSE, keepalives, GOAWAY) is never held
+///   back: it is charged when written, and the debt it leaves delays data instead.
+/// - The bucket holds 50 ms of tokens, so no 1 s window carries more than 95 % of the rate.
+/// - Once data waited, it resumes when 10 ms of tokens are back, one stream after another.
+struct Pacer {
+    /// Frames per second, and the bucket's size. `None` until WELCOME: no data goes before it.
+    rate: Option<(f64, f64)>,
+    tokens: f64,
+    last: Instant,
+    /// Tokens taken for data frames that the engine holds and `flush_frames` hasn't written.
+    taken: usize,
+    /// Data waits for tokens.
+    held: bool,
+    /// The stream that sent the last paced frame: the next round starts after it.
+    last_stream: u32,
+}
+
+impl Pacer {
+    fn new(now: Instant) -> Pacer {
+        Pacer {
+            rate: None,
+            tokens: 0.0,
+            last: now,
+            taken: 0,
+            held: false,
+            last_stream: 0,
+        }
+    }
+
+    /// WELCOME's `maxFramesPerSec` (at least 1, the frame decoder checks).
+    fn set_limit(&mut self, max_frames_per_sec: u32, now: Instant) {
+        let rate = (f64::from(max_frames_per_sec) * PACE_SHARE).max(1.0);
+        let burst = (rate / 20.0).max(1.0);
+        // A full bucket to start with (the relay's starts with 2 s of frames).
+        self.tokens = if self.rate.is_none() {
+            burst
+        } else {
+            self.tokens.min(burst)
+        };
+        self.rate = Some((rate, burst));
+        self.last = now;
+    }
+
+    fn refill(&mut self, now: Instant) {
+        if let Some((rate, burst)) = self.rate {
+            let dt = now.saturating_duration_since(self.last).as_secs_f64();
+            self.tokens = (self.tokens + dt * rate).min(burst);
+        }
+        self.last = now;
+    }
+
+    /// The level at which held data resumes: 10 ms of tokens.
+    fn resume_level(&self) -> f64 {
+        self.rate
+            .map_or(1.0, |(rate, burst)| (rate / 100.0).clamp(1.0, burst))
+    }
+
+    /// Takes the token of one data frame on `stream`. False: none left, the data waits.
+    fn take(&mut self, stream: u32, now: Instant) -> bool {
+        if self.rate.is_none() {
+            return true;
+        }
+        if self.held {
+            return false;
+        }
+        self.refill(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            self.taken += 1;
+            self.last_stream = stream;
+            true
+        } else {
+            self.held = true;
+            false
+        }
+    }
+
+    /// The frame [`Self::take`] was for was not sent after all.
+    fn give_back(&mut self) {
+        if self.rate.is_some() && self.taken > 0 {
+            self.tokens += 1.0;
+            self.taken -= 1;
+        }
+    }
+
+    /// `n` frames were written: those no token was taken for are charged now (never held back).
+    fn sent(&mut self, n: usize, now: Instant) {
+        if self.rate.is_none() {
+            return;
+        }
+        self.refill(now);
+        let untaken = n.saturating_sub(self.taken);
+        self.taken = self.taken.saturating_sub(n);
+        self.tokens -= untaken as f64;
+    }
+
+    /// Held data may go again (and the caller flushes it).
+    fn resume(&mut self, now: Instant) -> bool {
+        if !self.held {
+            return false;
+        }
+        self.refill(now);
+        if self.tokens >= self.resume_level() {
+            self.held = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// How long until held data may go again (`None`: nothing is held).
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        let (rate, burst) = self.rate?;
+        if !self.held {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        let have = (self.tokens + elapsed * rate).min(burst);
+        let need = (self.resume_level() - have).max(0.0);
+        // Rounded up to the next millisecond, so the wake finds the tokens there.
+        Some(Duration::from_millis((need / rate * 1000.0).ceil() as u64))
+    }
+}
+
 /// The session thread's view of one stream.
 struct StreamCtl {
     body_tx: Option<Sender<Body>>,
@@ -381,6 +517,7 @@ pub fn run(
         welcome: None,
         public: None,
         goaway_code: None,
+        pacer: Pacer::new(Instant::now()),
     };
     let outcome = s.run(&rx, on_welcome);
 
@@ -427,6 +564,7 @@ struct SessionThread<'a> {
     welcome: Option<Welcome>,
     public: Option<Public>,
     goaway_code: Option<u16>,
+    pacer: Pacer,
 }
 
 enum Step {
@@ -471,6 +609,8 @@ impl SessionThread<'_> {
             } else {
                 next_ping.saturating_duration_since(now)
             };
+            // Data waiting for the frame rate wakes the loop when it may go.
+            let wait = self.pacer.wait(now).map_or(wait, |p| wait.min(p));
             let step = match rx.recv_timeout(wait) {
                 Ok(Input::Shutdown) => {
                     if self.welcome.is_none() || shutdown_deadline.is_some() {
@@ -504,6 +644,9 @@ impl SessionThread<'_> {
             if let Step::End(o) = step {
                 return o;
             }
+            if self.pacer.resume(Instant::now()) {
+                self.flush_paced();
+            }
             // Events can produce frames and frames can be refused: drive to a fixed point.
             if let Err(e) = self.drive(on_welcome) {
                 return Outcome::Lost(e);
@@ -528,6 +671,7 @@ impl SessionThread<'_> {
                         if let Err(e) = self.writer.text(&self.engine.keepalive_text()) {
                             return Outcome::Lost(e.to_string());
                         }
+                        self.pacer.sent(1, Instant::now());
                     }
                 }
             }
@@ -551,7 +695,12 @@ impl SessionThread<'_> {
     }
 
     fn flush_frames(&mut self) -> Result<(), String> {
-        for f in self.engine.take_frames() {
+        let frames = self.engine.take_frames();
+        if frames.is_empty() {
+            return Ok(());
+        }
+        self.pacer.sent(frames.len(), Instant::now());
+        for f in frames {
             if log::debug_enabled() {
                 log::debug(&format!(
                     "send frame type={:#04x} stream={} len={}",
@@ -693,7 +842,23 @@ impl SessionThread<'_> {
         }
     }
 
-    /// Frames as much queued response data as the credit allows.
+    /// The frame rate allows data again: every stream flushes, starting after the one that sent
+    /// last, so a chatty stream can't keep the others waiting.
+    fn flush_paced(&mut self) {
+        let mut ids: Vec<u32> = self.streams.keys().copied().collect();
+        ids.sort_unstable();
+        let after = self.pacer.last_stream;
+        let first = ids.iter().position(|id| *id > after).unwrap_or(0);
+        ids.rotate_left(first);
+        for id in ids {
+            if self.pacer.held {
+                break;
+            }
+            self.flush_stream(id);
+        }
+    }
+
+    /// Frames as much queued data as the credit and the frame rate allow.
     fn flush_stream(&mut self, stream: u32) {
         let Some(st) = self.streams.get_mut(&stream) else {
             return;
@@ -703,11 +868,16 @@ impl SessionThread<'_> {
         }
         let mut done = false;
         let mut failed = false;
+        let now = Instant::now();
         while let Some((data, end)) = st.pending.front_mut() {
             let end = *end;
             if data.is_empty() {
                 if end {
+                    if !self.pacer.take(stream, now) {
+                        break;
+                    }
                     if self.engine.send_data(stream, &[], true).is_err() {
+                        self.pacer.give_back();
                         failed = true;
                         break;
                     }
@@ -717,7 +887,7 @@ impl SessionThread<'_> {
                 continue;
             }
             let window = self.engine.send_window(stream) as usize;
-            if window == 0 {
+            if window == 0 || !self.pacer.take(stream, now) {
                 break;
             }
             let n = window.min(data.len());
@@ -727,6 +897,7 @@ impl SessionThread<'_> {
                 .send_data(stream, &data[..n], last && end)
                 .is_err()
             {
+                self.pacer.give_back();
                 failed = true;
                 break;
             }
@@ -759,6 +930,7 @@ impl SessionThread<'_> {
             return;
         };
         let mut failed = false;
+        let now = Instant::now();
         while let Some(front) = w.queue.front_mut() {
             match front {
                 Up::Close(code, reason) => {
@@ -778,11 +950,15 @@ impl SessionThread<'_> {
                 Up::Msg(data, binary, more) => {
                     let (binary, more) = (*binary, *more);
                     if data.is_empty() {
+                        if !self.pacer.take(stream, now) {
+                            break;
+                        }
                         if self
                             .engine
                             .send_ws_message(stream, &[], binary, more)
                             .is_err()
                         {
+                            self.pacer.give_back();
                             failed = true;
                             break;
                         }
@@ -790,7 +966,7 @@ impl SessionThread<'_> {
                         continue;
                     }
                     let window = self.engine.send_window(stream) as usize;
-                    if window == 0 {
+                    if window == 0 || !self.pacer.take(stream, now) {
                         break;
                     }
                     let n = window.min(data.len());
@@ -802,6 +978,7 @@ impl SessionThread<'_> {
                         .send_ws_message(stream, &data[..n], binary, piece_more)
                         .is_err()
                     {
+                        self.pacer.give_back();
                         failed = true;
                         break;
                     }
@@ -979,6 +1156,7 @@ impl SessionThread<'_> {
     fn event(&mut self, e: Event, on_welcome: &mut dyn FnMut(&Welcome)) {
         match e {
             Event::Welcome(w) => {
+                self.pacer.set_limit(w.max_frames_per_sec, Instant::now());
                 self.public = Some(public_of(&w.site_url));
                 on_welcome(&w);
                 self.welcome = Some(w);
@@ -1933,6 +2111,43 @@ mod tests {
             keepalive(t0 + every * 3, t0 + every * 3, t0, every),
             Keepalive::Dead
         );
+    }
+
+    #[test]
+    fn pacer_holds_data_never_control_frames() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut p = Pacer::new(t0);
+        // Before WELCOME nothing is paced (and no data can be sent anyway).
+        assert!(p.take(1, t0));
+        p.sent(1, t0);
+        assert_eq!(p.wait(t0), None);
+        // 2,000 frames/s: 1,800 for the connector, a bucket of 90 (50 ms), resumes at 18 (10 ms).
+        p.set_limit(2_000, t0);
+        for _ in 0..90 {
+            assert!(p.take(1, t0));
+        }
+        p.give_back();
+        assert!(p.take(1, t0));
+        assert!(!p.take(3, t0), "an empty bucket holds data");
+        assert_eq!(p.last_stream, 1);
+        p.sent(90, t0); // the data frames: their tokens were taken already
+        p.sent(5, t0); // 5 control frames go anyway, and leave a debt
+        assert!(!p.take(3, t0 + ms(30)), "held until resumed");
+        // 5 + 18 tokens at 1,800/s: 12.8 ms.
+        assert_eq!(p.wait(t0), Some(ms(13)));
+        assert!(!p.resume(t0 + ms(12)));
+        assert!(p.resume(t0 + ms(13)));
+        assert_eq!(p.wait(t0 + ms(13)), None);
+        assert!(p.take(3, t0 + ms(13)));
+        // Never more than the bucket, however long it was idle.
+        let mut p = Pacer::new(t0);
+        p.set_limit(2_000, t0);
+        let later = t0 + Duration::from_secs(60);
+        assert_eq!((0..200).take_while(|_| p.take(1, later)).count(), 90);
+        // A lower rate later keeps no more than its own bucket.
+        p.set_limit(20, later);
+        assert!(p.tokens <= 1.0);
     }
 
     #[test]

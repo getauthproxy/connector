@@ -122,6 +122,15 @@ fn echo_app(seen: Sender<AppSaw>) -> u16 {
                 upgrade(&mut s, &key, protocol);
                 // A ping first: the connector answers it itself.
                 write_frame(&mut s, true, 0x9, b"are-you-there");
+                // A chatty app: n small messages as fast as it can write them.
+                if let Some(n) = req
+                    .strip_prefix("GET /chatty?n=")
+                    .and_then(|r| r.split(' ').next())
+                {
+                    for i in 0..n.parse::<u32>().unwrap() {
+                        write_frame(&mut s, true, 0x1, format!("m{i}").as_bytes());
+                    }
+                }
                 let mut msg: Option<(u8, Vec<u8>)> = None;
                 loop {
                     let (fin, op, p) = read_frame(&mut s);
@@ -233,6 +242,37 @@ impl Relay {
     }
 }
 
+fn welcome(max_frames_per_sec: u32) -> Vec<u8> {
+    encode_welcome(&Welcome {
+        connector_id: "tc_test".into(),
+        site_url: "https://app-x7k.on.authproxy.app".into(),
+        max_streams: 64,
+        window: 262_144,
+        conn_window: 4_194_304,
+        max_frame: 65_536,
+        ping_seconds: 30,
+        max_frames_per_sec,
+        features: vec!["ws".into()],
+        deprecated: false,
+    })
+    .unwrap()
+}
+
+fn start_connector(app_port: u16) -> (Relay, std::thread::JoinHandle<Outcome>) {
+    let (url, relay_rx) = start_relay();
+    let conn = ws::connect(&url, &[], SUBPROTOCOL, TIMEOUT).unwrap();
+    let cfg = Arc::new(RunConfig {
+        target: Target::parse(&format!("http://127.0.0.1:{app_port}")).unwrap(),
+        host_mode: HostMode::Rewrite,
+        local_insecure_tls: false,
+        access_log: false,
+        max_streams: 64,
+    });
+    let ctl = Control::new();
+    let runner = std::thread::spawn(move || run(conn, &cfg, &ctl, &mut |_| {}).outcome);
+    (relay_rx.recv_timeout(TIMEOUT).unwrap(), runner)
+}
+
 fn start_relay() -> (String, Receiver<Relay>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -252,18 +292,7 @@ fn start_relay() -> (String, Receiver<Relay>) {
 fn websockets_through_the_tunnel() {
     let (seen_tx, seen) = channel();
     let app_port = echo_app(seen_tx);
-    let (url, relay_rx) = start_relay();
-    let conn = ws::connect(&url, &[], SUBPROTOCOL, TIMEOUT).unwrap();
-    let cfg = Arc::new(RunConfig {
-        target: Target::parse(&format!("http://127.0.0.1:{app_port}")).unwrap(),
-        host_mode: HostMode::Rewrite,
-        local_insecure_tls: false,
-        access_log: false,
-        max_streams: 64,
-    });
-    let ctl = Control::new();
-    let runner = std::thread::spawn(move || run(conn, &cfg, &ctl, &mut |_| {}).outcome);
-    let mut relay = relay_rx.recv_timeout(TIMEOUT).unwrap();
+    let (mut relay, runner) = start_connector(app_port);
 
     // HELLO offers ws with a fresh keepalive token; WELCOME accepts it.
     let Frame::Hello(hello) = decode_frame_with(&relay.next(), false).unwrap() else {
@@ -273,21 +302,7 @@ fn websockets_through_the_tunnel() {
     assert!(protocol::is_keepalive_token(
         hello.keepalive.as_deref().unwrap()
     ));
-    relay.send(
-        &encode_welcome(&Welcome {
-            connector_id: "tc_test".into(),
-            site_url: "https://app-x7k.on.authproxy.app".into(),
-            max_streams: 64,
-            window: 262_144,
-            conn_window: 4_194_304,
-            max_frame: 65_536,
-            ping_seconds: 30,
-            max_frames_per_sec: 2_000,
-            features: vec!["ws".into()],
-            deprecated: false,
-        })
-        .unwrap(),
-    );
+    relay.send(&welcome(2_000));
 
     // 1. A refusal comes back as an ordinary response.
     relay.ws_open(1, "/refuse");
@@ -433,6 +448,108 @@ fn websockets_through_the_tunnel() {
                 ..
             }
         ),
+        "{outcome:?}"
+    );
+}
+
+/// S1: every app message is a frame the relay counts (ADR-040 §3.12): a chatty app must not push
+/// the connector over WELCOME's `maxFramesPerSec` (the relay would close the whole connection
+/// 4011), and must not keep another socket's frames waiting.
+#[test]
+fn a_chatty_app_is_paced_below_the_frame_rate() {
+    const RATE: usize = 400;
+    const N: usize = 1_200;
+    let (seen_tx, _seen) = channel();
+    let app_port = echo_app(seen_tx);
+    let (mut relay, runner) = start_connector(app_port);
+    let Frame::Hello(_) = decode_frame_with(&relay.next(), false).unwrap() else {
+        panic!("want HELLO");
+    };
+    relay.send(&welcome(RATE as u32));
+
+    // Every message the connector sends from now on, with when it arrived.
+    let mut reader = relay.s.try_clone().unwrap();
+    let (frames_tx, frames) = channel::<(Instant, u8, Vec<u8>)>();
+    std::thread::spawn(move || loop {
+        let (_, op, p) = read_frame(&mut reader);
+        let at = Instant::now();
+        if op == 0x8 || frames_tx.send((at, op, p)).is_err() {
+            return;
+        }
+    });
+    let next = |sent_at: &mut Vec<Instant>| -> Frame<'static> {
+        loop {
+            let (at, op, p) = frames.recv_timeout(TIMEOUT).expect("a frame");
+            sent_at.push(at);
+            if op == 0x2 {
+                let bytes: &'static [u8] = Box::leak(p.into_boxed_slice());
+                return decode_frame_with(bytes, true).unwrap();
+            }
+        }
+    };
+    let mut sent_at: Vec<Instant> = Vec::new();
+    let mut chatty: Vec<String> = Vec::new();
+    let mut other_echo_before_chatty_end = false;
+
+    relay.ws_open(1, &format!("/chatty?n={N}"));
+    let mut opened_other = false;
+    while chatty.len() < N {
+        match next(&mut sent_at) {
+            Frame::WsAccept { stream: 1, .. } => {}
+            Frame::WsMessage {
+                stream: 1,
+                data,
+                more: false,
+                binary: false,
+            } => {
+                chatty.push(String::from_utf8(data.to_vec()).unwrap());
+                // Mid-flood, another socket: its WS_ACCEPT and its echo must not wait for the flood.
+                if chatty.len() == 50 && !opened_other {
+                    opened_other = true;
+                    relay.ws_open(3, "/echo");
+                }
+            }
+            Frame::WsAccept { stream: 3, .. } => {
+                relay.send(&encode_ws_message(3, b"hi", false, false).unwrap());
+            }
+            Frame::WsMessage {
+                stream: 3, data, ..
+            } => {
+                assert_eq!(data, b"hi");
+                other_echo_before_chatty_end = true;
+            }
+            Frame::Window { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    // Everything, in order.
+    let want: Vec<String> = (0..N).map(|i| format!("m{i}")).collect();
+    assert_eq!(chatty, want);
+    assert!(
+        other_echo_before_chatty_end,
+        "the other socket waited for the flood"
+    );
+    // Never more than the rate in any 1 s window, over a few seconds.
+    let mut j = 0;
+    for i in 0..sent_at.len() {
+        while j < sent_at.len() && sent_at[j].duration_since(sent_at[i]) < Duration::from_secs(1) {
+            j += 1;
+        }
+        assert!(
+            j - i <= RATE,
+            "{} frames in the 1 s from frame {i} (rate {RATE})",
+            j - i
+        );
+    }
+    let span = sent_at.last().unwrap().duration_since(sent_at[0]);
+    assert!(span >= Duration::from_secs(2), "{span:?}");
+
+    let mut close = 1000u16.to_be_bytes().to_vec();
+    close.extend_from_slice(b"bye");
+    write_frame(&mut relay.s, true, 0x8, &close);
+    let outcome = runner.join().unwrap();
+    assert!(
+        matches!(outcome, Outcome::Closed { code: 1000, .. }),
         "{outcome:?}"
     );
 }
