@@ -231,6 +231,12 @@ fn frame_view(f: &Frame<'_>, want: &Json) -> Json {
             if w.deprecated {
                 welcome.push(("deprecated", Json::Bool(true)));
             }
+            if let Some(v) = &w.latest_version {
+                welcome.push(("latestVersion", s(v)));
+            }
+            if let Some(v) = &w.minimum_version {
+                welcome.push(("minimumVersion", s(v)));
+            }
             obj(vec![("type", s("welcome")), ("welcome", obj(welcome))])
         }
         Frame::GoAway {

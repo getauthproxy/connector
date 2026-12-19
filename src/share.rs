@@ -592,6 +592,7 @@ mod tests {
             Ok(HttpResponse {
                 status: 200,
                 body: SHARED.into(),
+                headers: Vec::new(),
             })
         };
         let allow = v(&["alice@client.com", "@myteam.com"]);
@@ -652,6 +653,7 @@ mod tests {
             Ok(HttpResponse {
                 status: 200,
                 body: SHARED.into(),
+                headers: Vec::new(),
             })
         };
         let h = http(&transport);
@@ -703,11 +705,13 @@ mod tests {
                 HttpResponse {
                     status: 404,
                     body: r#"{"message":"Not Found"}"#.into(),
+                    headers: Vec::new(),
                 }
             } else if r.method == "GET" {
                 HttpResponse {
                     status: 200,
                     body: r#"{"sites":[{"slug":"my-app","name":"my-app"}]}"#.into(),
+                    headers: Vec::new(),
                 }
             } else {
                 panic!("no create expected: the slug exists")
@@ -754,6 +758,7 @@ mod tests {
             Ok(HttpResponse {
                 status: 404,
                 body: "{}".into(),
+                headers: Vec::new(),
             })
         };
         for (allow, reset) in [(v(&["a@b.com"]), false), (vec![], true)] {
@@ -791,6 +796,7 @@ mod tests {
                 Ok(HttpResponse {
                     status,
                     body: body.clone(),
+                    headers: Vec::new(),
                 })
             };
             let e = share_site(
@@ -816,6 +822,7 @@ mod tests {
                 Ok(HttpResponse {
                     status,
                     body: "{}".into(),
+                    headers: Vec::new(),
                 })
             };
             let e = share_site(
@@ -849,6 +856,7 @@ mod tests {
                 Ok(HttpResponse {
                     status: 200,
                     body: body.into(),
+                    headers: Vec::new(),
                 })
             };
             assert!(share_site(
@@ -909,6 +917,7 @@ mod tests {
             Ok(HttpResponse {
                 status: 404,
                 body: r#"{"message":"Organization not found","code":"not_found"}"#.into(),
+                headers: Vec::new(),
             })
         };
         let req = ShareRequest {
@@ -938,6 +947,7 @@ mod tests {
             Ok(HttpResponse {
                 status: 200,
                 body: SHARED.into(),
+                headers: Vec::new(),
             })
         };
         let allow = v(&["alice@client.com", "@myteam.com"]);

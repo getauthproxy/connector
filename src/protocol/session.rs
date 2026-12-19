@@ -1716,6 +1716,8 @@ mod tests {
             max_frames_per_sec: 2_000,
             features: vec![],
             deprecated: false,
+            latest_version: None,
+            minimum_version: None,
         })
         .unwrap();
         s.receive(&w);
@@ -2003,6 +2005,8 @@ mod tests {
             max_frames_per_sec: 2_000,
             features: vec!["ws".into()],
             deprecated: false,
+            latest_version: None,
+            minimum_version: None,
         })
         .unwrap();
         s.receive(&w);

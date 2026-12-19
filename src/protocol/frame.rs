@@ -61,6 +61,10 @@ pub struct Welcome {
     pub features: Vec<String>,
     /// `deprecated: true` in WELCOME (absent = false).
     pub deprecated: bool,
+    /// AuthProxy ADR-071 §3.4: the newest connector release and the oldest one still supported (`MAJOR.MINOR.PATCH`).
+    /// Optional; a malformed value is dropped and the WELCOME stands (a bad version string must never cost a tunnel).
+    pub latest_version: Option<String>,
+    pub minimum_version: Option<String>,
 }
 
 /// One decoded frame. Payload slices borrow from the message.
@@ -452,6 +456,14 @@ pub fn validate_welcome(json: &Json) -> Option<Welcome> {
         None => false,
         Some(d) => d.as_bool()?,
     };
+    let release_version = |key: &str| {
+        own(json, key)
+            .and_then(Json::as_str)
+            .filter(|v| is_release_version(v))
+            .map(str::to_string)
+    };
+    let latest_version = release_version("latestVersion");
+    let minimum_version = release_version("minimumVersion");
     // Every bound above is ≤ 2^28, so the casts are exact.
     Some(Welcome {
         connector_id: connector_id.to_string(),
@@ -464,7 +476,21 @@ pub fn validate_welcome(json: &Json) -> Option<Welcome> {
         max_frames_per_sec: max_frames_per_sec as u32,
         features,
         deprecated,
+        latest_version,
+        minimum_version,
     })
+}
+
+/// `MAJOR.MINOR.PATCH`, each part 0–9999 with no leading zero, nothing else (ADR-071 §3.4).
+pub fn is_release_version(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 4
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && !(p.len() > 1 && p.starts_with('0'))
+        })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -581,6 +607,12 @@ pub fn encode_welcome(welcome: &Welcome) -> Result<Vec<u8>, EncodeError> {
     ];
     if welcome.deprecated {
         fields.push(("deprecated".to_string(), Json::Bool(true)));
+    }
+    if let Some(v) = &welcome.latest_version {
+        fields.push(("latestVersion".to_string(), str_json(v)));
+    }
+    if let Some(v) = &welcome.minimum_version {
+        fields.push(("minimumVersion".to_string(), str_json(v)));
     }
     let json = Json::Obj(fields);
     if validate_welcome(&json).is_none() {
@@ -842,6 +874,8 @@ mod tests {
             max_frames_per_sec: 10,
             features: vec!["a".into()],
             deprecated: true,
+            latest_version: Some("0.4.0".into()),
+            minimum_version: Some("0.2.0".into()),
         };
         let bytes = encode_welcome(&welcome).unwrap();
         assert_eq!(decode_frame(&bytes).unwrap(), Frame::Welcome(welcome));

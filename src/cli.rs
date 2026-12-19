@@ -33,6 +33,7 @@ USAGE
                                                       the same site and URL as `authproxy share`)
   authproxy-connector login                           Sign in with your browser (interactive use)
   authproxy-connector logout                          Forget the saved login
+  authproxy-connector update [--check] [--yes]        Update to the latest release (`update --help`)
   authproxy-connector version | help
 
 CREDENTIALS
@@ -61,7 +62,10 @@ OPTIONS
 
 EXIT CODES
   0 stopped  1 error  2 usage  3 credential or site refused  4 log in again
-  5 another connector holds the site  6 upgrade the connector
+  5 another connector holds the site  6 upgrade the connector  10 `update --check`: an update exists
+
+UPDATE NOTICE
+  An older connector says so in its log at the first connect (AUTHPROXY_NO_UPDATE_NOTICE=1: off).
 
 Docs: https://authproxy.app/docs/tunnel
 ";
