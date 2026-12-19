@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/getauthproxy/connector/compare/v0.2.0...v0.3.0) - 2026-12-19
+
+### Added
+
+- <port> through sites_share, with --allow and --reset-allow ([#12](https://github.com/getauthproxy/connector/pull/12))
+
 ### Added
 
 - `authproxy-connector <port>` takes `--allow <list>` (emails and `@domain` entries added to who
