@@ -440,13 +440,34 @@ fn allowed_url(url: &str) -> bool {
     ALLOWED_HOSTS.contains(&host)
 }
 
+/// A URL for an error message: `https://<host>/…` with the host only when it is plain DNS characters, never the raw
+/// value a server sent (ADR-040 §6.7: no server strings printed as they are).
+pub fn display_url(url: &str) -> String {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or("");
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let plain = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if plain {
+        format!("https://{host}/…")
+    } else {
+        "an unexpected address".into()
+    }
+}
+
 /// GET a release asset: HTTPS only, at most [`MAX_REDIRECTS`] redirects, each to an allowed host.
 pub fn download(url: &str, max: usize, deps: &UpdateDeps) -> Result<Vec<u8>, String> {
     let mut url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         if !allowed_url(&url) {
             return Err(format!(
-                "refusing to download from {url}: not a GitHub release URL"
+                "refusing to download from {}: not a GitHub release URL",
+                display_url(&url)
             ));
         }
         let req = HttpRequest {
@@ -458,16 +479,17 @@ pub fn download(url: &str, max: usize, deps: &UpdateDeps) -> Result<Vec<u8>, Str
             ],
             body: None,
         };
-        let res = (deps.fetch)(&req, max).map_err(|e| format!("download failed ({url}): {e}"))?;
+        let res = (deps.fetch)(&req, max)
+            .map_err(|e| format!("download failed ({}): {e}", display_url(&url)))?;
         match res.status {
             200 => return Ok(res.body),
             301 | 302 | 303 | 307 | 308 => {
                 url = header_of(&res.headers, "location")
-                    .ok_or_else(|| format!("{url} redirected without a Location"))?
+                    .ok_or_else(|| format!("{} redirected without a Location", display_url(&url)))?
                     .to_string();
             }
-            404 => return Err(format!("{url} was not found (HTTP 404)")),
-            s => return Err(format!("download failed ({url}): HTTP {s}")),
+            404 => return Err(format!("{} was not found (HTTP 404)", display_url(&url))),
+            s => return Err(format!("download failed ({}): HTTP {s}", display_url(&url))),
         }
     }
     Err("too many redirects".into())
@@ -487,6 +509,14 @@ impl Drop for TempFile {
     }
 }
 
+/// `.authproxy.update-<pid>`; on Windows `.authproxy.update-<pid>.exe`, so the smoke run can start it.
+pub fn temp_name(file_name: &str, pid: u32) -> String {
+    match file_name.strip_suffix(".exe") {
+        Some(stem) => format!(".{stem}.update-{pid}.exe"),
+        None => format!(".{file_name}.update-{pid}"),
+    }
+}
+
 /// Download, verify and swap in `plan.latest` over `plan.resolved` (ADR-071 §5.2).
 pub fn self_update(plan: &Plan, deps: &UpdateDeps) -> Result<(), String> {
     let exe = &plan.resolved;
@@ -500,10 +530,17 @@ pub fn self_update(plan: &Plan, deps: &UpdateDeps) -> Result<(), String> {
         .ok_or("the binary's file name is not UTF-8")?;
 
     // 1. Writable? The temp file sits next to the binary, so the final rename stays on one file system.
-    let tmp_path = dir.join(format!(".{file_name}.update-{}", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let tmp_path = dir.join(temp_name(file_name, std::process::id()));
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    // Private while it is written and checked: nobody else may open it for writing and change the bytes after the
+    // hash check (the rename keeps the inode). Executable only after `sync_all`, below.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let mut file = open
         .open(&tmp_path)
         .map_err(|e| format!("can't write to {} ({e})", dir.display()))?;
     let mut tmp = TempFile {
@@ -564,27 +601,55 @@ pub fn self_update(plan: &Plan, deps: &UpdateDeps) -> Result<(), String> {
     }
 
     // 5. Swap.
-    swap_into_place(&tmp_path, exe)?;
-    tmp.armed = false;
-    Ok(())
+    match swap_into_place(&tmp_path, exe, cfg!(windows)) {
+        Ok(()) => {
+            tmp.armed = false;
+            Ok(())
+        }
+        Err(SwapError { message, keep_new }) => {
+            // The old binary couldn't be put back: keep the checked new one so nothing is lost.
+            tmp.armed = !keep_new;
+            Err(message)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SwapError {
+    pub message: String,
+    /// The new binary must stay where it is (the old one is no longer at `exe`).
+    pub keep_new: bool,
 }
 
 /// Replace `exe` with `new`. Unix: one atomic rename (a running process keeps its open file). Windows: a running
 /// `.exe` can't be replaced but can be renamed: move it to `<exe>.old` first, and back if the second rename fails.
-pub fn swap_into_place(new: &Path, exe: &Path) -> Result<(), String> {
-    if cfg!(windows) {
+pub fn swap_into_place(new: &Path, exe: &Path, windows: bool) -> Result<(), SwapError> {
+    let fail = |message: String, keep_new: bool| SwapError { message, keep_new };
+    if windows {
         let old = old_path(exe);
         let _ = fs::remove_file(&old);
-        fs::rename(exe, &old).map_err(|e| format!("can't move {} aside ({e})", exe.display()))?;
+        fs::rename(exe, &old)
+            .map_err(|e| fail(format!("can't move {} aside ({e})", exe.display()), false))?;
         if let Err(e) = fs::rename(new, exe) {
-            let _ = fs::rename(&old, exe);
-            return Err(format!(
-                "can't put the new binary in place ({e}); the old one was restored"
-            ));
+            return Err(match fs::rename(&old, exe) {
+                Ok(()) => fail(
+                    format!("can't put the new binary in place ({e}); the old one was restored"),
+                    false,
+                ),
+                Err(e2) => fail(
+                    format!(
+                        "can't put the new binary in place ({e}) nor restore the old one ({e2}): the old binary is {}, the new one {}",
+                        old.display(),
+                        new.display()
+                    ),
+                    true,
+                ),
+            });
         }
         Ok(())
     } else {
-        fs::rename(new, exe).map_err(|e| format!("can't replace {} ({e})", exe.display()))
+        fs::rename(new, exe)
+            .map_err(|e| fail(format!("can't replace {} ({e})", exe.display()), false))
     }
 }
 
@@ -872,7 +937,7 @@ pub fn run(args: &[String], deps: &UpdateDeps) -> i32 {
         }
     }
 
-    let mut failed = false;
+    let mut code = 0;
     for p in todo {
         let ok = match &p.action {
             Action::SelfUpdate => match self_update(p, deps) {
@@ -896,47 +961,61 @@ pub fn run(args: &[String], deps: &UpdateDeps) -> i32 {
                     false
                 }
             },
-            Action::Run(program, args) => run_managed(p, program, args, deps),
+            Action::Run(program, args) => match run_managed(p, program, args, deps) {
+                0 => true,
+                c => {
+                    // ADR-071 §5.1: the tool's own exit code becomes the update's.
+                    if code == 0 {
+                        code = c;
+                    }
+                    false
+                }
+            },
             Action::Manual(how) => {
                 (deps.err)(&format!("{}: {how}", p.tool.bin));
                 false
             }
             Action::UpToDate | Action::Ahead => true,
         };
-        failed |= !ok;
+        if !ok && code == 0 {
+            code = 1;
+        }
         if ok && p.tool == CONNECTOR {
             (deps.err)("Restart any running authproxy-connector to use the new version.");
         }
     }
-    i32::from(failed)
+    code
 }
 
-/// Run brew / cargo, then check the version it left.
-fn run_managed(p: &Plan, program: &str, args: &[String], deps: &UpdateDeps) -> bool {
+/// Run brew / cargo, then check the version it left. 0 on success, else the tool's exit code (1 when it has none).
+fn run_managed(p: &Plan, program: &str, args: &[String], deps: &UpdateDeps) -> i32 {
     let Some(prog_path) = (deps.find_program)(program) else {
         (deps.err)(&format!(
             "error: {} was installed with {program}, which isn't on your PATH. Run: {}",
             p.tool.bin,
             command_line(program, args)
         ));
-        return false;
+        return 1;
     };
     (deps.err)(&format!("$ {}", command_line(program, args)));
     match (deps.run)(&prog_path, args) {
         Ok(0) => {}
         Ok(code) => {
             (deps.err)(&format!("error: {program} exited with {code}"));
-            return false;
+            return if code == 0 { 1 } else { code };
         }
         Err(e) => {
             (deps.err)(&format!("error: couldn't run {program}: {e}"));
-            return false;
+            return 1;
         }
     }
-    match (deps.version_of)(&p.path, &p.tool) {
+    // Through `PATH` (Homebrew's `bin/` symlink to the new keg), not the resolved path of the old keg, which brew
+    // may keep after an upgrade.
+    let check = (deps.find_program)(p.tool.bin).unwrap_or_else(|| p.path.clone());
+    match (deps.version_of)(&check, &p.tool) {
         Some(v) if v >= p.latest => {
             (deps.err)(&format!("Updated {} → {}.", p.tool.bin, fmt_version(v)));
-            true
+            0
         }
         Some(v) if p.method == Method::Homebrew => {
             (deps.err)(&format!(
@@ -945,14 +1024,14 @@ fn run_managed(p: &Plan, program: &str, args: &[String], deps: &UpdateDeps) -> b
                 fmt_version(v),
                 fmt_version(p.latest)
             ));
-            false
+            1
         }
         _ => {
             (deps.err)(&format!(
                 "{program} finished; check with `{} --version`.",
                 p.tool.bin
             ));
-            true
+            0
         }
     }
 }
@@ -1139,8 +1218,14 @@ mod tests {
         out: RefCell<Vec<String>>,
         err: RefCell<Vec<String>>,
         ran: RefCell<Vec<String>>,
+        saw_temp: std::cell::Cell<bool>,
+        exe_override: RefCell<Option<PathBuf>>,
         /// The connector found on PATH.
         connector: Option<PathBuf>,
+        /// `authproxy` found on PATH (Homebrew's `bin/` symlink), when it differs from the running binary.
+        cli_on_path: Option<PathBuf>,
+        /// brew / cargo's exit code.
+        tool_exit: i32,
         this: Tool,
         companion: Option<Tool>,
     }
@@ -1165,7 +1250,11 @@ mod tests {
                 out: RefCell::new(vec![]),
                 err: RefCell::new(vec![]),
                 ran: RefCell::new(vec![]),
+                saw_temp: std::cell::Cell::new(false),
+                exe_override: RefCell::new(None),
                 connector: None,
+                cli_on_path: None,
+                tool_exit: 0,
                 this: CLI,
                 companion: Some(CONNECTOR),
             }
@@ -1224,6 +1313,12 @@ mod tests {
         }
     }
 
+    /// Like [`run_update`], with the running binary at `exe` (not `<dir>/<bin>`).
+    fn run_update_at(w: &World, exe: &Path, args: &[&str], cli_version: &str) -> i32 {
+        *w.exe_override.borrow_mut() = Some(exe.to_path_buf());
+        run_update(w, args, cli_version, false, "")
+    }
+
     /// Run `authproxy update` in the world. Binaries are text files "<bin> <version>"; `--version` reads them.
     fn run_update(
         w: &World,
@@ -1232,7 +1327,11 @@ mod tests {
         interactive: bool,
         answer: &str,
     ) -> i32 {
-        let exe = w.dir.join(w.this.bin);
+        let exe = w
+            .exe_override
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| w.dir.join(w.this.bin));
         let get = |req: &HttpRequest| -> io::Result<HttpResponse> {
             w.requested.borrow_mut().push(req.url.clone());
             let routes = w.routes.borrow();
@@ -1249,6 +1348,17 @@ mod tests {
         };
         let fetch = |req: &HttpRequest, max: usize| -> io::Result<BytesResponse> {
             w.requested.borrow_mut().push(req.url.clone());
+            // While downloading, the temp file is private (review of cli#14: no other user may write to it).
+            #[cfg(unix)]
+            for e in fs::read_dir(&w.dir).unwrap() {
+                let e = e.unwrap();
+                if e.file_name().to_string_lossy().contains(".update-") {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = e.metadata().unwrap().permissions().mode();
+                    assert_eq!(mode & 0o077, 0, "temp file mode {mode:o}");
+                    w.saw_temp.set(true);
+                }
+            }
             let routes = w.routes.borrow();
             let (status, headers, body) =
                 routes
@@ -1270,9 +1380,11 @@ mod tests {
         let prompt = move |_: &str| Some(answer.clone());
         let env = env_of(&[("HOME", "/nonexistent-home")]);
         let connector = w.connector.clone();
+        let cli_on_path = w.cli_on_path.clone();
         let find_program = move |name: &str| -> Option<PathBuf> {
             match name {
                 "authproxy-connector" => connector.clone(),
+                "authproxy" => cli_on_path.clone(),
                 "brew" => Some(PathBuf::from("/opt/homebrew/bin/brew")),
                 _ => None,
             }
@@ -1281,7 +1393,7 @@ mod tests {
             w.ran
                 .borrow_mut()
                 .push(format!("{} {}", p.display(), args.join(" ")));
-            Ok(0)
+            Ok(w.tool_exit)
         };
         let version_of = |p: &Path, tool: &Tool| -> Option<Version> {
             version_from_output(&fs::read_to_string(p).ok()?, tool.bin)
@@ -1328,6 +1440,17 @@ mod tests {
             .borrow()
             .iter()
             .any(|l| l == "Updated authproxy 0.5.0 → 0.6.0."));
+        #[cfg(unix)]
+        assert!(w.saw_temp.get(), "the mode check ran");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(w.dir.join("authproxy"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
         // No temp file left behind.
         let left: Vec<_> = fs::read_dir(&w.dir)
             .unwrap()
@@ -1586,6 +1709,92 @@ mod tests {
             .iter()
             .any(|u| u.contains("getauthproxy/cli")));
         assert_eq!(run_update(&w, &["--no-connector"], "0.5.0", false, ""), 2);
+    }
+
+    #[test]
+    fn after_brew_the_version_is_read_through_path_not_the_old_keg() {
+        let mut w = World::new();
+        let old_keg = w
+            .dir
+            .join("Cellar")
+            .join("authproxy")
+            .join("0.5.0")
+            .join("bin");
+        fs::create_dir_all(&old_keg).unwrap();
+        let old = old_keg.join("authproxy");
+        fs::write(&old, "authproxy 0.5.0").unwrap();
+        // The running binary resolves into the old keg (Linux `current_exe`); PATH's symlink already points at 0.6.0.
+        w.cli_on_path = Some(w.exe("bin-authproxy", "authproxy 0.6.0"));
+        w.companion = None;
+        w.latest(&CLI, "0.6.0");
+        let code = run_update_at(&w, &old, &["--yes"], "0.5.0");
+        assert_eq!(code, 0, "{:?}", w.err.borrow());
+        assert!(w
+            .err
+            .borrow()
+            .iter()
+            .any(|l| l == "Updated authproxy → 0.6.0."));
+    }
+
+    #[test]
+    fn a_failing_tool_s_exit_code_is_the_update_s() {
+        let mut w = World::new();
+        let keg = w
+            .dir
+            .join("Cellar")
+            .join("authproxy")
+            .join("0.5.0")
+            .join("bin");
+        fs::create_dir_all(&keg).unwrap();
+        let exe = keg.join("authproxy");
+        fs::write(&exe, "authproxy 0.5.0").unwrap();
+        w.companion = None;
+        w.tool_exit = 7;
+        w.latest(&CLI, "0.6.0");
+        assert_eq!(run_update_at(&w, &exe, &["--yes"], "0.5.0"), 7);
+        assert!(w
+            .err
+            .borrow()
+            .iter()
+            .any(|l| l == "error: brew exited with 7"));
+    }
+
+    #[test]
+    fn display_url_shows_a_plain_host_only() {
+        assert_eq!(
+            display_url("https://release-assets.githubusercontent.com/x?sig=secret"),
+            "https://release-assets.githubusercontent.com/…"
+        );
+        assert_eq!(
+            display_url("https://evil.example\x1b[2J/x"),
+            "an unexpected address"
+        );
+        assert_eq!(display_url("javascript:alert(1)"), "an unexpected address");
+    }
+
+    #[test]
+    fn temp_names() {
+        assert_eq!(temp_name("authproxy", 42), ".authproxy.update-42");
+        assert_eq!(temp_name("authproxy.exe", 42), ".authproxy.update-42.exe");
+    }
+
+    #[test]
+    fn the_windows_swap_moves_the_old_binary_aside_and_restores_it_on_failure() {
+        let w = World::new();
+        let exe = w.exe("authproxy.exe", "old");
+        let new = w.exe(".authproxy.update-1.exe", "new");
+        swap_into_place(&new, &exe, true).unwrap();
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "new");
+        assert_eq!(fs::read_to_string(old_path(&exe)).unwrap(), "old");
+        // The new file is missing: the second rename fails, the old binary comes back.
+        let err = swap_into_place(&w.dir.join("missing.exe"), &exe, true).unwrap_err();
+        assert!(
+            err.message.contains("the old one was restored"),
+            "{}",
+            err.message
+        );
+        assert!(!err.keep_new);
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "new");
     }
 
     #[test]
