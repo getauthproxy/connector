@@ -38,11 +38,15 @@ that session too (see [Credentials](#credentials)), so `authproxy-connector run 
 12:04:40 GET /dashboard → 200 · 18 ms · 4.2 kB
 ```
 
-Or let it create the site, named after the current directory:
+Or let it create **your** site for the current directory's project (the same site and URL as
+[`authproxy share 3000`](https://authproxy.app/docs/share)), and say who else may sign in:
 
 ```bash
 authproxy-connector 3000
+authproxy-connector 3000 --allow alice@client.com,@myteam.com
 ```
+
+See [`<port>`: your site for this project](#port-your-site-for-this-project).
 
 On a server or in a container, with a **connector key** (create one in the site's Tunnel panel):
 
@@ -180,8 +184,9 @@ Rust 1.85 or newer. Not published on crates.io.
 
 ```
 authproxy-connector run [<org>/<site>] --to <url>   Connect a site's tunnel
-authproxy-connector <port>                          Tunnel http://localhost:<port> through a site
-                                                    named after this directory (created if needed)
+authproxy-connector <port>                          Tunnel http://localhost:<port> through your
+                                                    site for this directory (created if needed;
+                                                    the same site and URL as `authproxy share`)
 authproxy-connector login                           Sign in with your browser (interactive use)
 authproxy-connector logout                          Forget the saved login
 authproxy-connector version | help
@@ -196,7 +201,9 @@ authproxy-connector version | help
 | `--takeover` | | Replace a connector with another identity that holds the site (its admins get an email) |
 | `--local-insecure-tls` | | Don't verify the local target's certificate (a self-signed dev certificate). The relay connection is always verified |
 | `--quiet` | | No access log |
-| `--org <org>`, `--name <name>` | | For `<port>`: the organization (if you belong to several) and the site name |
+| `--org <org>`, `--name <name>` | | For `<port>`: the organization (if you belong to several) and the project name (default: the current directory's) |
+| `--allow <list>` | | For `<port>`: emails and `@domain` entries to **add** to who may sign in. Comma-separated, repeatable. `*` and public mail domains (`@gmail.com`, …) are refused |
+| `--reset-allow` | | For `<port>`: who may sign in becomes you plus this run's `--allow` (earlier entries are removed) |
 | `--staging` | `AUTHPROXY_ENV=staging` | AuthProxy's staging environment |
 
 Every request reaches your app with `X-Forwarded-Host` (the public host), `X-Forwarded-Proto:
@@ -216,6 +223,34 @@ per socket, when it closes: path, close code, duration and message counts, never
 reserved for AuthProxy. The connector warns once when your app sends one.
 
 **Quota notices:** when the site nears its monthly tunnel quotas, the connector prints a warning.
+
+### `<port>`: your site for this project
+
+`authproxy-connector <port>` signs in (see [Credentials](#credentials)), picks the organization (your
+only one, or `--org`), and asks AuthProxy for **your** tunnel site for this project with
+`sites_share` (`POST /api/<org>/shares`), the operation [`authproxy share`](https://authproxy.app/docs/share)
+calls. So both commands give a project the same site and the same URL. Then it runs the tunnel to
+`http://localhost:<port>`.
+
+- **Only your own site is reused:** a tunnel site you created, in that organization, for that
+  project name. If a teammate's site (or any other site) already has the project's name, you get
+  your own site with a short suffix fixed for your account (`my-app-k3x9`), and the connector says
+  so. Their site is never touched. *Changed in 0.3.0:* 0.2.0 reused any site of the organization
+  whose slug or name matched, a teammate's included.
+- **Who may sign in:** by default only you (the email of your AuthProxy account). `--allow` adds
+  people and domains; a later run never removes them. `--reset-allow` replaces the list with you
+  plus that run's `--allow`. `*`, `@*` and public mail domains as domains (`@gmail.com`,
+  `@outlook.com`, …) are refused before anything is sent; a named address there
+  (`alice@gmail.com`) is fine. AuthProxy checks the same rules again and refuses a site whose access
+  it can't edit this way (`policy_not_editable_here`: change it in the dashboard).
+- A site you had turned off is turned back on.
+- Your role needs `sites:create` in the organization (owner, admin or member).
+- **Older AuthProxy:** against a dashboard without `sites_share` (HTTP 404), the connector uses the
+  0.2.0 calls (`sites_list` + `sites_create`, with 0.2.0's reuse rule); `--allow` and
+  `--reset-allow` are then refused rather than ignored. Both paths are kept until at least
+  2027-06-30.
+- With a connector key, `<port>` connects the key's site and creates nothing; `--allow` needs a
+  sign-in.
 
 ### Credentials
 

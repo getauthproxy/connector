@@ -14,7 +14,8 @@
 //! | [`tunnel`] | one relay connection: the session thread and the stream workers |
 //! | [`http1`] | the local leg: HTTP/1.1 to the `--to` target |
 //! | [`supervisor`] | reconnects, back-off, close codes |
-//! | [`api`] | credentials, connect tickets, the `<port>` shortcut |
+//! | [`api`] | credentials, connect tickets, the 0.2.0 `<port>` calls |
+//! | [`share`] | `<port>`'s site through `sites_share` (ADR-063), `--allow` |
 //! | [`cli_store`] | shared sign-in: the `authproxy` CLI's session, read-only |
 //! | [`cli`] | the command line |
 
@@ -31,6 +32,7 @@ pub mod net;
 pub mod oauth;
 pub mod protocol;
 pub mod session;
+pub mod share;
 pub mod store;
 pub mod supervisor;
 pub mod tls;
