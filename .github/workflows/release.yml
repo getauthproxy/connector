@@ -61,7 +61,7 @@ jobs:
   build:
     needs: release
     if: needs.release.outputs.released == 'true' && needs.release.outputs.tag != ''
-    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@8051d398a2ded75648eb525265fedcbab42c4b3c # v1.1.0
+    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@9e7f5cee5aa7643bcf864effdc9758c3b6166de2 # main after #6 (v1.2.0 pending)
     with:
       bin: authproxy-connector
       ref: ${{ needs.release.outputs.tag }}
@@ -70,7 +70,7 @@ jobs:
 
   publish:
     needs: [release, build]
-    uses: getauthproxy/.github/.github/workflows/rust-release-publish.yml@8051d398a2ded75648eb525265fedcbab42c4b3c # v1.1.0
+    uses: getauthproxy/.github/.github/workflows/rust-release-publish.yml@9e7f5cee5aa7643bcf864effdc9758c3b6166de2 # main after #6 (v1.2.0 pending)
     with:
       tag: ${{ needs.release.outputs.tag }}
     permissions:

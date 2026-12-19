@@ -20,6 +20,32 @@ pub struct HttpRequest {
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
+    /// Response headers, names as received (look them up with [`HttpResponse::header`]).
+    pub headers: Vec<(String, String)>,
+}
+
+impl HttpResponse {
+    /// A response with no headers (tests, fixtures).
+    pub fn new(status: u16, body: impl Into<String>) -> HttpResponse {
+        HttpResponse {
+            status,
+            body: body.into(),
+            headers: Vec::new(),
+        }
+    }
+
+    /// The first header with this name, compared case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        header_of(&self.headers, name)
+    }
+}
+
+/// The first header with this name in a list, compared case-insensitively.
+pub fn header_of<'h>(headers: &'h [(String, String)], name: &str) -> Option<&'h str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
 }
 
 /// A network transport: send a request, get status + raw body text. The lifetime

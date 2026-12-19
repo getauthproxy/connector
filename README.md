@@ -180,6 +180,31 @@ cargo install --locked --git https://github.com/getauthproxy/connector
 
 Rust 1.85 or newer. Not published on crates.io.
 
+### Updating
+
+```bash
+authproxy-connector update      # asks first; --yes to skip the question, --check to only look
+```
+
+It updates the connector the way it was installed:
+
+| Installed with | `authproxy-connector update` |
+|---|---|
+| Homebrew | runs `brew upgrade getauthproxy/tap/authproxy-connector` (prints it first) |
+| `cargo install` | runs `cargo install --locked --force --git … --tag vX.Y.Z authproxy-connector` |
+| The installer script, a release binary | downloads the new release binary from GitHub, checks it against the release's `SHA256SUMS`, checks that it runs, then replaces the old one in place |
+| The container image | changes nothing: `docker pull ghcr.io/getauthproxy/connector:<version>` and recreate the container |
+| A package manager, a directory you can't write | changes nothing and tells you what to run |
+
+A running connector keeps the old version until you restart it. `authproxy update` (the CLI) updates the
+connector on your `PATH` too, including connectors older than this command.
+
+**Update notice.** When it connects, the relay tells the connector the latest and the oldest supported release.
+At the first connect of a run, an older connector logs "A newer authproxy-connector is available" (at most once
+a day, hidden by `--quiet`); one below the supported minimum logs a warning at every start. It logs this even
+when the output isn't a terminal (Docker, systemd), since the log is where you'll see it.
+`AUTHPROXY_NO_UPDATE_NOTICE=1` turns it off. The connector contacts GitHub only when you run `update`.
+
 ## Usage
 
 ```
@@ -289,6 +314,7 @@ takes over at once; a different one is refused unless you pass `--takeover`.
 | 4 | Log in again (`authproxy-connector login`) |
 | 5 | Another connector holds the site (`--takeover`), or a newer one replaced this one |
 | 6 | This version is no longer supported: upgrade |
+| 10 | `authproxy-connector update --check` found an update |
 
 Everything else is retried: network loss, relay restarts (reconnect at once), and rate limits
 (back-off from 0.5 s to 30 s, with jitter).

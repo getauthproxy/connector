@@ -314,6 +314,7 @@ mod tests {
         HttpResponse {
             status,
             body: body.to_string(),
+            headers: Vec::new(),
         }
     }
 

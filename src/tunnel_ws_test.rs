@@ -275,6 +275,8 @@ fn welcome(max_frames_per_sec: u32) -> Vec<u8> {
         max_frames_per_sec,
         features: vec!["ws".into()],
         deprecated: false,
+        latest_version: None,
+        minimum_version: None,
     })
     .unwrap()
 }

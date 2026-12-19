@@ -347,6 +347,7 @@ mod tests {
             Ok(HttpResponse {
                 status: 200,
                 body: r#"{"ticket":"apt1.eyJzaXRlIjoiYWJjIn0.sig","expiresAt":"x","connectUrl":"wss://tunnel.authproxy.app/v1/connect"}"#.into(),
+                headers: Vec::new(),
             })
         };
         let http = Http {
@@ -375,6 +376,7 @@ mod tests {
                 Ok(HttpResponse {
                     status,
                     body: r#"{"message":"x\u001b[31m"}"#.into(),
+                    headers: Vec::new(),
                 })
             };
             let http = Http {
@@ -397,6 +399,7 @@ mod tests {
                 Ok(HttpResponse {
                     status,
                     body: "{}".into(),
+                    headers: Vec::new(),
                 })
             };
             let http = Http {
@@ -428,6 +431,7 @@ mod tests {
                 HttpResponse {
                     status: 200,
                     body: r#"{"sites":[{"slug":"other","name":"Other"}]}"#.into(),
+                    headers: Vec::new(),
                 }
             } else {
                 assert!(r
@@ -438,6 +442,7 @@ mod tests {
                 HttpResponse {
                     status: 201,
                     body: r#"{"success":true,"site":{"slug":"my-app"}}"#.into(),
+                    headers: Vec::new(),
                 }
             })
         };

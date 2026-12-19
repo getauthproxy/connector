@@ -15,6 +15,8 @@ COPY --chmod=0444 LICENSE NOTICE /licenses/
 
 # Unprivileged ("nonroot" in distroless terms). The connector writes nothing it needs: the resume
 # hint store is best effort, and a key names its own site.
+# ADR-071: `authproxy-connector update` and the update notice know they run in this image (pull a new image instead).
+ENV AUTHPROXY_INSTALL_METHOD=container
 USER 65532:65532
 
 ENTRYPOINT ["/authproxy-connector"]

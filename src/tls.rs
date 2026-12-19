@@ -25,6 +25,44 @@ fn ioerr(msg: impl Into<String>) -> io::Error {
 
 /// The real transport passed into `Http`.
 pub fn transport(req: &HttpRequest) -> io::Result<HttpResponse> {
+    let bytes = roundtrip(req, usize::MAX)?;
+    let raw = parse_raw(&bytes)?;
+    Ok(HttpResponse {
+        status: raw.status,
+        body: String::from_utf8_lossy(&raw.body).into_owned(),
+        headers: raw.headers,
+    })
+}
+
+/// A response with its body as bytes (`authproxy update` downloads binaries).
+#[derive(Debug, Clone)]
+pub struct BytesResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// One request, the body kept as bytes, at most `max_body` bytes of it (a longer answer is an error, never a
+/// silently cut file). Redirects are not followed: the caller reads `Location` and decides.
+pub fn fetch_bytes(req: &HttpRequest, max_body: usize) -> io::Result<BytesResponse> {
+    // Headers fit in far less than 64 KiB; the cap bounds what a hostile or broken server can make us buffer.
+    let bytes = roundtrip(req, max_body.saturating_add(64 * 1024))?;
+    let raw = parse_raw(&bytes)?;
+    if raw.truncated {
+        return Err(ioerr("truncated response body"));
+    }
+    if raw.body.len() > max_body {
+        return Err(ioerr(format!("response larger than {max_body} bytes")));
+    }
+    Ok(BytesResponse {
+        status: raw.status,
+        headers: raw.headers,
+        body: raw.body,
+    })
+}
+
+/// Send `req` and read the raw answer, at most `max` bytes (more is an error).
+fn roundtrip(req: &HttpRequest, max: usize) -> io::Result<Vec<u8>> {
     let (host, port) =
         urlenc::host_port_of(&req.url).ok_or_else(|| ioerr("invalid request URL"))?;
     let is_https = req.url.to_ascii_lowercase().starts_with("https://");
@@ -54,12 +92,22 @@ pub fn transport(req: &HttpRequest) -> io::Result<HttpResponse> {
         raw.extend_from_slice(body.as_bytes());
     }
 
-    let bytes = if is_https {
-        https_roundtrip(&host, port, &raw)?
+    if is_https {
+        https_roundtrip(&host, port, &raw, max)
     } else {
-        http_roundtrip(&host, port, &raw)?
-    };
-    parse_response(&bytes)
+        http_roundtrip(&host, port, &raw, max)
+    }
+}
+
+/// Read to EOF, refusing more than `max` bytes.
+fn read_bounded(r: &mut dyn Read, max: usize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    r.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max {
+        return Err(ioerr(format!("response larger than {max} bytes")));
+    }
+    Ok(buf)
 }
 
 fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
@@ -73,13 +121,11 @@ fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
     Ok(sock)
 }
 
-fn http_roundtrip(host: &str, port: u16, raw: &[u8]) -> io::Result<Vec<u8>> {
+fn http_roundtrip(host: &str, port: u16, raw: &[u8], max: usize) -> io::Result<Vec<u8>> {
     let mut sock = connect(host, port)?;
     sock.write_all(raw)?;
     sock.flush()?;
-    let mut buf = Vec::new();
-    sock.read_to_end(&mut buf)?;
-    Ok(buf)
+    read_bounded(&mut sock, max)
 }
 
 fn ensure_crypto_provider() {
@@ -90,7 +136,7 @@ fn ensure_crypto_provider() {
     });
 }
 
-fn https_roundtrip(host: &str, port: u16, raw: &[u8]) -> io::Result<Vec<u8>> {
+fn https_roundtrip(host: &str, port: u16, raw: &[u8], max: usize) -> io::Result<Vec<u8>> {
     ensure_crypto_provider();
 
     let mut root_store = rustls::RootCertStore::empty();
@@ -111,7 +157,12 @@ fn https_roundtrip(host: &str, port: u16, raw: &[u8]) -> io::Result<Vec<u8>> {
     tls.flush()?;
 
     let mut buf = Vec::new();
-    match tls.read_to_end(&mut buf) {
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    let read = (&mut tls).take(limit).read_to_end(&mut buf);
+    if buf.len() > max {
+        return Err(ioerr(format!("response larger than {max} bytes")));
+    }
+    match read {
         Ok(_) => Ok(buf),
         // Many servers close the TCP connection without sending TLS close_notify;
         // that surfaces as UnexpectedEof. If we already read a full response, the
@@ -121,8 +172,16 @@ fn https_roundtrip(host: &str, port: u16, raw: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Parse a raw HTTP/1.1 response into status + decoded body text.
-fn parse_response(bytes: &[u8]) -> io::Result<HttpResponse> {
+struct RawResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// Fewer body bytes than `Content-Length` said (the text transport tolerates it; downloads don't).
+    truncated: bool,
+}
+
+/// Parse a raw HTTP/1.1 response into status, headers and the decoded body bytes.
+fn parse_raw(bytes: &[u8]) -> io::Result<RawResponse> {
     let split = find_subslice(bytes, b"\r\n\r\n")
         .ok_or_else(|| ioerr("malformed HTTP response (no header terminator)"))?;
     let head = &bytes[..split];
@@ -135,8 +194,10 @@ fn parse_response(bytes: &[u8]) -> io::Result<HttpResponse> {
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if key == "content-length" {
@@ -147,17 +208,21 @@ fn parse_response(bytes: &[u8]) -> io::Result<HttpResponse> {
         }
     }
 
-    let body_bytes: Vec<u8> = if chunked {
+    let mut truncated = false;
+    let body: Vec<u8> = if chunked {
         dechunk(body_raw)?
     } else if let Some(len) = content_length {
+        truncated = body_raw.len() < len;
         body_raw.iter().take(len).copied().collect()
     } else {
         body_raw.to_vec()
     };
 
-    Ok(HttpResponse {
+    Ok(RawResponse {
         status,
-        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+        headers,
+        body,
+        truncated,
     })
 }
 
@@ -206,10 +271,38 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
 
+    fn to_text(raw: RawResponse) -> HttpResponse {
+        HttpResponse {
+            status: raw.status,
+            body: String::from_utf8_lossy(&raw.body).into_owned(),
+            headers: raw.headers,
+        }
+    }
+
+    #[test]
+    fn parses_headers_and_flags_a_short_body() {
+        let raw = b"HTTP/1.1 302 Found\r\nLocation: https://example.com/x\r\nX-AuthProxy-CLI-Latest: 0.6.0\r\nContent-Length: 5\r\n\r\nab";
+        let r = parse_raw(raw).unwrap();
+        assert_eq!(r.status, 302);
+        assert!(r.truncated);
+        let t = to_text(r);
+        assert_eq!(t.header("location"), Some("https://example.com/x"));
+        assert_eq!(t.header("x-authproxy-cli-latest"), Some("0.6.0"));
+        assert_eq!(t.body, "ab");
+    }
+
+    #[test]
+    fn read_bounded_refuses_more_than_max() {
+        let mut r: &[u8] = b"0123456789";
+        assert!(read_bounded(&mut r, 9).is_err());
+        let mut r: &[u8] = b"0123456789";
+        assert_eq!(read_bounded(&mut r, 10).unwrap().len(), 10);
+    }
+
     #[test]
     fn parses_content_length_response() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"ok\":true}\r\n";
-        let res = parse_response(raw).unwrap();
+        let res = to_text(parse_raw(raw).unwrap());
         assert_eq!(res.status, 200);
         // Only the declared 13 bytes are taken (the trailing CRLF is excess).
         assert_eq!(res.body, "{\"ok\":true}\r\n");
@@ -218,7 +311,7 @@ mod tests {
     #[test]
     fn parses_chunked_response() {
         let raw = b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        let res = parse_response(raw).unwrap();
+        let res = to_text(parse_raw(raw).unwrap());
         assert_eq!(res.status, 201);
         assert_eq!(res.body, "hello world");
     }
@@ -251,7 +344,7 @@ mod tests {
     fn parses_connection_close_body() {
         let raw =
             b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{\"error\":\"nope\"}";
-        let res = parse_response(raw).unwrap();
+        let res = to_text(parse_raw(raw).unwrap());
         assert_eq!(res.status, 403);
         assert_eq!(res.body, "{\"error\":\"nope\"}");
     }

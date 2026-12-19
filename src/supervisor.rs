@@ -11,6 +11,7 @@ use crate::config::{self, EnvConfig};
 use crate::error::AppError;
 use crate::httpcore::Http;
 use crate::log;
+use crate::notice;
 use crate::protocol::{self, close_action, sanitize_terminal_text, CloseAction, SUBPROTOCOL};
 use crate::session;
 use crate::store;
@@ -314,98 +315,100 @@ impl Supervisor<'_> {
                 headers.push(("X-AuthProxy-Tunnel-Takeover".into(), "1".into()));
             }
 
-            let next = match ws::connect(
-                &self.env.tunnel_url,
-                &headers,
-                SUBPROTOCOL,
-                CONNECT_TIMEOUT,
-            ) {
-                Err(HandshakeError::Refused {
-                    status,
-                    body,
-                    retry_after,
-                }) => {
-                    let n = after_refusal(status, &body, retry_after, ticket_mode, reminted);
-                    reminted = n == Next::Remint;
-                    if let Next::Backoff(_) = n {
-                        log::warn(&format!("The relay answered HTTP {status}."));
+            let next =
+                match ws::connect(&self.env.tunnel_url, &headers, SUBPROTOCOL, CONNECT_TIMEOUT) {
+                    Err(HandshakeError::Refused {
+                        status,
+                        body,
+                        retry_after,
+                    }) => {
+                        let n = after_refusal(status, &body, retry_after, ticket_mode, reminted);
+                        reminted = n == Next::Remint;
+                        if let Next::Backoff(_) = n {
+                            log::warn(&format!("The relay answered HTTP {status}."));
+                        }
+                        n
                     }
-                    n
-                }
-                Err(e) => {
-                    log::warn(&format!("Can't reach the AuthProxy relay: {e}"));
-                    Next::Backoff(None)
-                }
-                Ok(conn) => {
-                    reminted = false;
-                    let target = self.cfg.target.origin();
-                    let mut welcomed_at: Option<Instant> = None;
-                    let is_first = first;
-                    let mut on_welcome = |w: &protocol::Welcome| {
-                        welcomed_at = Some(Instant::now());
-                        if is_first {
-                            log::info(&format!("✓ {} → {}", w.site_url, target));
-                            log::info("  Press Ctrl-C to stop.");
-                        } else {
-                            log::info(&format!("✓ reconnected: {} → {}", w.site_url, target));
-                        }
-                        if w.deprecated {
-                            log::warn("This connector version is deprecated. Upgrade authproxy-connector soon.");
-                        }
-                        if let Some(site) = &site_id {
-                            if store::is_connector_id(&w.connector_id) {
-                                resume_mem = Some((site.clone(), w.connector_id.clone()));
-                                let _ = store::save_resume(&self.env.name, site, &w.connector_id);
+                    Err(e) => {
+                        log::warn(&format!("Can't reach the AuthProxy relay: {e}"));
+                        Next::Backoff(None)
+                    }
+                    Ok(conn) => {
+                        reminted = false;
+                        let target = self.cfg.target.origin();
+                        let mut welcomed_at: Option<Instant> = None;
+                        let is_first = first;
+                        let mut on_welcome = |w: &protocol::Welcome| {
+                            welcomed_at = Some(Instant::now());
+                            if is_first {
+                                log::info(&format!("✓ {} → {}", w.site_url, target));
+                                log::info("  Press Ctrl-C to stop.");
+                            } else {
+                                log::info(&format!("✓ reconnected: {} → {}", w.site_url, target));
                             }
+                            // ADR-071: the relay's release versions (or, from an older relay, the generic line).
+                            notice::on_welcome(
+                                w,
+                                is_first,
+                                i64::try_from(crate::clock_now_ms() / 1000).unwrap_or(0),
+                                &store::config_dir(),
+                                &|k: &str| std::env::var(k).ok(),
+                            );
+                            if let Some(site) = &site_id {
+                                if store::is_connector_id(&w.connector_id) {
+                                    resume_mem = Some((site.clone(), w.connector_id.clone()));
+                                    let _ =
+                                        store::save_resume(&self.env.name, site, &w.connector_id);
+                                }
+                            }
+                        };
+                        let s = tunnel::run(conn, &self.cfg, &self.ctl, &mut on_welcome);
+                        if s.welcome.is_some() {
+                            first = false;
                         }
-                    };
-                    let s = tunnel::run(conn, &self.cfg, &self.ctl, &mut on_welcome);
-                    if s.welcome.is_some() {
-                        first = false;
-                    }
-                    if welcomed_at.is_some_and(|t| t.elapsed() >= HEALTHY_AFTER) {
-                        backoff.reset();
-                        protocol_errors = 0;
-                        abuse_closes = 0;
-                    }
-                    match s.outcome {
-                        Outcome::Shutdown => {
-                            log::info("Tunnel closed.");
-                            return exit::OK;
+                        if welcomed_at.is_some_and(|t| t.elapsed() >= HEALTHY_AFTER) {
+                            backoff.reset();
+                            protocol_errors = 0;
+                            abuse_closes = 0;
                         }
-                        Outcome::Lost(why) => {
-                            if self.ctl.stopping() {
+                        match s.outcome {
+                            Outcome::Shutdown => {
+                                log::info("Tunnel closed.");
                                 return exit::OK;
                             }
-                            log::warn(&format!("Lost the relay connection ({why})."));
-                            Next::Backoff(None)
-                        }
-                        Outcome::Closed {
-                            code,
-                            reason,
-                            by_peer,
-                        } => {
-                            let n = after_close(
-                                code,
-                                by_peer,
-                                &mut protocol_errors,
-                                &mut abuse_closes,
-                                self.ctl.stopping(),
-                            );
-                            match &n {
-                                Next::Now => log::info(&format!(
-                                    "↻ The relay is restarting ({code}); reconnecting now."
-                                )),
-                                Next::Backoff(_) => {
-                                    log::warn(&close_message(code, &reason, by_peer))
+                            Outcome::Lost(why) => {
+                                if self.ctl.stopping() {
+                                    return exit::OK;
                                 }
-                                _ => {}
+                                log::warn(&format!("Lost the relay connection ({why})."));
+                                Next::Backoff(None)
                             }
-                            n
+                            Outcome::Closed {
+                                code,
+                                reason,
+                                by_peer,
+                            } => {
+                                let n = after_close(
+                                    code,
+                                    by_peer,
+                                    &mut protocol_errors,
+                                    &mut abuse_closes,
+                                    self.ctl.stopping(),
+                                );
+                                match &n {
+                                    Next::Now => log::info(&format!(
+                                        "↻ The relay is restarting ({code}); reconnecting now."
+                                    )),
+                                    Next::Backoff(_) => {
+                                        log::warn(&close_message(code, &reason, by_peer))
+                                    }
+                                    _ => {}
+                                }
+                                n
+                            }
                         }
                     }
-                }
-            };
+                };
 
             match next {
                 Next::Now => {
