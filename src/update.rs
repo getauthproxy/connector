@@ -825,6 +825,16 @@ pub fn run(args: &[String], deps: &UpdateDeps) -> i32 {
         } else {
             for p in &plans {
                 (deps.out)(&p.describe());
+                if p.action == Action::SelfUpdate {
+                    // ADR-071 Q4: `update` checks SHA-256 only; this is how to check the build provenance yourself.
+                    (deps.out)(&format!(
+                        "  To check the release's provenance yourself: gh attestation verify {} --repo {}",
+                        deps.target
+                            .map(|t| asset_name(&p.tool, t))
+                            .unwrap_or_else(|| p.tool.bin.to_string()),
+                        p.tool.repo
+                    ));
+                }
             }
         }
         return if plans.iter().any(Plan::needs_update) {
@@ -1397,6 +1407,10 @@ mod tests {
         w.latest(&CLI, "0.6.0");
         assert_eq!(run_update(&w, &["--check"], "0.5.0", false, ""), 10);
         assert!(w.out.borrow()[0].starts_with("authproxy 0.5.0 → 0.6.0 (self-update in "));
+        assert_eq!(
+            w.out.borrow()[1],
+            "  To check the release's provenance yourself: gh attestation verify authproxy-x86_64-unknown-linux-musl --repo getauthproxy/cli"
+        );
         assert_eq!(w.requested.borrow().len(), 1, "only the latest lookup");
         let w = World::new();
         w.exe("authproxy", "authproxy 0.6.0");
