@@ -13,6 +13,7 @@ use crate::log;
 use crate::oauth::{self, PollHooks};
 use crate::protocol::sanitize_terminal_text;
 use crate::session;
+use crate::share;
 use crate::store::{self, Credentials};
 use crate::supervisor::{exit, Credential, Supervisor};
 use crate::tunnel::{Control, HostMode, RunConfig};
@@ -27,8 +28,9 @@ authproxy-connector: serve a local app behind AuthProxy over an outbound tunnel.
 
 USAGE
   authproxy-connector run [<org>/<site>] --to <url>   Connect a site's tunnel
-  authproxy-connector <port>                          Tunnel http://localhost:<port> through a site
-                                                      named after this directory (created if needed)
+  authproxy-connector <port>                          Tunnel http://localhost:<port> through your
+                                                      site for this directory (created if needed;
+                                                      the same site and URL as `authproxy share`)
   authproxy-connector login                           Sign in with your browser (interactive use)
   authproxy-connector logout                          Forget the saved login
   authproxy-connector version | help
@@ -51,7 +53,10 @@ OPTIONS
   --local-insecure-tls    Don't verify the local target's certificate (local leg only)
   --quiet                 No access log
   --org <org>             The organization for `<port>` (when you belong to several)
-  --name <name>           The site name for `<port>` (default: this directory's name)
+  --name <name>           The project name for `<port>` (default: this directory's name)
+  --allow <list>          For `<port>`: emails and @domains to ADD to who may sign in
+                          (comma-separated, repeatable; `*` and public mail domains refused)
+  --reset-allow           For `<port>`: who may sign in becomes you + this run's --allow
   --staging               Use AuthProxy's staging environment (env AUTHPROXY_ENV=staging)
 
 EXIT CODES
@@ -75,6 +80,9 @@ pub struct Opts {
     pub staging: bool,
     pub org: Option<String>,
     pub name: Option<String>,
+    /// `--allow` values as given (each comma-separated); checked by [`share::parse_allow`].
+    pub allow: Vec<String>,
+    pub reset_allow: bool,
     pub verbose: bool,
 }
 
@@ -106,6 +114,15 @@ pub fn parse(argv: &[String]) -> Result<Opts, AppError> {
             "--key-file" => o.key_file = Some(take(&mut i)?),
             "--org" => o.org = Some(take(&mut i)?),
             "--name" => o.name = Some(take(&mut i)?),
+            "--allow" => o.allow.push(take(&mut i)?),
+            "--reset-allow" => {
+                if inline.is_some() {
+                    return Err(AppError::Usage(
+                        "--reset-allow takes no value (leave it out to keep the list).".into(),
+                    ));
+                }
+                o.reset_allow = true
+            }
             "--takeover" => o.takeover = true,
             "--local-insecure-tls" => o.local_insecure_tls = true,
             "--quiet" | "-q" => o.quiet = true,
@@ -144,7 +161,7 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
             match e {
                 AppError::Usage(_) => exit::USAGE,
                 AppError::Relogin(_) => exit::RELOGIN,
-                AppError::OAuth { .. } => exit::REFUSED,
+                AppError::OAuth { .. } | AppError::Refused(_) => exit::REFUSED,
                 AppError::Generic(_) | AppError::Transient(_) => exit::ERROR,
             }
         }
@@ -160,6 +177,12 @@ fn dispatch(argv: &[String], deps: &Deps) -> Result<i32, AppError> {
         verbose: o.verbose,
     };
     let cmd = o.positional.first().map(String::as_str);
+    let is_port = cmd.is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    if (!o.allow.is_empty() || o.reset_allow) && !is_port {
+        return Err(AppError::Usage(
+            "--allow and --reset-allow go with `authproxy-connector <port>`.".into(),
+        ));
+    }
     match cmd {
         None if has_key(&o).unwrap_or(false) => cmd_run(&o, None, &env, &http, deps),
         None | Some("help") => {
@@ -304,8 +327,22 @@ fn supervise(
     .run()
 }
 
-/// `authproxy-connector 3000`: the site named after this directory, created as a tunnel site if
-/// it doesn't exist, then `run` to http://localhost:3000.
+/// The project name for `<port>`: `--name`, else the current directory's name, trimmed; an empty
+/// or whitespace-only one becomes `local-app` (as the CLI).
+fn project_name(flag: Option<&str>, cwd: Option<&std::path::Path>) -> String {
+    flag.map(str::to_string)
+        .or_else(|| {
+            cwd.and_then(|d| d.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "local-app".into())
+}
+
+/// `authproxy-connector 3000`: the caller's site for this directory's project through
+/// `sites_share` (ADR-063; created if needed, never a teammate's), with `--allow` applied, then
+/// `run` to http://localhost:3000. Against a dashboard without `sites_share`, the 0.2.0 calls.
 fn cmd_port(
     o: &Opts,
     port: &str,
@@ -315,7 +352,14 @@ fn cmd_port(
 ) -> Result<i32, AppError> {
     let target = Target::parse(port).map_err(AppError::Usage)?;
     let cfg = Arc::new(run_config(o, Some(target.clone()))?);
+    // Checked before any sign-in or call, with the server's rules (it checks again).
+    let allow = share::parse_allow(&o.allow)?;
     if has_key(o)? {
+        if !allow.is_empty() || o.reset_allow {
+            return Err(AppError::Usage(
+                "--allow and --reset-allow need a sign-in, not a connector key (a key only connects its site). Set who gets in from the dashboard, or unset the key.".into(),
+            ));
+        }
         let key_env = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
         let key = api::load_key(o.key_file.as_deref(), key_env)?.unwrap_or_default();
         return Ok(supervise(
@@ -351,29 +395,23 @@ fn cmd_port(
             }
         }
     };
-    let name = match &o.name {
-        Some(n) => n.clone(),
-        None => std::env::current_dir()
-            .ok()
-            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "local-app".into()),
-    };
-    let (slug, created) =
-        api::ensure_tunnel_site(http, env, &bearer, &org, &name, &target.origin())?;
-    if created {
-        log::info(&format!(
-            "Created the tunnel site {}/{}.",
-            sanitize_terminal_text(&org),
-            sanitize_terminal_text(&slug)
-        ));
-    } else {
-        log::info(&format!(
-            "Using the site {}/{}.",
-            sanitize_terminal_text(&org),
-            sanitize_terminal_text(&slug)
-        ));
+    let name = project_name(o.name.as_deref(), std::env::current_dir().ok().as_deref());
+    let site = share::port_site(
+        http,
+        env,
+        &bearer,
+        &share::ShareRequest {
+            org: &org,
+            name: &name,
+            local_hint: &target.origin(),
+            allow: &allow,
+            reset_allow: o.reset_allow,
+        },
+    )?;
+    for line in share::summary(&org, &name, &site) {
+        log::info(&line);
     }
+    let slug = site.slug().to_string();
     Ok(supervise(
         env,
         Credential::Ticket { org, site: slug },
@@ -494,6 +532,72 @@ mod tests {
         }
         assert!(parse(&args("--bogus")).is_err());
         assert!(parse(&args("run --to")).is_err());
+    }
+
+    #[test]
+    fn parses_allow_flags() {
+        let o = parse(&args(
+            "3000 --allow a@x.com,@y.com --allow=b@z.io --reset-allow",
+        ))
+        .unwrap();
+        assert_eq!(o.positional, vec!["3000"]);
+        assert_eq!(o.allow, vec!["a@x.com,@y.com", "b@z.io"]);
+        assert!(o.reset_allow);
+        assert!(parse(&args("3000 --allow")).is_err());
+        for a in ["3000 --reset-allow=false", "3000 --reset-allow=true"] {
+            assert!(matches!(parse(&args(a)), Err(AppError::Usage(m)) if m.contains("no value")));
+        }
+    }
+
+    #[test]
+    fn project_names() {
+        let cwd = std::path::Path::new("/home/sam/My App");
+        assert_eq!(project_name(None, Some(cwd)), "My App");
+        assert_eq!(project_name(Some("  demo  "), Some(cwd)), "demo");
+        assert_eq!(project_name(Some("   "), Some(cwd)), "local-app");
+        assert_eq!(
+            project_name(None, Some(std::path::Path::new("/"))),
+            "local-app"
+        );
+        assert_eq!(project_name(None, None), "local-app");
+        let long = "x".repeat(150);
+        assert_eq!(
+            project_name(Some(&long), None),
+            long,
+            "sent as is, as the CLI"
+        );
+    }
+
+    #[test]
+    fn allow_only_with_a_port() {
+        let deps_transport =
+            |_: &crate::httpcore::HttpRequest| -> std::io::Result<crate::httpcore::HttpResponse> {
+                panic!("no call expected")
+            };
+        let deps = Deps {
+            transport: &deps_transport,
+            sleep: &|_| {},
+            now_ms: &|| 0,
+            ctl: Control::new(),
+        };
+        for a in [
+            "run acme/x --to http://h --allow a@b.com",
+            "login --reset-allow",
+        ] {
+            assert!(
+                matches!(dispatch(&args(a), &deps), Err(AppError::Usage(m)) if m.contains("<port>"))
+            );
+        }
+        // Refused locally, before any sign-in or call (the transport panics). Coded refusals exit 1,
+        // like the server's and the CLI's; flag misuse stays a usage error (2).
+        assert!(
+            matches!(dispatch(&args("3000 --allow @gmail.com"), &deps), Err(AppError::Generic(m)) if m.contains("public mail"))
+        );
+        assert_eq!(run(&args("3000 --allow @gmail.com"), &deps), exit::ERROR);
+        assert_eq!(run(&args("3000 --allow *"), &deps), exit::ERROR);
+        assert_eq!(run(&args("3000 --allow nodot"), &deps), exit::ERROR);
+        assert_eq!(run(&args("login --allow a@b.com"), &deps), exit::USAGE);
+        assert_eq!(run(&args("3000 --reset-allow=false"), &deps), exit::USAGE);
     }
 
     #[test]

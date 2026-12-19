@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `authproxy-connector <port>` takes `--allow <list>` (emails and `@domain` entries added to who
+  may sign in; comma-separated, repeatable) and `--reset-allow` (the list becomes you plus this
+  run's `--allow`), with the same meaning as `authproxy share`. `*` and public mail domains are
+  refused, as AuthProxy does.
+
+### Changed
+
+- `authproxy-connector <port>` gets its site from `sites_share` (`POST /api/<org>/shares`,
+  ADR-063) instead of `sites_list` + `sites_create`: the same site and URL as `authproxy share`,
+  and only a tunnel site **you** created is reused. A teammate's site with the same slug or name is
+  no longer picked up; you get your own (`<slug>-<suffix>`), with a one-line notice. Against a
+  dashboard without `sites_share` (404) the 0.2.0 calls are used; both paths are kept until at
+  least 2027-06-30.
+- `authproxy-connector <port>` now writes to a site it reuses, as `authproxy share` does (0.2.0
+  never did): it turns a disabled site back on, including one an admin turned off, and puts you
+  back on the site's own allow list if you were removed from it. The connector says so when it
+  happens.
+- `<port>` exits 3 (not 1) when AuthProxy refuses the request (HTTP 403: your role or your
+  sign-in's scope).
+
 ## [0.2.0](https://github.com/getauthproxy/connector/compare/v0.1.1...v0.2.0) - 2026-12-18
 
 ### Added
