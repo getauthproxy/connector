@@ -115,7 +115,14 @@ pub fn parse(argv: &[String]) -> Result<Opts, AppError> {
             "--org" => o.org = Some(take(&mut i)?),
             "--name" => o.name = Some(take(&mut i)?),
             "--allow" => o.allow.push(take(&mut i)?),
-            "--reset-allow" => o.reset_allow = true,
+            "--reset-allow" => {
+                if inline.is_some() {
+                    return Err(AppError::Usage(
+                        "--reset-allow takes no value (leave it out to keep the list).".into(),
+                    ));
+                }
+                o.reset_allow = true
+            }
             "--takeover" => o.takeover = true,
             "--local-insecure-tls" => o.local_insecure_tls = true,
             "--quiet" | "-q" => o.quiet = true,
@@ -154,7 +161,7 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
             match e {
                 AppError::Usage(_) => exit::USAGE,
                 AppError::Relogin(_) => exit::RELOGIN,
-                AppError::OAuth { .. } => exit::REFUSED,
+                AppError::OAuth { .. } | AppError::Refused(_) => exit::REFUSED,
                 AppError::Generic(_) | AppError::Transient(_) => exit::ERROR,
             }
         }
@@ -320,6 +327,19 @@ fn supervise(
     .run()
 }
 
+/// The project name for `<port>`: `--name`, else the current directory's name, trimmed; an empty
+/// or whitespace-only one becomes `local-app` (as the CLI).
+fn project_name(flag: Option<&str>, cwd: Option<&std::path::Path>) -> String {
+    flag.map(str::to_string)
+        .or_else(|| {
+            cwd.and_then(|d| d.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "local-app".into())
+}
+
 /// `authproxy-connector 3000`: the caller's site for this directory's project through
 /// `sites_share` (ADR-063; created if needed, never a teammate's), with `--allow` applied, then
 /// `run` to http://localhost:3000. Against a dashboard without `sites_share`, the 0.2.0 calls.
@@ -375,14 +395,7 @@ fn cmd_port(
             }
         }
     };
-    let name = match &o.name {
-        Some(n) => n.clone(),
-        None => std::env::current_dir()
-            .ok()
-            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "local-app".into()),
-    };
+    let name = project_name(o.name.as_deref(), std::env::current_dir().ok().as_deref());
     let site = share::port_site(
         http,
         env,
@@ -531,6 +544,28 @@ mod tests {
         assert_eq!(o.allow, vec!["a@x.com,@y.com", "b@z.io"]);
         assert!(o.reset_allow);
         assert!(parse(&args("3000 --allow")).is_err());
+        for a in ["3000 --reset-allow=false", "3000 --reset-allow=true"] {
+            assert!(matches!(parse(&args(a)), Err(AppError::Usage(m)) if m.contains("no value")));
+        }
+    }
+
+    #[test]
+    fn project_names() {
+        let cwd = std::path::Path::new("/home/sam/My App");
+        assert_eq!(project_name(None, Some(cwd)), "My App");
+        assert_eq!(project_name(Some("  demo  "), Some(cwd)), "demo");
+        assert_eq!(project_name(Some("   "), Some(cwd)), "local-app");
+        assert_eq!(
+            project_name(None, Some(std::path::Path::new("/"))),
+            "local-app"
+        );
+        assert_eq!(project_name(None, None), "local-app");
+        let long = "x".repeat(150);
+        assert_eq!(
+            project_name(Some(&long), None),
+            long,
+            "sent as is, as the CLI"
+        );
     }
 
     #[test]
@@ -553,13 +588,16 @@ mod tests {
                 matches!(dispatch(&args(a), &deps), Err(AppError::Usage(m)) if m.contains("<port>"))
             );
         }
-        // Refused locally, before any sign-in or call.
+        // Refused locally, before any sign-in or call (the transport panics). Coded refusals exit 1,
+        // like the server's and the CLI's; flag misuse stays a usage error (2).
         assert!(
-            matches!(dispatch(&args("3000 --allow @gmail.com"), &deps), Err(AppError::Usage(m)) if m.contains("public mail"))
+            matches!(dispatch(&args("3000 --allow @gmail.com"), &deps), Err(AppError::Generic(m)) if m.contains("public mail"))
         );
-        assert!(
-            matches!(dispatch(&args("3000 --allow *"), &deps), Err(AppError::Usage(m)) if m.contains("too broad"))
-        );
+        assert_eq!(run(&args("3000 --allow @gmail.com"), &deps), exit::ERROR);
+        assert_eq!(run(&args("3000 --allow *"), &deps), exit::ERROR);
+        assert_eq!(run(&args("3000 --allow nodot"), &deps), exit::ERROR);
+        assert_eq!(run(&args("login --allow a@b.com"), &deps), exit::USAGE);
+        assert_eq!(run(&args("3000 --reset-allow=false"), &deps), exit::USAGE);
     }
 
     #[test]

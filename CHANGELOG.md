@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer picked up; you get your own (`<slug>-<suffix>`), with a one-line notice. Against a
   dashboard without `sites_share` (404) the 0.2.0 calls are used; both paths are kept until at
   least 2027-06-30.
+- `authproxy-connector <port>` now writes to a site it reuses, as `authproxy share` does (0.2.0
+  never did): it turns a disabled site back on, including one an admin turned off, and puts you
+  back on the site's own allow list if you were removed from it. The connector says so when it
+  happens.
+- `<port>` exits 3 (not 1) when AuthProxy refuses the request (HTTP 403: your role or your
+  sign-in's scope).
 
 ## [0.2.0](https://github.com/getauthproxy/connector/compare/v0.1.1...v0.2.0) - 2026-12-18
 

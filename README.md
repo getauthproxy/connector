@@ -233,9 +233,10 @@ calls. So both commands give a project the same site and the same URL. Then it r
 `http://localhost:<port>`.
 
 - **Only your own site is reused:** a tunnel site you created, in that organization, for that
-  project name. If a teammate's site (or any other site) already has the project's name, you get
-  your own site with a short suffix fixed for your account (`my-app-k3x9`), and the connector says
-  so. Their site is never touched. *Changed in 0.3.0:* 0.2.0 reused any site of the organization
+  project's slug (derived from the project name). If that slug isn't available for your share (a
+  teammate's site or any other site has it, or it is reserved, like `app` or `api`), you get your
+  own site with a short suffix fixed for your account (`my-app-k3x9`), and the connector says so.
+  The other site is never touched. *Changed in 0.3.0:* 0.2.0 reused any site of the organization
   whose slug or name matched, a teammate's included.
 - **Who may sign in:** by default only you (the email of your AuthProxy account). `--allow` adds
   people and domains; a later run never removes them. `--reset-allow` replaces the list with you
@@ -243,9 +244,13 @@ calls. So both commands give a project the same site and the same URL. Then it r
   `@outlook.com`, …) are refused before anything is sent; a named address there
   (`alice@gmail.com`) is fine. AuthProxy checks the same rules again and refuses a site whose access
   it can't edit this way (`policy_not_editable_here`: change it in the dashboard).
-- A site you had turned off is turned back on.
-- Your role needs `sites:create` in the organization (owner, admin or member).
-- **Older AuthProxy:** against a dashboard without `sites_share` (HTTP 404), the connector uses the
+- **It writes to a site it reuses** (0.2.0 never did): a site that was turned off, by you or an
+  admin, is turned back on, and you are put back on its allow list if you were removed from it.
+- Your role needs `sites:create` in the organization (owner, admin or member), and your sign-in the
+  `dashboard:write` scope; a refusal exits with code 3. A `--allow` refusal exits with code 1.
+- `--name` (or the directory's name) is trimmed; an empty one becomes `local-app`.
+- **Older AuthProxy:** against a dashboard without `sites_share` (an HTTP 404 with no error code;
+  a coded 404 means the organization doesn't exist or you aren't a member), the connector uses the
   0.2.0 calls (`sites_list` + `sites_create`, with 0.2.0's reuse rule); `--allow` and
   `--reset-allow` are then refused rather than ignored. Both paths are kept until at least
   2027-06-30.

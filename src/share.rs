@@ -120,7 +120,8 @@ fn is_domain(d: &str) -> bool {
 
 /// Splits and checks the `--allow` values (each one comma-separated; the flag repeats), with the
 /// same rules and wording as `sites_share`: trimmed, lower-cased, empties dropped, deduplicated,
-/// order kept. `alice@x.com` is an email, `@x.com` or `x.com` a domain.
+/// order kept. `alice@x.com` is an email, `@x.com` or `x.com` a domain. A refusal carries the
+/// server's code and is a [`AppError::Generic`] (exit 1), as the server's own refusals and the CLI's.
 pub fn parse_allow(values: &[String]) -> Result<Vec<String>, AppError> {
     let mut out: Vec<String> = Vec::new();
     let mut bad: Vec<String> = Vec::new();
@@ -148,7 +149,7 @@ pub fn parse_allow(values: &[String]) -> Result<Vec<String>, AppError> {
             continue;
         }
         if entry.contains('*') {
-            return Err(AppError::Usage(format!(
+            return Err(AppError::Generic(format!(
                 "\"{shown}\" is too broad (share_allow_too_broad): a share is for named people and domains. To open a site to everyone signed in, use the dashboard."
             )));
         }
@@ -172,7 +173,7 @@ pub fn parse_allow(values: &[String]) -> Result<Vec<String>, AppError> {
                     continue;
                 }
                 if is_public_mail_domain(domain) {
-                    return Err(AppError::Usage(format!(
+                    return Err(AppError::Generic(format!(
                         "@{domain} is a public mail provider (share_allow_public_domain): anyone can create an address there. Name the people instead (alice@{domain})."
                     )));
                 }
@@ -189,14 +190,14 @@ pub fn parse_allow(values: &[String]) -> Result<Vec<String>, AppError> {
             .take(5)
             .map(|b| sanitize_terminal_text(b))
             .collect();
-        return Err(AppError::Usage(format!(
+        return Err(AppError::Generic(format!(
             "Not an email or a domain (invalid_allow): {}",
             shown.join(", ")
         )));
     }
     if out.len() > MAX_ALLOW_ENTRIES {
-        return Err(AppError::Usage(format!(
-            "--allow takes at most {MAX_ALLOW_ENTRIES} entries per run (got {})",
+        return Err(AppError::Generic(format!(
+            "--allow takes at most {MAX_ALLOW_ENTRIES} entries per run (invalid_allow; got {})",
             out.len()
         )));
     }
@@ -265,8 +266,11 @@ fn share_error(status: u16, body: &Json, org: &str) -> AppError {
         401 => AppError::Relogin(
             "Your login has expired. Run `authproxy-connector login` again.".into(),
         ),
-        403 => AppError::Generic(format!(
-            "Permission denied sharing in {org}: your role needs `sites:create` (owner, admin or member). {msg}"
+        403 => AppError::Refused(format!(
+            "Permission denied sharing in {org}: your role needs `sites:create` (owner, admin or member), and your sign-in the `dashboard:write` scope (run `authproxy-connector login` again if it lacks it). {msg}"
+        )),
+        404 => AppError::Generic(format!(
+            "Organization {org} not found, or you're not a member. {msg}"
         )),
         429 | 500..=599 => AppError::Transient(format!(
             "Sharing in {org} failed: AuthProxy is temporarily unavailable (HTTP {status})."
@@ -316,7 +320,7 @@ pub fn share_site(
         reset_allow,
     } = *req;
     let mut payload = vec![
-        ("name".into(), Json::Str(name.chars().take(100).collect())),
+        ("name".into(), Json::Str(name.into())),
         ("localUrlHint".into(), Json::Str(local_hint.into())),
     ];
     if !allow.is_empty() {
@@ -332,8 +336,9 @@ pub fn share_site(
     let (status, body) = http
         .authed_request(&url, "POST", Some(&Json::Obj(payload)), bearer)
         .map_err(|e| AppError::Transient(format!("Can't reach AuthProxy: {e}")))?;
-    if status == 404 {
-        // No `sites_share` on this dashboard (or no such org: the fallback's own calls say so).
+    if status == 404 && body.get("code").is_none() {
+        // An uncoded 404 is the router's: this dashboard has no `sites_share`. A coded one
+        // (`not_found`: no such org, or not a member) is an answer, never a reason to fall back.
         return Ok(None);
     }
     if !(200..300).contains(&status) {
@@ -450,7 +455,7 @@ pub fn summary(org: &str, name: &str, site: &PortSite) -> Vec<String> {
             }];
             if s.created && slug != api::slug_for(name) {
                 lines.push(format!(
-                    "  `{}` is taken in this organization by a site that isn't yours, so this project has its own: {slug}. (Since connector 0.3.0, `<port>` only reuses tunnel sites you created.)",
+                    "  `{}` isn't available for your share in this organization (reserved, or another site has it), so this site is `{slug}`. (Since connector 0.3.0, `<port>` only reuses tunnel sites you created.)",
                     api::slug_for(name)
                 ));
             }
@@ -497,8 +502,8 @@ mod tests {
 
     fn usage(r: Result<Vec<String>, AppError>) -> String {
         match r {
-            Err(AppError::Usage(m)) => m,
-            other => panic!("expected a usage error, got {other:?}"),
+            Err(AppError::Generic(m)) => m,
+            other => panic!("expected a coded refusal (exit 1), got {other:?}"),
         }
     }
 
@@ -828,7 +833,9 @@ mod tests {
             .unwrap_err();
             let ok = match kind {
                 "relogin" => matches!(e, AppError::Relogin(_)),
-                "generic" => matches!(&e, AppError::Generic(m) if m.contains("sites:create")),
+                "generic" => {
+                    matches!(&e, AppError::Refused(m) if m.contains("sites:create") && m.contains("dashboard:write"))
+                }
                 _ => matches!(e, AppError::Transient(_)),
             };
             assert!(ok, "{status}: {e:?}");
@@ -872,7 +879,11 @@ mod tests {
         };
         let lines = summary("acme", "my-app", &PortSite::Shared(s));
         assert_eq!(lines[0], "Created acme/my-app-k3x9");
-        assert!(lines[1].contains("`my-app` is taken") && lines[1].contains("0.3.0"));
+        assert!(
+            lines[1].contains("`my-app` isn't available") && lines[1].contains("`my-app-k3x9`"),
+            "{}",
+            lines[1]
+        );
         assert_eq!(lines[2], "  Who can sign in: you (Sam@Example.com)");
 
         let s = Shared {
@@ -888,5 +899,88 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("back on it")));
         assert!(lines.iter().any(|l| l.contains("on again")));
         assert_eq!(who_can_sign_in(None, &v(&["*"]), &[]), "anyone signed in");
+    }
+
+    #[test]
+    fn a_coded_404_is_an_error_not_a_fallback() {
+        let calls = RefCell::new(Vec::<String>::new());
+        let transport = |r: &HttpRequest| {
+            calls.borrow_mut().push(format!("{} {}", r.method, r.url));
+            Ok(HttpResponse {
+                status: 404,
+                body: r#"{"message":"Organization not found","code":"not_found"}"#.into(),
+            })
+        };
+        let req = ShareRequest {
+            org: "nope",
+            name: "x",
+            local_hint: "http://h",
+            allow: &[],
+            reset_allow: false,
+        };
+        let e = port_site(&http(&transport), &env(), "t", &req).unwrap_err();
+        assert!(
+            matches!(&e, AppError::Generic(m) if m.contains("Organization nope not found, or you're not a member")),
+            "{e:?}"
+        );
+        assert_eq!(
+            *calls.borrow(),
+            vec!["POST https://dash.authproxy.app/api/nope/shares"],
+            "no sites_list GET"
+        );
+    }
+
+    #[test]
+    fn allow_and_reset_together_send_both() {
+        let body = RefCell::new(String::new());
+        let transport = |r: &HttpRequest| {
+            *body.borrow_mut() = r.body.clone().unwrap();
+            Ok(HttpResponse {
+                status: 200,
+                body: SHARED.into(),
+            })
+        };
+        let allow = v(&["alice@client.com", "@myteam.com"]);
+        let name = format!("  {}  ", "n".repeat(120));
+        let req = ShareRequest {
+            org: "acme",
+            name: &name,
+            local_hint: "http://localhost:3000",
+            allow: &allow,
+            reset_allow: true,
+        };
+        share_site(&http(&transport), &env(), "t", &req).unwrap();
+        let b = crate::json::parse(&body.borrow()).unwrap();
+        assert_eq!(str_list(b.get("allow")), allow);
+        assert_eq!(b.get("replaceAllow").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            b.get_str("name"),
+            Some(name.as_str()),
+            "sent as given, not truncated"
+        );
+    }
+
+    #[test]
+    fn the_notice_is_neutral_for_a_reserved_base_slug() {
+        // `app` is reserved (validateSlug): the server creates `app-k3x9` though nobody has `app`.
+        let s = Shared {
+            slug: "app-k3x9".into(),
+            created: true,
+            ..Default::default()
+        };
+        let lines = summary("acme", "App", &PortSite::Shared(s));
+        assert!(
+            lines[1].contains("`app` isn't available for your share")
+                && lines[1].contains("reserved"),
+            "{}",
+            lines[1]
+        );
+        assert!(!lines[1].contains("isn't yours"));
+        // Reused (not created) at a suffixed slug: no notice.
+        let s = Shared {
+            slug: "app-k3x9".into(),
+            ..Default::default()
+        };
+        assert!(!summary("acme", "App", &PortSite::Shared(s))[1].contains("isn't available"));
     }
 }

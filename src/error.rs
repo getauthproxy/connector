@@ -17,6 +17,8 @@ pub enum AppError {
     },
     /// A failure worth retrying: the network, a 429 or a 5xx (the supervisor backs off).
     Transient(String),
+    /// AuthProxy refused the credential or the request for this site or org (403; exit 3).
+    Refused(String),
     /// Anything else (exit 1).
     Generic(String),
 }
@@ -43,6 +45,7 @@ impl fmt::Display for AppError {
             AppError::Usage(m) => write!(f, "{m}"),
             AppError::OAuth { message, .. } => write!(f, "{message}"),
             AppError::Transient(m) => write!(f, "{m}"),
+            AppError::Refused(m) => write!(f, "{m}"),
             AppError::Generic(m) => write!(f, "{m}"),
         }
     }
