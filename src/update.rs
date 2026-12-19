@@ -1451,12 +1451,18 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o755);
         }
-        // No temp file left behind.
-        let left: Vec<_> = fs::read_dir(&w.dir)
+        // No temp file left behind; on Windows the previous binary waits as `authproxy.old` for the next run.
+        let mut left: Vec<String> = fs::read_dir(&w.dir)
             .unwrap()
-            .map(|e| e.unwrap().file_name())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(left.len(), 1, "{left:?}");
+        left.sort();
+        let expected: &[&str] = if cfg!(windows) {
+            &["authproxy", "authproxy.old"]
+        } else {
+            &["authproxy"]
+        };
+        assert_eq!(left, expected);
         // Every request went to GitHub over HTTPS.
         assert!(w.requested.borrow().iter().all(|u| allowed_url(u)));
     }
