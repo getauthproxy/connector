@@ -220,13 +220,21 @@ fn from_relay(body: &crate::json::Json) -> bool {
     body.get_str("error").is_some()
 }
 
+/// A refusal (4xx) that something between here and the relay answered: a company proxy's block page,
+/// say. It proves nothing about the credential, the site or this version. (429 is retried anyway.)
+fn refused_on_the_way(status: u16, body: &crate::json::Json) -> bool {
+    (400..500).contains(&status) && status != 429 && !from_relay(body)
+}
+
 /// The warning for a refusal the connector retries.
 fn refusal_message(status: u16, body: &crate::json::Json, tunnel_url: &str) -> String {
-    if status == 426 && !from_relay(body) {
+    if refused_on_the_way(status, body) {
         let host = ws::parse_url(tunnel_url).map_or_else(|| tunnel_url.to_string(), |u| u.host);
-        return format!(
-            "HTTP 426, but not from AuthProxy: a proxy on this network refuses WebSockets, which the tunnel needs. Ask your network team to let WebSockets through to {host}, or to exempt it from TLS inspection."
-        );
+        return if status == 426 {
+            format!("HTTP 426, but not from AuthProxy: a proxy on this network refuses WebSockets, which the tunnel needs. Ask your network team to let WebSockets through to {host}, or to exempt it from TLS inspection.")
+        } else {
+            format!("HTTP {status}, but not from the AuthProxy relay: something on the way, probably a proxy or firewall on this network, refused the connection. Ask your network team to allow {host}, WebSockets included.")
+        };
     }
     format!("The relay answered HTTP {status}.")
 }
@@ -241,6 +249,10 @@ pub fn after_refusal(
 ) -> Next {
     let reason = sanitize_terminal_text(body.get_str("reason").unwrap_or(""));
     let wait = retry_after.map(|s| Duration::from_secs(s.clamp(1, 600)));
+    // Only the relay's own answer may end the tunnel.
+    if refused_on_the_way(status, body) {
+        return Next::Backoff(wait);
+    }
     match status {
         400 => Next::Exit(exit::ERROR, format!("The relay refused the connect request as malformed ({reason}).")),
         401 if ticket && reason.starts_with("ticket_") && !reminted => Next::Remint,
@@ -253,9 +265,6 @@ pub fn after_refusal(
             exit::CONFLICT,
             "Another connector is active for this site. Run again with --takeover to replace it.".into(),
         ),
-        // A proxy that doesn't pass WebSockets on answers 426 too: an upgrade wouldn't help, another
-        // network (or an exemption) will.
-        426 if !from_relay(body) => Next::Backoff(wait),
         426 => Next::Exit(exit::UPGRADE, "No common tunnel protocol version. Upgrade authproxy-connector.".into()),
         429 => Next::Backoff(wait.or(Some(Duration::from_secs(60)))),
         503 => Next::Backoff(wait.or(Some(Duration::from_secs(60)))),
@@ -651,15 +660,25 @@ mod tests {
             after_refusal(426, &body(""), None, false, false),
             Next::Exit(exit::UPGRADE, _)
         ));
-        // A 426 page from a proxy in between is no reason to upgrade the connector.
+        // A page from a proxy in between says nothing about the key, the site or the version: every
+        // status that ends the tunnel when the relay sends it is retried.
         for page in [json::Json::Null, json::parse(r#"{"code":"no"}"#).unwrap()] {
-            assert_eq!(
-                after_refusal(426, &page, None, false, false),
-                Next::Backoff(None)
-            );
-            let m = refusal_message(426, &page, "wss://tunnel.example.com/v1/connect");
-            assert!(m.contains("refuses WebSockets"), "{m}");
-            assert!(m.contains("to tunnel.example.com,"), "{m}");
+            for status in [400, 401, 403, 407, 409, 426] {
+                for ticket in [true, false] {
+                    assert_eq!(
+                        after_refusal(status, &page, None, ticket, false),
+                        Next::Backoff(None),
+                        "{status}"
+                    );
+                }
+                let m = refusal_message(status, &page, "wss://tunnel.example.com/v1/connect");
+                assert!(
+                    m.starts_with(&format!("HTTP {status}, but not from")),
+                    "{m}"
+                );
+                assert!(m.contains(" tunnel.example.com,"), "{m}");
+                assert_eq!(status == 426, m.contains("refuses WebSockets"), "{m}");
+            }
         }
         assert_eq!(
             refusal_message(503, &json::Json::Null, "wss://t/"),
