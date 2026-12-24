@@ -144,6 +144,8 @@ pub enum ConnectError {
     UnknownIssuer,
     /// The same, explained for the user by [`crate::trust`] (or its CA file can't be read).
     Untrusted(String),
+    /// The outbound proxy didn't open the connection, explained by [`crate::proxy`].
+    Proxy(String),
 }
 
 impl std::fmt::Display for ConnectError {
@@ -155,7 +157,7 @@ impl std::fmt::Display for ConnectError {
             ConnectError::UnknownIssuer => {
                 write!(f, "the certificate is from an unknown issuer")
             }
-            ConnectError::Untrusted(why) => write!(f, "{why}"),
+            ConnectError::Untrusted(why) | ConnectError::Proxy(why) => write!(f, "{why}"),
         }
     }
 }

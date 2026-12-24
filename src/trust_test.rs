@@ -2,6 +2,7 @@
 //! `SSL_CERT_FILE` stands for the system's store: rustls-native-certs treats it as one.
 
 use super::*;
+use crate::proxy::Outbound;
 use crate::testutil::env_lock;
 use crate::ws::{self, HandshakeError};
 use std::io::{Read, Write};
@@ -9,23 +10,37 @@ use std::net::TcpListener;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::MutexGuard;
 
-const CA_PEM: &str = include_str!("../tests/fixtures/test-only-resigning-ca.pem");
-const LOCALHOST: &[u8] = include_bytes!("../tests/fixtures/test-only-resigned-localhost.cert.der");
-const OTHER_HOST: &[u8] = include_bytes!("../tests/fixtures/test-only-resigned-otherhost.cert.der");
+pub(crate) const CA_PEM: &str = include_str!("../tests/fixtures/test-only-resigning-ca.pem");
+pub(crate) const LOCALHOST: &[u8] =
+    include_bytes!("../tests/fixtures/test-only-resigned-localhost.cert.der");
+pub(crate) const OTHER_HOST: &[u8] =
+    include_bytes!("../tests/fixtures/test-only-resigned-otherhost.cert.der");
 const EXPIRED: &[u8] = include_bytes!("../tests/fixtures/test-only-resigned-expired.cert.der");
 const KEY: &[u8] = include_bytes!("../tests/fixtures/test-only-resigned.key.der");
-const VARS: [&str; 4] = [CERT_FILE, CERT_DIR, ENV_SYSTEM_CA, ENV_BUILTIN_ONLY];
+const VARS: [&str; 11] = [
+    CERT_FILE,
+    CERT_DIR,
+    ENV_SYSTEM_CA,
+    ENV_BUILTIN_ONLY,
+    "HTTP_PROXY",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+];
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The variables this module reads, cleared for one test and restored after it; and a directory.
-struct Env {
+/// The variables that this module and `proxy` read, cleared for one test and restored after it; and a directory.
+pub(crate) struct Env {
     dir: PathBuf,
     before: Vec<(&'static str, Option<std::ffi::OsString>)>,
     _lock: MutexGuard<'static, ()>,
 }
 
 impl Env {
-    fn new() -> Env {
+    pub(crate) fn new() -> Env {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let lock = env_lock();
         let before = VARS.map(|v| (v, std::env::var_os(v))).to_vec();
@@ -43,7 +58,7 @@ impl Env {
         }
     }
 
-    fn file(&self, name: &str, content: &str) -> PathBuf {
+    pub(crate) fn file(&self, name: &str, content: &str) -> PathBuf {
         let p = self.dir.join(name);
         std::fs::write(&p, content).unwrap();
         p
@@ -63,10 +78,10 @@ impl Drop for Env {
 }
 
 /// What the server saw of one connection: the request, or that the client refused its certificate.
-type Seen = Option<String>;
+pub(crate) type Seen = Option<String>;
 
 /// Serves `cert` on every connection; answers a WebSocket upgrade, or `200 ok` to anything else.
-fn server(cert: &'static [u8]) -> (u16, Receiver<Seen>) {
+pub(crate) fn server(cert: &'static [u8]) -> (u16, Receiver<Seen>) {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     let _ = net::verified_config(false); // installs the crypto provider
     let cfg = Arc::new(
@@ -117,20 +132,20 @@ fn server(cert: &'static [u8]) -> (u16, Receiver<Seen>) {
 fn relay(port: u16, trust: &Trust) -> Result<(), String> {
     let auth = [("Authorization".to_string(), "Bearer secret".to_string())];
     let url = format!("wss://localhost:{port}/v1/connect");
-    match ws::connect(&url, &auth, "p1", TIMEOUT, trust) {
+    match ws::connect(&url, &auth, "p1", TIMEOUT, trust, &Outbound::direct()) {
         Ok(_) => Ok(()),
         Err(HandshakeError::Connect(m)) => Err(m),
         Err(e) => panic!("unexpected {e:?}"),
     }
 }
 
-fn opted() -> Trust {
+pub(crate) fn opted() -> Trust {
     let t = Trust::new();
     t.configure(true);
     t
 }
 
-fn seen(rx: &Receiver<Seen>) -> Seen {
+pub(crate) fn seen(rx: &Receiver<Seen>) -> Seen {
     rx.recv_timeout(TIMEOUT).unwrap()
 }
 
@@ -185,8 +200,13 @@ fn the_opt_in_accepts_ssl_cert_file_after_the_builtin_roots() {
         headers: vec![],
         body: None,
     };
-    assert_eq!(crate::tls::transport(&req, &trust).unwrap().body, "ok");
-    let m = crate::tls::transport(&req, &Trust::new())
+    assert_eq!(
+        crate::tls::transport(&req, &trust, &Outbound::direct())
+            .unwrap()
+            .body,
+        "ok"
+    );
+    let m = crate::tls::transport(&req, &Trust::new(), &Outbound::direct())
         .unwrap_err()
         .to_string();
     assert!(m.contains("--system-ca"), "{m}");

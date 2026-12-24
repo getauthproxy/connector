@@ -1629,7 +1629,8 @@ impl Worker {
             Err(
                 e @ (net::ConnectError::Tls(_)
                 | net::ConnectError::UnknownIssuer
-                | net::ConnectError::Untrusted(_)),
+                | net::ConnectError::Untrusted(_)
+                | net::ConnectError::Proxy(_)),
             ) => {
                 self.fail(reset_code::LOCAL_TLS);
                 let e = match e {

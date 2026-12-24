@@ -283,7 +283,15 @@ fn welcome(max_frames_per_sec: u32) -> Vec<u8> {
 
 fn start_connector(app_port: u16) -> (Relay, std::thread::JoinHandle<Outcome>) {
     let (url, relay_rx) = start_relay();
-    let conn = ws::connect(&url, &[], SUBPROTOCOL, TIMEOUT, &crate::trust::Trust::new()).unwrap();
+    let conn = ws::connect(
+        &url,
+        &[],
+        SUBPROTOCOL,
+        TIMEOUT,
+        &crate::trust::Trust::new(),
+        &crate::proxy::Outbound::direct(),
+    )
+    .unwrap();
     let cfg = Arc::new(RunConfig {
         target: Target::parse(&format!("http://127.0.0.1:{app_port}")).unwrap(),
         host_mode: HostMode::Rewrite,
@@ -721,4 +729,51 @@ fn a_fresh_connection_sends_a_burst_at_once() {
         matches!(outcome, Outcome::Closed { code: 1000, .. }),
         "{outcome:?}"
     );
+}
+
+/// The local app is never reached through a proxy, whatever the environment says: neither a request
+/// nor a WebSocket.
+#[test]
+fn the_local_leg_ignores_the_proxy_variables() {
+    let _env = crate::trust::tests::Env::new();
+    let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", trap.local_addr().unwrap());
+    for v in [
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ] {
+        std::env::set_var(v, &url);
+    }
+    std::env::set_var("NO_PROXY", "");
+    let (seen_tx, seen) = channel();
+    let (mut relay, runner) = start_connector(echo_app(seen_tx));
+    let _hello = relay.next();
+    relay.send(&welcome(2_000));
+    relay.ws_open(1, "/echo");
+    let head = encode_request_head(&RequestHead {
+        method: "GET".into(),
+        target: "/refuse".into(),
+        headers: vec![],
+    })
+    .unwrap();
+    relay.send(&protocol::encode_open(3, &head, true).unwrap());
+    let mut targets = Vec::new();
+    while targets.len() < 2 {
+        if let AppSaw::Request(r) = seen.recv_timeout(TIMEOUT).unwrap() {
+            targets.push(r.split(' ').nth(1).unwrap().to_string());
+        }
+    }
+    targets.sort();
+    assert_eq!(
+        targets,
+        ["/echo", "/refuse"],
+        "origin-form, straight to the app"
+    );
+    assert!(trap.accept().is_err(), "something went to the proxy");
+    relay.close();
+    runner.join().unwrap();
 }

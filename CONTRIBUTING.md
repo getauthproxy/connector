@@ -23,7 +23,8 @@ file covers this repository.
   - TLS to AuthProxy is always verified (only the local leg has `--local-insecure-tls`), against the
     built-in roots unless the operator passes `--system-ca`, and never by any other CA for `update`
     (`src/trust.rs`);
-  - the connector connects only to its `--to` target, never to a host named by the relay;
+  - the connector connects only to its `--to` target, never to a host named by the relay, and never
+    through an outbound proxy (`src/proxy.rs` is for AuthProxy and `update` only);
   - every head is validated before a byte reaches the local socket;
   - nothing from the network reaches the terminal without the sanitizer.
 
