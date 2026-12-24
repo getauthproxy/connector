@@ -360,8 +360,9 @@ docker run -d --restart unless-stopped -e AUTHPROXY_CONNECTOR_KEY \
 | 6 | This version is no longer supported (the relay says so): upgrade |
 | 10 | `authproxy-connector update --check` found an update |
 
-Everything else is retried: network loss, relay restarts (reconnect at once), and rate limits
-(back-off from 0.5 s to 30 s, with jitter).
+Everything else is retried: network loss, relay restarts (reconnect at once), rate limits, and a
+refusal that doesn't come from the relay, such as a company proxy's block page (back-off from 0.5 s
+to 30 s, with jitter).
 
 ## How it works
 
