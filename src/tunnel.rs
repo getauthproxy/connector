@@ -1626,8 +1626,16 @@ impl Worker {
         };
         let (read_half, write_half, closer) = match split {
             Ok(s) => s,
-            Err(net::ConnectError::Tls(e)) => {
+            Err(
+                e @ (net::ConnectError::Tls(_)
+                | net::ConnectError::UnknownIssuer
+                | net::ConnectError::Untrusted(_)),
+            ) => {
                 self.fail(reset_code::LOCAL_TLS);
+                let e = match e {
+                    net::ConnectError::Tls(e) => e,
+                    e => e.to_string(),
+                };
                 return Err(Served::Failed(format!("502 local TLS failed ({e}); --local-insecure-tls accepts a self-signed certificate")));
             }
             Err(net::ConnectError::Timeout) => {

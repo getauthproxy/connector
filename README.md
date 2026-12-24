@@ -81,10 +81,18 @@ Both download the archive for your platform from the latest release, check it ag
 directory. Read the script first if you prefer: [`install.sh`](install.sh) /
 [`install.ps1`](install.ps1).
 
+### Homebrew
+
+macOS and Linux:
+
+```bash
+brew install getauthproxy/tap/authproxy-connector
+```
+
 ### Release archives
 
-Each [release](https://github.com/getauthproxy/connector/releases) has an archive per platform, a
-`SHA256SUMS` file, and a signed build-provenance attestation for every file.
+Each [release](https://github.com/getauthproxy/connector/releases) has an archive per platform (and
+the bare binary, which `update` downloads), a `SHA256SUMS` file, and a signed build-provenance attestation for every file.
 
 | Platform | Archive |
 |----------|---------|
@@ -115,8 +123,8 @@ The attestation is signed by the shared, reusable release workflow in
 `--signer-workflow` names that workflow, and `--repo` checks the source repository. Every file in
 `SHA256SUMS` is attested, including the installers.
 
-The Linux binaries are fully static: no libc, no OpenSSL, no CA bundle (Mozilla's roots are
-compiled in).
+The Linux binaries are fully static: no libc, no OpenSSL, and no CA bundle needed (Mozilla's roots
+are compiled in; see [Networks that re-sign TLS](#networks-that-re-sign-tls)).
 
 ### Container image
 
@@ -214,6 +222,7 @@ authproxy-connector <port>                          Tunnel http://localhost:<por
                                                     the same site and URL as `authproxy share`)
 authproxy-connector login                           Sign in with your browser (interactive use)
 authproxy-connector logout                          Forget the saved login
+authproxy-connector update [--check] [--yes]        Update to the latest release
 authproxy-connector version | help
 ```
 
@@ -225,6 +234,7 @@ authproxy-connector version | help
 | `--key-file <path>` | `AUTHPROXY_CONNECTOR_KEY_FILE` | Read the connector key from a file |
 | `--takeover` | | Replace a connector with another identity that holds the site (its admins get an email) |
 | `--local-insecure-tls` | | Don't verify the local target's certificate (a self-signed dev certificate). The relay connection is always verified |
+| `--system-ca` | `AUTHPROXY_CONNECTOR_SYSTEM_CA=1` | On a [network that re-signs TLS](#networks-that-re-sign-tls): also accept this system's CA roots for AuthProxy. Whoever runs that network's proxy can then read and change the tunnel's traffic |
 | `--quiet` | | No access log |
 | `--org <org>`, `--name <name>` | | For `<port>`: the organization (if you belong to several) and the project name (default: the current directory's) |
 | `--allow <list>` | | For `<port>`: emails and `@domain` entries to **add** to who may sign in. Comma-separated, repeatable. `*` and public mail domains (`@gmail.com`, …) are refused |
@@ -236,8 +246,7 @@ https`, `X-Forwarded-For`, and AuthProxy's identity headers. The connector speak
 app, one connection per request, and streams both ways: server-sent events, MCP Streamable HTTP and
 NDJSON arrive as your app writes them.
 
-**WebSockets** (from 0.2.0; needs AuthProxy with `TUNNEL_WS` on, so the relay offers them): a
-WebSocket to the site reaches your app as an ordinary RFC 6455 handshake to the `--to` target,
+**WebSockets** (from 0.2.0): a WebSocket to the site reaches your app as an ordinary RFC 6455 handshake to the `--to` target,
 with the same `Host` / `Origin` rules and the client's `Sec-WebSocket-Protocol` list (no
 compression is offered). A refusal (any status but 101) goes back to the browser as it is.
 Messages stream both ways under the tunnel's flow control, up to 1 MiB each; text must be UTF-8
@@ -303,6 +312,41 @@ calls. So both commands give a project the same site and the same URL. Then it r
 One connector serves a site at a time. A restart of the same connector (same key or same login)
 takes over at once; a different one is refused unless you pass `--takeover`.
 
+### Networks that re-sign TLS
+
+Many company networks, and some antivirus programs, decrypt TLS and sign it again with a CA of their
+own. The connector refuses that by default, says so, and keeps retrying. TLS is what proves that the
+connector talks to AuthProxy, so whoever holds that CA could read and change your app's traffic, the
+identity headers included, and use the connector's credentials (details in
+[SECURITY.md](SECURITY.md#networks-that-re-sign-tls)). In order of preference:
+
+1. **Ask for an exemption** from TLS inspection for `tunnel.authproxy.app`, and, unless you use a
+   connector key, for `dash.authproxy.app` and `authproxy.app` (sign-in and tickets).
+2. **Accept it knowingly** with `--system-ca` (or `AUTHPROXY_CONNECTOR_SYSTEM_CA=1`). The built-in
+   roots are still tried first. Only when they don't know the issuer does the connector connect again
+   and accept the system's roots too, and it logs a warning when it does. `SSL_CERT_FILE` and
+   `SSL_CERT_DIR` (PEM) replace the system's store; without `--system-ca` they are ignored. If the
+   roots can't be read at start, it exits with code 2 and names the file.
+
+The container image has no trust store, so mount your network's CA (readable by user 65532):
+
+```bash
+docker run -d --restart unless-stopped -e AUTHPROXY_CONNECTOR_KEY \
+  -e AUTHPROXY_CONNECTOR_SYSTEM_CA=1 -e SSL_CERT_FILE=/ca.pem -v "$PWD/company-ca.pem:/ca.pem:ro" \
+  ghcr.io/getauthproxy/connector run --to http://my-app:3000
+```
+
+- An expired certificate, or one for another host, is always refused. Nothing turns verification off
+  for AuthProxy.
+- Every reconnect applies the same rule and reads the CA files again, so a renewed CA needs no restart.
+- `AUTHPROXY_BUILTIN_CA_ONLY=1` wins over the opt-in, for machines where it must never apply.
+- `authproxy-connector update` never uses the opt-in: it doesn't replace itself over a connection that
+  someone else could rewrite.
+- **Such a proxy must also let WebSockets through.** Some don't until they are configured to (Squid,
+  for example, answers HTTP 426), and only the network's administrator can fix that. The connector
+  says so when it gets that answer.
+- The connector doesn't use an explicit proxy (`HTTPS_PROXY`): it needs a direct route to port 443.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -313,7 +357,7 @@ takes over at once; a different one is refused unless you pass `--takeover`.
 | 3 | Credential refused, or AuthProxy disconnected the connector (a key revoked, the site disabled, deleted or switched to a public URL), or the site can't take a tunnel (plan limit) |
 | 4 | Log in again (`authproxy-connector login`) |
 | 5 | Another connector holds the site (`--takeover`), or a newer one replaced this one |
-| 6 | This version is no longer supported: upgrade |
+| 6 | This version is no longer supported (the relay says so): upgrade |
 | 10 | `authproxy-connector update --check` found an update |
 
 Everything else is retried: network loss, relay restarts (reconnect at once), and rate limits
@@ -330,14 +374,18 @@ specification, shared with the relay; `cargo test` runs all of it. In this repos
 | `src/protocol/` | Frames, heads, NOTICE, the terminal sanitizer, and the sans-IO connector engine |
 | `src/ws.rs` | RFC 6455 client |
 | `src/net.rs` | TCP/TLS streams shared by a reader and a writer thread |
+| `src/trust.rs` | Which CAs may vouch for AuthProxy: the built-in roots, `--system-ca` |
 | `src/tunnel.rs` | One relay connection: the session thread and one worker per request |
 | `src/http1.rs` | The local leg: HTTP/1.1 to your app |
 | `src/wsleg.rs` | The local leg of a WebSocket: its handshake, and the pumps both ways |
 | `src/supervisor.rs` | Reconnects, back-off, close codes |
 | `src/api.rs`, `src/oauth.rs` | Credentials, connect tickets, device-grant login |
+| `src/share.rs` | `<port>`: your site through `sites_share` |
+| `src/tls.rs` | HTTPS client for the AuthProxy API and `update` |
+| `src/update.rs`, `src/notice.rs` | `update`, and the update notice |
 
 It is hand-written on the Rust standard library. The only dependencies are the TLS stack (`rustls`
-with `ring`, `webpki-roots`) and `ctrlc`. See [SECURITY.md](SECURITY.md) for what it guarantees.
+with `ring`, `webpki-roots`, and `rustls-native-certs` for `--system-ca`) and `ctrlc`. See [SECURITY.md](SECURITY.md) for what it guarantees.
 
 `AUTHPROXY_CONNECTOR_DEBUG=1` prints a trace of stream events (ids, codes and sizes, never
 contents).

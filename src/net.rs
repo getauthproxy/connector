@@ -13,9 +13,10 @@
 //! Every path that emits TLS records takes the write-order lock first, so records reach the
 //! socket in sequence order.
 //!
-//! Relay TLS always verifies against the Mozilla roots compiled into the binary (webpki-roots), with
-//! no opt-out. The local leg verifies too, unless `--local-insecure-tls` (local only: a
-//! self-signed development certificate).
+//! TLS to AuthProxy is always verified, against the Mozilla roots compiled into the binary
+//! (webpki-roots); [`crate::trust`] says when the system's roots may be added. The local leg
+//! verifies against the built-in roots too, unless `--local-insecure-tls` (local only: a self-signed
+//! development certificate).
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -39,10 +40,8 @@ pub fn verified_config(alpn_http1: bool) -> Arc<ClientConfig> {
     let cell = if alpn_http1 { &HTTP1 } else { &PLAIN };
     cell.get_or_init(|| {
         ensure_crypto_provider();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let mut cfg = ClientConfig::builder()
-            .with_root_certificates(roots)
+            .with_root_certificates(builtin_roots())
             .with_no_client_auth();
         if alpn_http1 {
             cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -50,6 +49,32 @@ pub fn verified_config(alpn_http1: bool) -> Arc<ClientConfig> {
         Arc::new(cfg)
     })
     .clone()
+}
+
+fn builtin_roots() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
+}
+
+/// The built-in roots plus `extra` ([`crate::trust`] decides when). Never cached, so nothing
+/// accepted with it (a resumable session included) outlives the connection.
+pub fn config_with_extra_roots(extra: Vec<CertificateDer<'static>>) -> Arc<ClientConfig> {
+    ensure_crypto_provider();
+    let mut roots = builtin_roots();
+    roots.add_parsable_certificates(extra);
+    Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+/// How many of `certs` can serve as roots.
+pub fn usable_roots(certs: &[CertificateDer<'static>]) -> usize {
+    rustls::RootCertStore::empty()
+        .add_parsable_certificates(certs.iter().cloned())
+        .0
 }
 
 /// A config that accepts any certificate: `--local-insecure-tls`, for the LOCAL leg only.
@@ -115,6 +140,10 @@ pub enum ConnectError {
     Connect(io::Error),
     Timeout,
     Tls(String),
+    /// The certificate chains to no root we accept (nothing else is known to be wrong with it).
+    UnknownIssuer,
+    /// The same, explained for the user by [`crate::trust`] (or its CA file can't be read).
+    Untrusted(String),
 }
 
 impl std::fmt::Display for ConnectError {
@@ -123,6 +152,10 @@ impl std::fmt::Display for ConnectError {
             ConnectError::Connect(e) => write!(f, "{e}"),
             ConnectError::Timeout => write!(f, "timed out"),
             ConnectError::Tls(e) => write!(f, "TLS: {e}"),
+            ConnectError::UnknownIssuer => {
+                write!(f, "the certificate is from an unknown issuer")
+            }
+            ConnectError::Untrusted(why) => write!(f, "{why}"),
         }
     }
 }
@@ -183,12 +216,21 @@ pub fn split_plain(tcp: TcpStream) -> io::Result<(ReadHalf, WriteHalf, Closer)> 
     Ok((Box::new(tcp), Box::new(w), Closer(Arc::new(c))))
 }
 
-/// Performs the TLS handshake on `tcp` (bounded by its timeouts), then splits it.
-pub fn split_tls(
-    tcp: TcpStream,
+fn is_unknown_issuer(e: &io::Error) -> bool {
+    matches!(
+        e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer
+        ))
+    )
+}
+
+/// Performs the TLS handshake with `host` on `tcp`, bounded by its timeouts.
+pub fn handshake(
+    tcp: &TcpStream,
     host: &str,
     config: Arc<ClientConfig>,
-) -> Result<(ReadHalf, WriteHalf, Closer), ConnectError> {
+) -> Result<ClientConnection, ConnectError> {
     let name = ServerName::try_from(host.to_string())
         .map_err(|_| ConnectError::Tls(format!("invalid TLS server name {host:?}")))?;
     let mut conn =
@@ -198,6 +240,7 @@ pub fn split_tls(
         match conn.complete_io(&mut hs) {
             Ok(_) => {}
             Err(e) if is_timeout(&e) => return Err(ConnectError::Timeout),
+            Err(e) if is_unknown_issuer(&e) => return Err(ConnectError::UnknownIssuer),
             Err(e) => {
                 // rustls reports certificate and protocol failures as InvalidData.
                 return Err(if e.kind() == io::ErrorKind::InvalidData {
@@ -208,6 +251,16 @@ pub fn split_tls(
             }
         }
     }
+    Ok(conn)
+}
+
+/// Performs the TLS handshake on `tcp` (bounded by its timeouts), then splits it.
+pub fn split_tls(
+    tcp: TcpStream,
+    host: &str,
+    config: Arc<ClientConfig>,
+) -> Result<(ReadHalf, WriteHalf, Closer), ConnectError> {
+    let conn = handshake(&tcp, host, config)?;
     let shared = Arc::new(TlsShared {
         conn: Mutex::new(conn),
         write_order: Mutex::new(tcp.try_clone().map_err(ConnectError::Connect)?),
@@ -499,7 +552,7 @@ mod tests {
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         assert!(matches!(
             split_tls(tcp, "localhost", verified_config(true)),
-            Err(ConnectError::Tls(_))
+            Err(ConnectError::UnknownIssuer)
         ));
         let _ = srv.join();
         // `--local-insecure-tls` accepts it.

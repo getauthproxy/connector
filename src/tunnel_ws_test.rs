@@ -283,7 +283,7 @@ fn welcome(max_frames_per_sec: u32) -> Vec<u8> {
 
 fn start_connector(app_port: u16) -> (Relay, std::thread::JoinHandle<Outcome>) {
     let (url, relay_rx) = start_relay();
-    let conn = ws::connect(&url, &[], SUBPROTOCOL, TIMEOUT).unwrap();
+    let conn = ws::connect(&url, &[], SUBPROTOCOL, TIMEOUT, &crate::trust::Trust::new()).unwrap();
     let cfg = Arc::new(RunConfig {
         target: Target::parse(&format!("http://127.0.0.1:{app_port}")).unwrap(),
         host_mode: HostMode::Rewrite,

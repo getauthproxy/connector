@@ -10,8 +10,13 @@ or by email to hello@authproxy.app with "Security" in the subject. Don't open a 
 
 These are bugs if they don't hold; reports are welcome.
 
-- **It only connects out.** One WebSocket to the AuthProxy relay, verified TLS (Mozilla roots
-  compiled in, no opt-out). It listens on no port.
+- **It only connects out.** One WebSocket to the AuthProxy relay, over TLS that is always
+  verified, plus HTTPS calls to the AuthProxy API when you sign in, and to GitHub when you run
+  `update`. It listens on no port.
+- **Only the CAs you accept.** The Mozilla roots compiled in, and nothing else unless you pass
+  `--system-ca` ([below](#networks-that-re-sign-tls)). `update` never accepts another CA. Expired
+  certificates and certificates for another host are always refused, and no credential is sent
+  before the certificate is verified.
 - **It only reaches its target.** Each request, and each WebSocket, goes to the `--to` origin,
   whatever the request says. The relay can't use it to reach other hosts on your network.
 - **No request smuggling.** Request heads are validated (methods, targets, header names and values:
@@ -26,6 +31,27 @@ These are bugs if they don't hold; reports are welcome.
 - **No telemetry.** The access log is printed in your own terminal only.
 
 The wire protocol is `authproxy-tunnel.v1`; `vectors/` is its executable specification.
+
+## Networks that re-sign TLS
+
+TLS is the only thing that authenticates AuthProxy to the connector: there is no second signature
+inside the tunnel, and the connector's credential is a bearer token. By default, a proxy that
+re-signs TLS is therefore refused. With `--system-ca`, you accept the CAs your system trusts, and
+anyone who can use one of them on the connector's network path can:
+
+- **read** every request and response in the tunnel: bodies, your app's cookies, and AuthProxy's
+  identity headers (who your visitors are);
+- **change** them, and **send your app requests of their own**, with any identity headers. They reach
+  only the `--to` origin. An app that verifies the
+  [signed identity JWT](https://authproxy.app/docs/signed-identity) refuses a made-up identity, but
+  the JWT doesn't cover the rest of the request, and a captured one works until it expires;
+- **use the connector's credentials**: a connector key is long-lived and lets its holder serve your
+  site from elsewhere until you revoke it; a connect ticket works once, within 60 seconds; a sign-in
+  exposes its access and refresh tokens, which act on your AuthProxy account within their scopes.
+
+They don't see your visitors' sign-in, which happens between the browser and AuthProxy. If you stop
+trusting that network, revoke the connector key, or run `authproxy-connector logout` from another
+network.
 
 ## Supported versions
 
