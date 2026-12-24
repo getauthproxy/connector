@@ -16,6 +16,7 @@ use crate::session;
 use crate::share;
 use crate::store::{self, Credentials};
 use crate::supervisor::{exit, Credential, Supervisor};
+use crate::trust::Trust;
 use crate::tunnel::{Control, HostMode, RunConfig};
 use std::sync::Arc;
 
@@ -52,6 +53,10 @@ OPTIONS
                           (env AUTHPROXY_CONNECTOR_HOST_HEADER)
   --takeover              Replace another connector that holds this site
   --local-insecure-tls    Don't verify the local target's certificate (local leg only)
+  --system-ca             On a network whose proxy re-signs TLS: also accept this system's CA
+                          roots (or SSL_CERT_FILE / SSL_CERT_DIR) for AuthProxy. Whoever runs
+                          that proxy can then read and change the tunnel's traffic and use
+                          its credentials (env AUTHPROXY_CONNECTOR_SYSTEM_CA=1)
   --quiet                 No access log
   --org <org>             The organization for `<port>` (when you belong to several)
   --name <name>           The project name for `<port>` (default: this directory's name)
@@ -80,6 +85,7 @@ pub struct Opts {
     pub key_env: Option<String>,
     pub key_file: Option<String>,
     pub local_insecure_tls: bool,
+    pub system_ca: bool,
     pub quiet: bool,
     pub staging: bool,
     pub org: Option<String>,
@@ -129,6 +135,15 @@ pub fn parse(argv: &[String]) -> Result<Opts, AppError> {
             }
             "--takeover" => o.takeover = true,
             "--local-insecure-tls" => o.local_insecure_tls = true,
+            "--system-ca" => {
+                if inline.is_some() {
+                    return Err(AppError::Usage(
+                        "--system-ca takes no value (leave it out to accept only the built-in CA roots)."
+                            .into(),
+                    ));
+                }
+                o.system_ca = true
+            }
             "--quiet" | "-q" => o.quiet = true,
             "--staging" => o.staging = true,
             "--verbose" | "-v" => o.verbose = true,
@@ -155,6 +170,7 @@ pub struct Deps<'a> {
     pub sleep: &'a dyn Fn(u64),
     pub now_ms: &'a dyn Fn() -> i128,
     pub ctl: Arc<Control>,
+    pub trust: &'a Trust,
 }
 
 pub fn run(argv: &[String], deps: &Deps) -> i32 {
@@ -186,6 +202,9 @@ fn dispatch(argv: &[String], deps: &Deps) -> Result<i32, AppError> {
         return Err(AppError::Usage(
             "--allow and --reset-allow go with `authproxy-connector <port>`.".into(),
         ));
+    }
+    if !matches!(cmd, Some("help" | "version")) {
+        deps.trust.configure(o.system_ca);
     }
     match cmd {
         None if has_key(&o).unwrap_or(false) => cmd_run(&o, None, &env, &http, deps),
@@ -287,6 +306,7 @@ fn cmd_run(
     deps: &Deps,
 ) -> Result<i32, AppError> {
     let cfg = Arc::new(run_config(o, None)?);
+    deps.trust.check()?;
     let key_env = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
     let credential = match api::load_key(o.key_file.as_deref(), key_env)? {
         Some(key) => {
@@ -327,6 +347,7 @@ fn supervise(
         ctl: deps.ctl.clone(),
         http,
         now_ms: deps.now_ms,
+        trust: deps.trust,
     }
     .run()
 }
@@ -358,6 +379,7 @@ fn cmd_port(
     let cfg = Arc::new(run_config(o, Some(target.clone()))?);
     // Checked before any sign-in or call, with the server's rules (it checks again).
     let allow = share::parse_allow(&o.allow)?;
+    deps.trust.check()?;
     if has_key(o)? {
         if !allow.is_empty() || o.reset_allow {
             return Err(AppError::Usage(
@@ -427,6 +449,7 @@ fn cmd_port(
 }
 
 fn cmd_login(env: &EnvConfig, http: &Http, deps: &Deps) -> Result<i32, AppError> {
+    deps.trust.check()?;
     let existing = store::load_credentials(&env.name);
     let mut client_id = match existing.as_ref().map(|c| c.client_id.clone()) {
         Some(id) => id,
@@ -583,6 +606,7 @@ mod tests {
             sleep: &|_| {},
             now_ms: &|| 0,
             ctl: Control::new(),
+            trust: &Trust::new(),
         };
         for a in [
             "run acme/x --to http://h --allow a@b.com",
@@ -602,6 +626,40 @@ mod tests {
         assert_eq!(run(&args("3000 --allow nodot"), &deps), exit::ERROR);
         assert_eq!(run(&args("login --allow a@b.com"), &deps), exit::USAGE);
         assert_eq!(run(&args("3000 --reset-allow=false"), &deps), exit::USAGE);
+    }
+
+    #[test]
+    fn system_ca_flag_and_a_broken_ca_file() {
+        assert!(parse(&args("run --system-ca")).unwrap().system_ca);
+        assert!(
+            matches!(parse(&args("run --system-ca=false")), Err(AppError::Usage(m)) if m.contains("no value"))
+        );
+        let _g = crate::testutil::env_lock();
+        let before = std::env::var_os("SSL_CERT_FILE");
+        std::env::set_var("SSL_CERT_FILE", "/nonexistent/corp.pem");
+        let deps = Deps {
+            transport: &|_| panic!("no call expected"),
+            sleep: &|_| {},
+            now_ms: &|| 0,
+            ctl: Control::new(),
+            trust: &Trust::new(),
+        };
+        // Before any connection, for every command that makes one.
+        for a in [
+            "run acme/x --to http://h --system-ca",
+            "3000 --system-ca",
+            "login --system-ca",
+        ] {
+            let r = dispatch(&args(a), &deps);
+            assert!(
+                matches!(r, Err(AppError::Usage(m)) if m.contains("/nonexistent/corp.pem")),
+                "{a}"
+            );
+        }
+        match before {
+            Some(v) => std::env::set_var("SSL_CERT_FILE", v),
+            None => std::env::remove_var("SSL_CERT_FILE"),
+        }
     }
 
     #[test]

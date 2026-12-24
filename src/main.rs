@@ -4,6 +4,7 @@ use authproxy_connector::cli::{run, Deps};
 use authproxy_connector::clock_now_ms;
 use authproxy_connector::httpcore::HttpRequest;
 use authproxy_connector::tls;
+use authproxy_connector::trust::Trust;
 use authproxy_connector::tunnel::Control;
 use authproxy_connector::update;
 use std::io::{BufRead, IsTerminal, Write};
@@ -30,12 +31,14 @@ fn main() {
     });
 
     let sleep = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
-    let transport = |req: &HttpRequest| tls::transport(req);
+    let trust = Trust::new();
+    let transport = |req: &HttpRequest| tls::transport(req, &trust);
     let deps = Deps {
         transport: &transport,
         sleep: &sleep,
         now_ms: &clock_now_ms,
         ctl,
+        trust: &trust,
     };
     std::process::exit(run(&argv, &deps));
 }
@@ -52,8 +55,9 @@ fn run_update(args: &[String], current_exe: Option<std::path::PathBuf>) -> i32 {
             Ok(_) => Some(line),
         }
     };
-    let get = |req: &HttpRequest| tls::transport(req);
-    let fetch = |req: &HttpRequest, max: usize| tls::fetch_bytes(req, max);
+    let trust = Trust::for_update();
+    let get = |req: &HttpRequest| tls::transport(req, &trust);
+    let fetch = |req: &HttpRequest, max: usize| tls::fetch_bytes(req, max, &trust);
     let env = |k: &str| std::env::var(k).ok();
     let find_program = |name: &str| update::find_in_path(name, std::env::var_os("PATH").as_deref());
     let version = authproxy_connector::config::cli_version();

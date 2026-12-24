@@ -3,7 +3,7 @@
 //! It holds one outbound WebSocket to AuthProxy's relay and serves each request the relay opens
 //! from a local app over HTTP/1.1, so the app needs no public URL (ADR-040). Everything is
 //! hand-written on the standard library except TLS and crypto (rustls + ring, with Mozilla's CA
-//! roots compiled in) and signal handling (ctrlc). See `README.md`.
+//! roots compiled in, and rustls-native-certs for `--system-ca`) and signal handling (ctrlc). See `README.md`.
 //!
 //! | Module | Role |
 //! |---|---|
@@ -11,6 +11,7 @@
 //! | [`ws`] | RFC 6455 client |
 //! | [`wsleg`] | the local leg of a tunnelled WebSocket (ADR-052) |
 //! | [`net`] | TCP/TLS streams a reader and a writer thread share |
+//! | [`trust`] | which CAs may vouch for AuthProxy: the built-in roots, `--system-ca` |
 //! | [`tunnel`] | one relay connection: the session thread and the stream workers |
 //! | [`http1`] | the local leg: HTTP/1.1 to the `--to` target |
 //! | [`supervisor`] | reconnects, back-off, close codes |
@@ -37,6 +38,7 @@ pub mod share;
 pub mod store;
 pub mod supervisor;
 pub mod tls;
+pub mod trust;
 pub mod tunnel;
 pub mod update;
 pub mod urlenc;

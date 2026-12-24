@@ -1,7 +1,7 @@
 //! The production network transport: a hand-written HTTP/1.1 client over a
 //! pure-Rust TLS stream (rustls + ring) with Mozilla CA roots compiled into the
-//! binary (webpki-roots). No `curl`, no system OpenSSL, no system trust store —
-//! so a static musl build depends on no system packages. Plain `http` is also
+//! binary (webpki-roots); the system's only with `--system-ca` (see [`crate::trust`]).
+//! No `curl`, no system OpenSSL, so a static musl build depends on no system packages. Plain `http` is also
 //! supported for the loopback dev override.
 //!
 //! Security posture mirrors the TS `fetch` config:
@@ -10,10 +10,11 @@
 //!   - a per-request connect/read timeout bounds a hung connection.
 
 use crate::httpcore::{HttpRequest, HttpResponse};
+use crate::net::{self, ConnectError};
+use crate::trust::Trust;
 use crate::urlenc;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Once};
+use std::net::TcpStream;
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -24,8 +25,8 @@ fn ioerr(msg: impl Into<String>) -> io::Error {
 }
 
 /// The real transport passed into `Http`.
-pub fn transport(req: &HttpRequest) -> io::Result<HttpResponse> {
-    let bytes = roundtrip(req, usize::MAX)?;
+pub fn transport(req: &HttpRequest, trust: &Trust) -> io::Result<HttpResponse> {
+    let bytes = roundtrip(req, usize::MAX, trust)?;
     let raw = parse_raw(&bytes)?;
     Ok(HttpResponse {
         status: raw.status,
@@ -44,9 +45,9 @@ pub struct BytesResponse {
 
 /// One request, the body kept as bytes, at most `max_body` bytes of it (a longer answer is an error, never a
 /// silently cut file). Redirects are not followed: the caller reads `Location` and decides.
-pub fn fetch_bytes(req: &HttpRequest, max_body: usize) -> io::Result<BytesResponse> {
+pub fn fetch_bytes(req: &HttpRequest, max_body: usize, trust: &Trust) -> io::Result<BytesResponse> {
     // Headers fit in far less than 64 KiB; the cap bounds what a hostile or broken server can make us buffer.
-    let bytes = roundtrip(req, max_body.saturating_add(64 * 1024))?;
+    let bytes = roundtrip(req, max_body.saturating_add(64 * 1024), trust)?;
     let raw = parse_raw(&bytes)?;
     if raw.truncated {
         return Err(ioerr("truncated response body"));
@@ -62,7 +63,7 @@ pub fn fetch_bytes(req: &HttpRequest, max_body: usize) -> io::Result<BytesRespon
 }
 
 /// Send `req` and read the raw answer, at most `max` bytes (more is an error).
-fn roundtrip(req: &HttpRequest, max: usize) -> io::Result<Vec<u8>> {
+fn roundtrip(req: &HttpRequest, max: usize, trust: &Trust) -> io::Result<Vec<u8>> {
     let (host, port) =
         urlenc::host_port_of(&req.url).ok_or_else(|| ioerr("invalid request URL"))?;
     let is_https = req.url.to_ascii_lowercase().starts_with("https://");
@@ -93,7 +94,7 @@ fn roundtrip(req: &HttpRequest, max: usize) -> io::Result<Vec<u8>> {
     }
 
     if is_https {
-        https_roundtrip(&host, port, &raw, max)
+        https_roundtrip(&host, port, &raw, max, trust)
     } else {
         http_roundtrip(&host, port, &raw, max)
     }
@@ -110,47 +111,44 @@ fn read_bounded(r: &mut dyn Read, max: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
-    let addr = (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| ioerr(format!("could not resolve {host}")))?;
-    let sock = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    sock.set_read_timeout(Some(IO_TIMEOUT))?;
-    sock.set_write_timeout(Some(IO_TIMEOUT))?;
+fn connect(host: &str, port: u16) -> Result<TcpStream, ConnectError> {
+    let sock = net::connect_tcp(host, port, CONNECT_TIMEOUT)?;
+    sock.set_read_timeout(Some(IO_TIMEOUT))
+        .and_then(|()| sock.set_write_timeout(Some(IO_TIMEOUT)))
+        .map_err(ConnectError::Connect)?;
     Ok(sock)
 }
 
+fn connect_error(e: ConnectError) -> io::Error {
+    match e {
+        ConnectError::Connect(e) => e,
+        ConnectError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "timed out"),
+        e => ioerr(e.to_string()),
+    }
+}
+
 fn http_roundtrip(host: &str, port: u16, raw: &[u8], max: usize) -> io::Result<Vec<u8>> {
-    let mut sock = connect(host, port)?;
+    let mut sock = connect(host, port).map_err(connect_error)?;
     sock.write_all(raw)?;
     sock.flush()?;
     read_bounded(&mut sock, max)
 }
 
-fn ensure_crypto_provider() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        // Install ring as the process-default crypto provider (aws-lc-rs is off).
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
-fn https_roundtrip(host: &str, port: u16, raw: &[u8], max: usize) -> io::Result<Vec<u8>> {
-    ensure_crypto_provider();
-
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-
-    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|_| ioerr(format!("invalid TLS server name: {host}")))?;
-    let mut conn = rustls::ClientConnection::new(Arc::new(config), server_name)
-        .map_err(|e| ioerr(format!("TLS setup failed: {e}")))?;
-
-    let mut sock = connect(host, port)?;
+fn https_roundtrip(
+    host: &str,
+    port: u16,
+    raw: &[u8],
+    max: usize,
+    trust: &Trust,
+) -> io::Result<Vec<u8>> {
+    // The request goes out only once the handshake, certificate included, is done.
+    let (mut sock, mut conn) = trust
+        .connect(host, |config| {
+            let sock = connect(host, port)?;
+            let conn = net::handshake(&sock, host, config)?;
+            Ok((sock, conn))
+        })
+        .map_err(connect_error)?;
     let mut tls = rustls::Stream::new(&mut conn, &mut sock);
 
     tls.write_all(raw)?;
@@ -332,7 +330,7 @@ mod tests {
             ],
             body: None,
         };
-        let res = transport(&req).expect("TLS round-trip should succeed");
+        let res = transport(&req, &Trust::new()).expect("TLS round-trip should succeed");
         eprintln!("live status = {}", res.status);
         assert_eq!(
             res.status, 401,

@@ -18,11 +18,13 @@ publish = false
 # Everything is hand-written on the standard library (the WebSocket client, HTTP/1.1, JSON, the
 # protocol engine, the device-grant login and the credential store) EXCEPT TLS and crypto: std has
 # none, so the connector uses a pure-Rust TLS stack (rustls + ring) with Mozilla's CA roots compiled
-# in (webpki-roots). No OpenSSL, no system trust store, so a static musl build needs no system
-# packages and the container image is `FROM scratch`.
+# in (webpki-roots). No OpenSSL, and the system's trust store only with `--system-ca`, so a static
+# musl build needs no system packages and the container image is `FROM scratch`.
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
+# `--system-ca` only: reads the system's CA roots, or SSL_CERT_FILE / SSL_CERT_DIR (src/trust.rs).
+rustls-native-certs = "0.8"
 # Already linked by rustls. Used directly for the OS random generator (WebSocket keys and masks)
 # and SHA-1 (only for the RFC 6455 Sec-WebSocket-Accept check).
 ring = "0.17"
