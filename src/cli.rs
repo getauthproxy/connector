@@ -650,10 +650,11 @@ mod tests {
             "3000 --system-ca",
             "login --system-ca",
         ] {
-            match dispatch(&args(a), &deps) {
-                Err(AppError::Usage(m)) => assert!(m.contains("/nonexistent/corp.pem"), "{m}"),
-                other => panic!("{a}: {other:?}"),
-            }
+            let r = dispatch(&args(a), &deps);
+            assert!(
+                matches!(r, Err(AppError::Usage(m)) if m.contains("/nonexistent/corp.pem")),
+                "{a}"
+            );
         }
         match before {
             Some(v) => std::env::set_var("SSL_CERT_FILE", v),
