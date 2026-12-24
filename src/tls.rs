@@ -14,7 +14,7 @@ use crate::net::{self, ConnectError};
 use crate::trust::Trust;
 use crate::urlenc;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -111,19 +111,24 @@ fn read_bounded(r: &mut dyn Read, max: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
-    let addr = (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| ioerr(format!("could not resolve {host}")))?;
-    let sock = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    sock.set_read_timeout(Some(IO_TIMEOUT))?;
-    sock.set_write_timeout(Some(IO_TIMEOUT))?;
+fn connect(host: &str, port: u16) -> Result<TcpStream, ConnectError> {
+    let sock = net::connect_tcp(host, port, CONNECT_TIMEOUT)?;
+    sock.set_read_timeout(Some(IO_TIMEOUT))
+        .and_then(|()| sock.set_write_timeout(Some(IO_TIMEOUT)))
+        .map_err(ConnectError::Connect)?;
     Ok(sock)
 }
 
+fn connect_error(e: ConnectError) -> io::Error {
+    match e {
+        ConnectError::Connect(e) => e,
+        ConnectError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "timed out"),
+        e => ioerr(e.to_string()),
+    }
+}
+
 fn http_roundtrip(host: &str, port: u16, raw: &[u8], max: usize) -> io::Result<Vec<u8>> {
-    let mut sock = connect(host, port)?;
+    let mut sock = connect(host, port).map_err(connect_error)?;
     sock.write_all(raw)?;
     sock.flush()?;
     read_bounded(&mut sock, max)
@@ -139,15 +144,11 @@ fn https_roundtrip(
     // The request goes out only once the handshake, certificate included, is done.
     let (mut sock, mut conn) = trust
         .connect(host, |config| {
-            let sock = connect(host, port).map_err(ConnectError::Connect)?;
+            let sock = connect(host, port)?;
             let conn = net::handshake(&sock, host, config)?;
             Ok((sock, conn))
         })
-        .map_err(|e| match e {
-            ConnectError::Connect(e) => e,
-            ConnectError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "timed out"),
-            e => ioerr(e.to_string()),
-        })?;
+        .map_err(connect_error)?;
     let mut tls = rustls::Stream::new(&mut conn, &mut sock);
 
     tls.write_all(raw)?;
