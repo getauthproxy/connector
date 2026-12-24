@@ -2,8 +2,8 @@
 
 Please report vulnerabilities privately, through GitHub's
 [private vulnerability reporting](https://github.com/getauthproxy/connector/security/advisories/new)
-or by email to hello@authproxy.app with "Security" in the subject. Don't open a public issue. The organization-wide policy
-(scope, response times, safe harbour) is in
+or by email to hello@authproxy.app with "Security" in the subject. Don't open a public issue. The
+organization-wide policy (what it covers, what to include in a report, how we handle it) is in
 [getauthproxy/.github](https://github.com/getauthproxy/.github/blob/main/SECURITY.md).
 
 ## What the connector guarantees
