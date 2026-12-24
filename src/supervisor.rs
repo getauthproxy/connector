@@ -13,6 +13,7 @@ use crate::httpcore::Http;
 use crate::log;
 use crate::notice;
 use crate::protocol::{self, close_action, sanitize_terminal_text, CloseAction, SUBPROTOCOL};
+use crate::proxy::Outbound;
 use crate::session;
 use crate::store;
 use crate::trust::Trust;
@@ -57,6 +58,7 @@ pub struct Supervisor<'a> {
     pub http: &'a Http<'a>,
     pub now_ms: &'a dyn Fn() -> i128,
     pub trust: &'a Trust,
+    pub outbound: &'a Outbound,
 }
 
 /// 0.5 s × 2ⁿ, capped at 30 s, ±20 % jitter (§5.3).
@@ -286,6 +288,12 @@ impl Supervisor<'_> {
 
     /// Runs until the tunnel must stop. Returns the process exit code.
     pub fn run(&self) -> i32 {
+        if let Some(proxy) = ws::parse_url(&self.env.tunnel_url)
+            .filter(|u| u.tls)
+            .and_then(|u| self.outbound.describe(&u.host, u.port))
+        {
+            log::info(&format!("Connecting through the proxy {proxy}."));
+        }
         let mut backoff = Backoff::default();
         let mut protocol_errors = 0u32;
         let mut abuse_closes = 0u32;
@@ -351,6 +359,7 @@ impl Supervisor<'_> {
                 SUBPROTOCOL,
                 CONNECT_TIMEOUT,
                 self.trust,
+                self.outbound,
             ) {
                 Err(HandshakeError::Refused {
                     status,

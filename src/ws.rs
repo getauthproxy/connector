@@ -11,6 +11,7 @@
 
 use crate::json::{self, Json};
 use crate::net::{self, Closer, ConnectError, ReadHalf, WriteHalf};
+use crate::proxy::Outbound;
 use crate::trust::Trust;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::io::{self, Read, Write};
@@ -177,13 +178,14 @@ fn host_header(u: &WsUrl) -> String {
 
 /// Opens the connection and performs the opening handshake. `headers` are extra request headers
 /// (`Authorization`, `User-Agent`, the tunnel's own); `protocol` is the one subprotocol offered.
-/// They are sent only once TLS is verified under `trust`.
+/// They are sent only once TLS is verified under `trust`, inside the proxy's tunnel if there is one.
 pub fn connect(
     url: &str,
     headers: &[(String, String)],
     protocol: &str,
     timeout: Duration,
     trust: &Trust,
+    outbound: &Outbound,
 ) -> Result<Connection, HandshakeError> {
     let u = parse_url(url).ok_or_else(|| HandshakeError::Protocol(format!("bad URL {url}")))?;
     for (k, v) in headers {
@@ -195,7 +197,7 @@ pub fn connect(
         }
     }
     let open = || {
-        let tcp = net::connect_tcp(&u.host, u.port, timeout)?;
+        let tcp = outbound.connect(&u.host, u.port, timeout)?;
         let _ = tcp.set_read_timeout(Some(timeout));
         let _ = tcp.set_write_timeout(Some(timeout));
         Ok(tcp)
@@ -206,11 +208,12 @@ pub fn connect(
         open().and_then(|tcp| net::split_plain(tcp).map_err(ConnectError::Connect))
     }
     .map_err(|e| {
-        HandshakeError::Connect(match e {
-            // Names the host itself.
-            ConnectError::Untrusted(why) => why,
+        let why = match e {
+            // These name the host themselves.
+            ConnectError::Untrusted(why) | ConnectError::Proxy(why) => why,
             e => format!("{}:{}: {e}", u.host, u.port),
-        })
+        };
+        HandshakeError::Connect(why + &outbound.note(&u.host, u.port))
     })?;
 
     let rng = SystemRandom::new();
@@ -800,6 +803,7 @@ mod tests {
             "p1",
             Duration::from_secs(5),
             &Trust::new(),
+            &Outbound::direct(),
         )
         .unwrap();
         assert_eq!(
@@ -832,7 +836,14 @@ mod tests {
             );
             s.write_all(resp.as_bytes()).unwrap();
         });
-        match connect(&url, &[], "p1", Duration::from_secs(5), &Trust::new()) {
+        match connect(
+            &url,
+            &[],
+            "p1",
+            Duration::from_secs(5),
+            &Trust::new(),
+            &Outbound::direct(),
+        ) {
             Err(HandshakeError::Refused {
                 status,
                 body,
@@ -853,7 +864,14 @@ mod tests {
             s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: nope\r\nSec-WebSocket-Protocol: p1\r\n\r\n").unwrap();
         });
         assert!(matches!(
-            connect(&url, &[], "p1", Duration::from_secs(5), &Trust::new()),
+            connect(
+                &url,
+                &[],
+                "p1",
+                Duration::from_secs(5),
+                &Trust::new(),
+                &Outbound::direct()
+            ),
             Err(HandshakeError::Protocol(_))
         ));
         let url = serve(|mut s| {
@@ -865,7 +883,14 @@ mod tests {
             s.write_all(resp.as_bytes()).unwrap();
         });
         assert!(matches!(
-            connect(&url, &[], "p1", Duration::from_secs(5), &Trust::new()),
+            connect(
+                &url,
+                &[],
+                "p1",
+                Duration::from_secs(5),
+                &Trust::new(),
+                &Outbound::direct()
+            ),
             Err(HandshakeError::Protocol(_))
         ));
     }
@@ -882,7 +907,15 @@ mod tests {
             out.extend_from_slice(&[0x82, 0x81, 1, 2, 3, 4, 0]);
             s.write_all(&out).unwrap();
         });
-        let mut c = connect(&url, &[], "p1", Duration::from_secs(5), &Trust::new()).unwrap();
+        let mut c = connect(
+            &url,
+            &[],
+            "p1",
+            Duration::from_secs(5),
+            &Trust::new(),
+            &Outbound::direct(),
+        )
+        .unwrap();
         assert!(c.reader.read_message().is_err());
 
         let url = serve(|mut s| {
@@ -896,7 +929,15 @@ mod tests {
             out.extend_from_slice(&(u64::MAX).to_be_bytes());
             s.write_all(&out).unwrap();
         });
-        let mut c = connect(&url, &[], "p1", Duration::from_secs(5), &Trust::new()).unwrap();
+        let mut c = connect(
+            &url,
+            &[],
+            "p1",
+            Duration::from_secs(5),
+            &Trust::new(),
+            &Outbound::direct(),
+        )
+        .unwrap();
         assert!(c.reader.read_message().is_err());
     }
 
@@ -908,7 +949,8 @@ mod tests {
                 &[("X".into(), "a\r\nb: c".into())],
                 "p1",
                 Duration::from_millis(50),
-                &Trust::new()
+                &Trust::new(),
+                &Outbound::direct()
             ),
             Err(HandshakeError::Protocol(_))
         ));

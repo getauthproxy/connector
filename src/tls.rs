@@ -11,6 +11,7 @@
 
 use crate::httpcore::{HttpRequest, HttpResponse};
 use crate::net::{self, ConnectError};
+use crate::proxy::Outbound;
 use crate::trust::Trust;
 use crate::urlenc;
 use std::io::{self, Read, Write};
@@ -25,8 +26,12 @@ fn ioerr(msg: impl Into<String>) -> io::Error {
 }
 
 /// The real transport passed into `Http`.
-pub fn transport(req: &HttpRequest, trust: &Trust) -> io::Result<HttpResponse> {
-    let bytes = roundtrip(req, usize::MAX, trust)?;
+pub fn transport(
+    req: &HttpRequest,
+    trust: &Trust,
+    outbound: &Outbound,
+) -> io::Result<HttpResponse> {
+    let bytes = roundtrip(req, usize::MAX, trust, outbound)?;
     let raw = parse_raw(&bytes)?;
     Ok(HttpResponse {
         status: raw.status,
@@ -45,9 +50,14 @@ pub struct BytesResponse {
 
 /// One request, the body kept as bytes, at most `max_body` bytes of it (a longer answer is an error, never a
 /// silently cut file). Redirects are not followed: the caller reads `Location` and decides.
-pub fn fetch_bytes(req: &HttpRequest, max_body: usize, trust: &Trust) -> io::Result<BytesResponse> {
+pub fn fetch_bytes(
+    req: &HttpRequest,
+    max_body: usize,
+    trust: &Trust,
+    outbound: &Outbound,
+) -> io::Result<BytesResponse> {
     // Headers fit in far less than 64 KiB; the cap bounds what a hostile or broken server can make us buffer.
-    let bytes = roundtrip(req, max_body.saturating_add(64 * 1024), trust)?;
+    let bytes = roundtrip(req, max_body.saturating_add(64 * 1024), trust, outbound)?;
     let raw = parse_raw(&bytes)?;
     if raw.truncated {
         return Err(ioerr("truncated response body"));
@@ -63,7 +73,12 @@ pub fn fetch_bytes(req: &HttpRequest, max_body: usize, trust: &Trust) -> io::Res
 }
 
 /// Send `req` and read the raw answer, at most `max` bytes (more is an error).
-fn roundtrip(req: &HttpRequest, max: usize, trust: &Trust) -> io::Result<Vec<u8>> {
+fn roundtrip(
+    req: &HttpRequest,
+    max: usize,
+    trust: &Trust,
+    outbound: &Outbound,
+) -> io::Result<Vec<u8>> {
     let (host, port) =
         urlenc::host_port_of(&req.url).ok_or_else(|| ioerr("invalid request URL"))?;
     let is_https = req.url.to_ascii_lowercase().starts_with("https://");
@@ -94,7 +109,7 @@ fn roundtrip(req: &HttpRequest, max: usize, trust: &Trust) -> io::Result<Vec<u8>
     }
 
     if is_https {
-        https_roundtrip(&host, port, &raw, max, trust)
+        https_roundtrip(&host, port, &raw, max, trust, outbound)
     } else {
         http_roundtrip(&host, port, &raw, max)
     }
@@ -111,8 +126,8 @@ fn read_bounded(r: &mut dyn Read, max: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn connect(host: &str, port: u16) -> Result<TcpStream, ConnectError> {
-    let sock = net::connect_tcp(host, port, CONNECT_TIMEOUT)?;
+fn connect(host: &str, port: u16, outbound: &Outbound) -> Result<TcpStream, ConnectError> {
+    let sock = outbound.connect(host, port, CONNECT_TIMEOUT)?;
     sock.set_read_timeout(Some(IO_TIMEOUT))
         .and_then(|()| sock.set_write_timeout(Some(IO_TIMEOUT)))
         .map_err(ConnectError::Connect)?;
@@ -128,7 +143,8 @@ fn connect_error(e: ConnectError) -> io::Error {
 }
 
 fn http_roundtrip(host: &str, port: u16, raw: &[u8], max: usize) -> io::Result<Vec<u8>> {
-    let mut sock = connect(host, port).map_err(connect_error)?;
+    // Loopback only (see `config`), so never through a proxy.
+    let mut sock = connect(host, port, &Outbound::direct()).map_err(connect_error)?;
     sock.write_all(raw)?;
     sock.flush()?;
     read_bounded(&mut sock, max)
@@ -140,15 +156,20 @@ fn https_roundtrip(
     raw: &[u8],
     max: usize,
     trust: &Trust,
+    outbound: &Outbound,
 ) -> io::Result<Vec<u8>> {
     // The request goes out only once the handshake, certificate included, is done.
     let (mut sock, mut conn) = trust
         .connect(host, |config| {
-            let sock = connect(host, port)?;
+            let sock = connect(host, port, outbound)?;
             let conn = net::handshake(&sock, host, config)?;
             Ok((sock, conn))
         })
-        .map_err(connect_error)?;
+        .map_err(connect_error)
+        .map_err(|e| match outbound.note(host, port) {
+            note if note.is_empty() => e,
+            note => ioerr(format!("{e}{note}")),
+        })?;
     let mut tls = rustls::Stream::new(&mut conn, &mut sock);
 
     tls.write_all(raw)?;
@@ -330,7 +351,8 @@ mod tests {
             ],
             body: None,
         };
-        let res = transport(&req, &Trust::new()).expect("TLS round-trip should succeed");
+        let res = transport(&req, &Trust::new(), &Outbound::direct())
+            .expect("TLS round-trip should succeed");
         eprintln!("live status = {}", res.status);
         assert_eq!(
             res.status, 401,

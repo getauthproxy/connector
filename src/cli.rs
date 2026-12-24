@@ -12,6 +12,7 @@ use crate::httpcore::Http;
 use crate::log;
 use crate::oauth::{self, PollHooks};
 use crate::protocol::sanitize_terminal_text;
+use crate::proxy::Outbound;
 use crate::session;
 use crate::share;
 use crate::store::{self, Credentials};
@@ -68,6 +69,10 @@ OPTIONS
 EXIT CODES
   0 stopped  1 error  2 usage  3 credential or site refused  4 log in again
   5 another connector holds the site  6 upgrade the connector  10 `update --check`: an update exists
+
+PROXY
+  HTTPS_PROXY or ALL_PROXY (http://[user:password@]host:port) and NO_PROXY apply to the
+  connections to AuthProxy and to `update`, never to your app. http:// proxies only.
 
 UPDATE NOTICE
   An older connector says so in its log at the first connect (AUTHPROXY_NO_UPDATE_NOTICE=1: off).
@@ -171,6 +176,7 @@ pub struct Deps<'a> {
     pub now_ms: &'a dyn Fn() -> i128,
     pub ctl: Arc<Control>,
     pub trust: &'a Trust,
+    pub outbound: &'a Outbound,
 }
 
 pub fn run(argv: &[String], deps: &Deps) -> i32 {
@@ -205,6 +211,9 @@ fn dispatch(argv: &[String], deps: &Deps) -> Result<i32, AppError> {
     }
     if !matches!(cmd, Some("help" | "version")) {
         deps.trust.configure(o.system_ca);
+        if let Some(w) = deps.outbound.warning() {
+            log::warn(&w);
+        }
     }
     match cmd {
         None if has_key(&o).unwrap_or(false) => cmd_run(&o, None, &env, &http, deps),
@@ -348,6 +357,7 @@ fn supervise(
         http,
         now_ms: deps.now_ms,
         trust: deps.trust,
+        outbound: deps.outbound,
     }
     .run()
 }
@@ -607,6 +617,7 @@ mod tests {
             now_ms: &|| 0,
             ctl: Control::new(),
             trust: &Trust::new(),
+            outbound: &Outbound::direct(),
         };
         for a in [
             "run acme/x --to http://h --allow a@b.com",
@@ -643,6 +654,7 @@ mod tests {
             now_ms: &|| 0,
             ctl: Control::new(),
             trust: &Trust::new(),
+            outbound: &Outbound::direct(),
         };
         // Before any connection, for every command that makes one.
         for a in [

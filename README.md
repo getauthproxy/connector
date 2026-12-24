@@ -345,7 +345,31 @@ docker run -d --restart unless-stopped -e AUTHPROXY_CONNECTOR_KEY \
 - **Such a proxy must also let WebSockets through.** Some don't until they are configured to (Squid,
   for example, answers HTTP 426), and only the network's administrator can fix that. The connector
   says so when it gets that answer.
-- The connector doesn't use an explicit proxy (`HTTPS_PROXY`): it needs a direct route to port 443.
+
+### Outbound proxies
+
+On a network that only lets traffic out through an HTTP proxy, set the usual variables:
+
+```bash
+export HTTPS_PROXY=http://proxy.example.com:3128      # or http://user:password@…
+export NO_PROXY=internal.example.com
+```
+
+- They apply to the connections to AuthProxy (the relay, sign-in, tickets) and to
+  `authproxy-connector update`. **Your app is never reached through the proxy**, whatever they say.
+  *Changed after 0.4.0*, which ignored them: if `HTTPS_PROXY` is already set where the connector runs,
+  it now goes through that proxy, and says so when it starts.
+- The first one set wins: `https_proxy`, `HTTPS_PROXY`, `all_proxy`, `ALL_PROXY`. `NO_PROXY` (or
+  `no_proxy`) lists, separated by commas, hosts to reach directly: `example.com` covers its subdomains
+  too, as do `.example.com` and `*.example.com`; `example.com:443` covers one port; `*` is everything.
+- TLS goes through the proxy unopened (HTTP `CONNECT`), verified as without one. If the proxy re-signs
+  TLS, see [above](#networks-that-re-sign-tls).
+- A user name and password in the URL (percent-encoded where needed) go to that proxy only, with Basic
+  authentication over an unencrypted connection, and are never printed.
+- Not supported: SOCKS, proxies reached over TLS (`https://`), PAC files, and NTLM or Kerberos
+  authentication. A value that can't be used is ignored with a warning, and the connector connects
+  directly.
+- A proxy that refuses (HTTP 403 or 407, for example) is named in the log, and the connector retries.
 
 ### Exit codes
 
@@ -375,6 +399,7 @@ specification, shared with the relay; `cargo test` runs all of it. In this repos
 | `src/protocol/` | Frames, heads, NOTICE, the terminal sanitizer, and the sans-IO connector engine |
 | `src/ws.rs` | RFC 6455 client |
 | `src/net.rs` | TCP/TLS streams shared by a reader and a writer thread |
+| `src/proxy.rs` | Outbound HTTP proxies (`HTTPS_PROXY`), never for your app |
 | `src/trust.rs` | Which CAs may vouch for AuthProxy: the built-in roots, `--system-ca` |
 | `src/tunnel.rs` | One relay connection: the session thread and one worker per request |
 | `src/http1.rs` | The local leg: HTTP/1.1 to your app |

@@ -12,7 +12,8 @@ These are bugs if they don't hold; reports are welcome.
 
 - **It only connects out.** One WebSocket to the AuthProxy relay, over TLS that is always
   verified, plus HTTPS calls to the AuthProxy API when you sign in, and to GitHub when you run
-  `update`. It listens on no port.
+  `update`. With `HTTPS_PROXY` set, these go through that proxy, which carries the TLS without
+  opening it; its user name and password are sent to it alone. It listens on no port.
 - **Only the CAs you accept.** The Mozilla roots compiled in, and nothing else unless you pass
   `--system-ca` ([below](#networks-that-re-sign-tls)). `update` never accepts another CA. Expired
   certificates and certificates for another host are always refused, and no credential is sent

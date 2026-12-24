@@ -232,4 +232,4 @@ fn load_named(
 
 #[cfg(test)]
 #[path = "trust_test.rs"]
-mod tests;
+pub(crate) mod tests;

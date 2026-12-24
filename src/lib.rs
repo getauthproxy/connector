@@ -11,6 +11,7 @@
 //! | [`ws`] | RFC 6455 client |
 //! | [`wsleg`] | the local leg of a tunnelled WebSocket (ADR-052) |
 //! | [`net`] | TCP/TLS streams a reader and a writer thread share |
+//! | [`proxy`] | `HTTPS_PROXY` and friends: `CONNECT`, never for the local leg |
 //! | [`trust`] | which CAs may vouch for AuthProxy: the built-in roots, `--system-ca` |
 //! | [`tunnel`] | one relay connection: the session thread and the stream workers |
 //! | [`http1`] | the local leg: HTTP/1.1 to the `--to` target |
@@ -33,6 +34,7 @@ pub mod net;
 pub mod notice;
 pub mod oauth;
 pub mod protocol;
+pub mod proxy;
 pub mod session;
 pub mod share;
 pub mod store;
