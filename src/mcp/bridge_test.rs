@@ -337,6 +337,58 @@ fn a_session_has_its_own_program_and_belongs_to_its_caller() {
 }
 
 #[test]
+fn a_caller_without_a_name_starts_nothing() {
+    let b = bridge("normal");
+    let ask = |method: &str, body: &str, named: &[(&str, &str)]| {
+        let headers: Vec<_> = [("content-type", "application/json")]
+            .iter()
+            .chain(named)
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect();
+        b.handle(&Request {
+            method,
+            target: "/mcp",
+            headers: &headers,
+            body: body.as_bytes(),
+        })
+    };
+    let nobody: [&[(&str, &str)]; 4] = [
+        &[],
+        &[("x-auth-user-id", ""), ("x-auth-service", " ")],
+        &[("x-auth-anonymous", "1")],
+        &[("x-auth-email", "ada@example.com")],
+    ];
+    for named in nobody {
+        let a = answer(ask("POST", INITIALIZE, named));
+        assert_eq!(a.status, 401, "{named:?}");
+        let said = String::from_utf8(a.body).unwrap();
+        assert!(said.contains("did not say who is calling"), "{said}");
+    }
+    assert_eq!(programs(&b), 0, "nothing was started");
+
+    // Nor does it reach a session that runs.
+    let s = open(&b, "ada");
+    for method in ["POST", "GET", "DELETE"] {
+        let a = answer(ask(
+            method,
+            &call_body(1, "count"),
+            &[("mcp-session-id", &s)],
+        ));
+        assert_eq!(a.status, 401, "{method}");
+    }
+    assert_eq!(programs(&b), 1);
+
+    // A service account is somebody.
+    let service = &[("x-auth-service", "ci")];
+    match ask("POST", INITIALIZE, service) {
+        Reply::Full { status, .. } => assert_eq!(status, 200),
+        Reply::Events(_) => {}
+    }
+    assert_eq!(programs(&b), 2);
+    b.shutdown();
+}
+
+#[test]
 fn requests_that_are_refused() {
     let b = bridge("normal");
     let s = open(&b, "ada");
@@ -376,9 +428,9 @@ fn requests_that_are_refused() {
         ("x-auth-user-id", "ada"),
     );
     let session = ("mcp-session-id", s.as_str());
-    assert_eq!(with("/other", &[json]), 404);
-    assert_eq!(with("/mcp", &[("content-type", "text/plain")]), 415);
-    assert_eq!(with("/mcp", &[]), 415);
+    assert_eq!(with("/other", &[json, me]), 404);
+    assert_eq!(with("/mcp", &[me, ("content-type", "text/plain")]), 415);
+    assert_eq!(with("/mcp", &[me]), 415);
     assert_eq!(
         with("/mcp", &[json, me, session, ("accept", "text/html")]),
         406

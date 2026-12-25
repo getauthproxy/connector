@@ -316,6 +316,8 @@ authproxy-connector run acme/notes --mcp -- npx -y @modelcontextprotocol/server-
 
 - **One program per MCP session.** Two people, or two conversations, never share one. A session belongs to
   the person who opened it.
+- **Signed-in callers only.** A request in which AuthProxy names no one gets a 401 and starts nothing: a public
+  path, if the site is changed to another type, or an MCP server whose identity headers are turned off.
 - **The program can't see who is calling:** stdio has no place for it. AuthProxy's access log shows it.
 - **At most 8 programs at once** (`--mcp-max`). When all are in use, a new session stops the one of the same
   person that has been idle the longest, then anyone's idle for 5 minutes, else it is refused (503).

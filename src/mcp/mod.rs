@@ -9,7 +9,8 @@
 //!   there: another program or a web page on this computer has nothing to connect to.
 //! - **One program per MCP session**, so two callers never share its state. A session belongs to the
 //!   caller who opened it: AuthProxy names them in `X-Auth-User-Id`, after removing any such header
-//!   a client sent, and nothing else can reach the bridge.
+//!   a client sent, and nothing else can reach the bridge. A request that names nobody is refused
+//!   before anything else happens.
 //! - **The program lives shorter than its session.** After a crash, a long idle time or an eviction,
 //!   the next request starts it again and replays the client's own handshake. If it then describes
 //!   itself differently, the session ends: the client must not go on with what it learnt before.
@@ -74,6 +75,11 @@ pub struct Timing {
     pub crash_window: Duration,
 }
 
+/// A site changed to another type can have public paths, and a gateway can be told to send no identity.
+const ANONYMOUS: &str = "AuthProxy did not say who is calling, so nothing was started: this program runs on somebody's \
+    computer, for signed-in callers only. Its owner can remove the public path, or turn on the identity headers of this \
+    MCP server.";
+
 impl Default for Timing {
     fn default() -> Self {
         Timing {
@@ -116,6 +122,13 @@ impl Request<'_> {
             self.header("x-auth-user-id").unwrap_or_default(),
             self.header("x-auth-service").unwrap_or_default()
         )
+    }
+
+    /// AuthProxy named nobody: such callers can't be told apart, and may be anybody.
+    fn is_anonymous(&self) -> bool {
+        ["x-auth-user-id", "x-auth-service"]
+            .iter()
+            .all(|h| self.header(h).is_none_or(|v| v.is_empty()))
     }
 }
 
@@ -711,6 +724,9 @@ impl Bridge {
                 "text/plain; charset=utf-8",
                 b"The MCP endpoint is /mcp.\n".to_vec(),
             );
+        }
+        if req.is_anonymous() {
+            return refuse(401, "null", -32000, ANONYMOUS);
         }
         if self.stopping() {
             return refuse(503, "null", -32000, "This server is stopping.");
