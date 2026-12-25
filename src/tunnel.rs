@@ -63,8 +63,9 @@ const MCP_KEEPALIVE: Duration = Duration::from_secs(30);
 /// How the `Host` header reaches the local app (§3.8).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HostMode {
-    /// `Host` (and a same-site `Origin`) become the target's; the public host goes in
-    /// `X-Forwarded-Host`.
+    /// The app sees its own local address: `Host` always, and on a request with the site's own `Origin` also
+    /// `Origin`, `X-Forwarded-Host` and the site's `Referer`. Page loads keep the public host in
+    /// `X-Forwarded-Host`, and `X-Forwarded-Proto` is always `https`.
     Rewrite,
     /// Keep the public host and origin.
     Preserve,
@@ -1475,41 +1476,161 @@ fn is_hop_by_hop(name: &[u8]) -> bool {
     )
 }
 
+/// The address the client used. `X-Forwarded-Host` is set by AuthProxy on every request (a client's own is
+/// dropped there), and names the site's custom domain when it was used; WELCOME only knows the permanent
+/// address, the fallback.
+fn request_public(incoming: &[Header], welcome: &Public) -> Public {
+    let mut named = incoming.iter().filter(|(k, _)| k == b"x-forwarded-host");
+    let (Some((_, v)), None) = (named.next(), named.next()) else {
+        return welcome.clone();
+    };
+    match std::str::from_utf8(v) {
+        Ok(host)
+            if !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':')) =>
+        {
+            Public {
+                host: host.to_ascii_lowercase(),
+                origin: format!("https://{}", host.to_ascii_lowercase()),
+            }
+        }
+        _ => welcome.clone(),
+    }
+}
+
+/// The site's own page sent it: one `Origin`, the address the client used.
+fn is_own_request(incoming: &[Header], public: &Public) -> bool {
+    let mut origins = incoming.iter().filter(|(k, _)| k == b"origin");
+    matches!((origins.next(), origins.next()), (Some((_, v)), None)
+        if v.eq_ignore_ascii_case(public.origin.as_bytes()))
+}
+
+/// The app refused a form that the site's own page sent, with a status frameworks use for a wrong address.
+/// It may have another reason (a permission, a wrong field), so this is only worth a hint.
+fn refused_own_form(method: &str, incoming: &[Header], public: &Public, status: u16) -> bool {
+    let form = incoming.iter().any(|(k, v)| {
+        let v = v.to_ascii_lowercase();
+        k == b"content-type"
+            && (v.starts_with(b"application/x-www-form-urlencoded")
+                || v.starts_with(b"multipart/form-data"))
+    });
+    matches!(status, 403 | 422)
+        && !matches!(method, "GET" | "HEAD")
+        && form
+        && is_own_request(incoming, public)
+}
+
 /// Builds the local request headers: Host, Origin and the forwarding headers (§3.8).
-pub fn local_request_headers(
+///
+/// Apps accept a form, a server action or a WebSocket only from their own address: they compare `Origin` with
+/// `Host`, or with the forwarded host. In rewrite mode, on a request with the site's own `Origin`, all of them
+/// (and the site's `Referer`) therefore name the target. Every other request keeps the public host in
+/// `X-Forwarded-Host`, so that links in pages stay right. A cross-site `Origin` stays as it is, with the public
+/// host: the app's own check still refuses it.
+///
+/// `X-Forwarded-Proto` stays `https`, whatever the target's scheme. The visitor is on https, and an app that is
+/// told `http` drops its `Secure` cookies (so a sign-in silently fails) or redirects to https. The price: an app
+/// that also compares the scheme (Rails, SvelteKit, Sinatra, Django with `SECURE_PROXY_SSL_HEADER`, Open WebUI) still
+/// refuses with an http target, and needs `preserve`.
+fn local_request_headers(
     incoming: &[Header],
     mode: HostMode,
     target: &Target,
-    public_host: &str,
-    public_origin: &str,
+    public: &Public,
 ) -> Vec<Header> {
     let mut out: Vec<Header> = Vec::with_capacity(incoming.len() + 3);
+    let as_target = mode == HostMode::Rewrite && is_own_request(incoming, public);
     let host = match mode {
         HostMode::Rewrite => target.authority(),
-        HostMode::Preserve => public_host.to_string(),
+        HostMode::Preserve => public.host.clone(),
     };
     out.push((b"host".to_vec(), host.into_bytes()));
     for (k, v) in incoming {
         match k.as_slice() {
-            b"host" | b"x-forwarded-host" | b"x-forwarded-proto" | b"connection" => continue,
-            b"origin" if mode == HostMode::Rewrite => {
-                // Only the public site's own origin becomes the target's: a cross-site Origin
-                // stays as it is, so the app's CSRF check still refuses it.
-                if v.eq_ignore_ascii_case(public_origin.as_bytes()) {
-                    out.push((k.clone(), target.origin().into_bytes()));
-                } else {
-                    out.push((k.clone(), v.clone()));
+            b"host" | b"x-forwarded-host" | b"x-forwarded-proto" | b"x-forwarded-port"
+            | b"connection" => continue,
+            b"origin" if as_target => out.push((k.clone(), target.origin().into_bytes())),
+            b"referer" if as_target => {
+                let n = public.origin.len();
+                let ours = v.len() >= n
+                    && v[..n].eq_ignore_ascii_case(public.origin.as_bytes())
+                    && matches!(v.get(n), None | Some(b'/'));
+                let mut value = v.clone();
+                if ours {
+                    // The scheme of `X-Forwarded-Proto`: Flask-WTF compares the two.
+                    value = format!("https://{}", target.authority()).into_bytes();
+                    value.extend_from_slice(&v[n..]);
                 }
+                out.push((k.clone(), value));
             }
             _ => out.push((k.clone(), v.clone())),
         }
     }
-    out.push((
-        b"x-forwarded-host".to_vec(),
-        public_host.as_bytes().to_vec(),
-    ));
+    let host = if as_target {
+        target.authority()
+    } else {
+        public.host.clone()
+    };
+    out.push((b"x-forwarded-host".to_vec(), host.into_bytes()));
     out.push((b"x-forwarded-proto".to_vec(), b"https".to_vec()));
     out
+}
+
+/// In rewrite mode, a `Location` that names the target, as the browser must see it; None = leave it alone.
+///
+/// The scheme doesn't count (an app that trusts `X-Forwarded-Proto` says `https://localhost:3000`), the port
+/// does, and the loopback names are one. The result is always on the site itself. A request sent again to its
+/// own address (a GET, or any method with 307 or 308) is left alone: rewriting it would loop.
+fn public_location(
+    location: &[u8],
+    target: &Target,
+    public_origin: &str,
+    (method, request_target): (&str, &str),
+    status: u16,
+) -> Option<Vec<u8>> {
+    let raw = std::str::from_utf8(location).ok()?;
+    let lower = raw.to_ascii_lowercase();
+    let (scheme_port, at) = if lower.starts_with("https://") {
+        (443, 8)
+    } else if lower.starts_with("http://") {
+        (80, 7)
+    } else if lower.starts_with("//") {
+        (if target.tls { 443 } else { 80 }, 2)
+    } else {
+        return None;
+    };
+    let after = &raw[at..];
+    let end = after.find(['/', '?', '#', '\\']).unwrap_or(after.len());
+    let (authority, rest) = after.split_at(end);
+    if rest.starts_with('\\') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !p.contains(']') => (h, p.parse::<u16>().ok()?),
+        _ => (authority, scheme_port),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = |h: &str| {
+        matches!(
+            h.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "::1"
+        )
+    };
+    let same_host =
+        host.eq_ignore_ascii_case(&target.host) || (loopback(host) && loopback(&target.host));
+    if !same_host || port != target.port {
+        return None;
+    }
+    let slash = if rest.starts_with('/') { "" } else { "/" };
+    let path = format!("{slash}{rest}");
+    let asked = path.split('#').next().unwrap_or_default();
+    let same_method = matches!(method, "GET" | "HEAD") || matches!(status, 307 | 308);
+    if same_method && asked == request_target {
+        return None;
+    }
+    Some(format!("{public_origin}{path}").into_bytes())
 }
 
 /// The response head for the relay: lowercase names, hop-by-hop and `content-length` dropped,
@@ -1577,6 +1698,7 @@ pub fn cookie_drop_reason(set_cookie: &[u8]) -> Option<&'static str> {
 }
 
 static COOKIE_WARNED: AtomicBool = AtomicBool::new(false);
+static FORM_HINTED: AtomicBool = AtomicBool::new(false);
 
 impl Worker {
     fn fail(&self, code: u16) {
@@ -1713,8 +1835,7 @@ impl Worker {
             &self.head.headers,
             self.cfg.host_mode,
             t,
-            &self.public.host,
-            &self.public.origin,
+            &request_public(&self.head.headers, &self.public),
         );
         let raw = http1::request_head(&self.head.method, &self.head.target, &headers, framing);
         if write_half.write_all(&raw).is_err() {
@@ -1735,7 +1856,7 @@ impl Worker {
         });
 
         // 4. The response.
-        let result = self.respond(read_half, &closer);
+        let result = self.respond(t, read_half, &closer);
         if let Some(Ok(h)) = uploader {
             // The upload thread ends when the body ends or the stream is dropped.
             drop(h);
@@ -1872,18 +1993,19 @@ impl Worker {
         }
     }
 
-    fn respond(&self, read_half: net::ReadHalf, closer: &Closer) -> Served {
+    fn respond(&self, t: &Target, read_half: net::ReadHalf, closer: &Closer) -> Served {
         let mut r = ResponseReader::new(read_half);
         let head = match r.read_head() {
             Ok(h) => h,
             Err(e) => return self.read_failed(e, None),
         };
-        self.forward_response(r, head, closer)
+        self.forward_response(t, r, head, closer)
     }
 
     /// Sends the app's response (its head is read) to the relay: HEAD, then the body as DATA.
     fn forward_response(
         &self,
+        t: &Target,
         mut r: ResponseReader,
         head: http1::ResponseHead,
         closer: &Closer,
@@ -1907,7 +2029,32 @@ impl Worker {
             }
         }
         let empty = kind == BodyKind::Empty;
-        let relay_head = relay_response_head(status, head.headers);
+        let mut relay_head = relay_response_head(status, head.headers);
+        if self.cfg.host_mode == HostMode::Rewrite {
+            let public = request_public(&self.head.headers, &self.public);
+            if refused_own_form(&self.head.method, &self.head.headers, &public, status)
+                && !FORM_HINTED.swap(true, Ordering::Relaxed)
+            {
+                log::warn(&format!(
+                    "your app answered {status} to a form from your site's own pages. If it refused the form's address (Rails, SvelteKit and some Django apps do), use --host-header preserve. Shown once. See https://authproxy.app/docs/tunnel#host-and-origin-headers"
+                ));
+            }
+            for (_, v) in relay_head
+                .headers
+                .iter_mut()
+                .filter(|(k, _)| k == b"location")
+            {
+                if let Some(l) = public_location(
+                    v,
+                    t,
+                    &public.origin,
+                    (&self.head.method, &self.head.target),
+                    status,
+                ) {
+                    *v = l;
+                }
+            }
+        }
         if self
             .tx
             .send(Input::Head {
@@ -2086,8 +2233,7 @@ impl Worker {
             &self.head.headers,
             self.cfg.host_mode,
             t,
-            &self.public.host,
-            &self.public.origin,
+            &request_public(&self.head.headers, &self.public),
         );
         let offered = wsleg::offered_protocols(&self.head.headers);
         let raw = wsleg::handshake_request(&self.head.target, &headers, &key);
@@ -2116,7 +2262,7 @@ impl Worker {
         };
         if head.status != 101 {
             // A refusal: back to the client as an ordinary response.
-            let out = self.forward_response(r, head, &closer);
+            let out = self.forward_response(t, r, head, &closer);
             closer.close();
             return Err(out);
         }
@@ -2267,61 +2413,296 @@ mod tests {
         (k.as_bytes().to_vec(), v.as_bytes().to_vec())
     }
 
-    #[test]
-    fn rewrite_mode_rewrites_host_and_same_site_origin() {
-        let t = Target::parse("http://localhost:3000").unwrap();
+    const PUB: &str = "https://app-x7k.on.authproxy.app";
+
+    /// The headers an app compares, after the rules: host, origin, forwarded host, proto, referer.
+    fn seen(mode: HostMode, to: &str, incoming: &[Header]) -> Vec<Option<String>> {
         let out = local_request_headers(
-            &[
-                h("host", "app-x7k.on.authproxy.app"),
-                h("origin", "https://app-x7k.on.authproxy.app"),
-                h("x-forwarded-for", "203.0.113.7"),
-                h("x-forwarded-host", "spoofed"),
-                h("cookie", "a=b"),
-            ],
-            HostMode::Rewrite,
-            &t,
-            "app-x7k.on.authproxy.app",
-            "https://app-x7k.on.authproxy.app",
+            incoming,
+            mode,
+            &Target::parse(to).unwrap(),
+            &request_public(incoming, &public_of(PUB)),
+        );
+        [
+            "host",
+            "origin",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "referer",
+        ]
+        .iter()
+        .map(|n| {
+            let all: Vec<_> = out.iter().filter(|(k, _)| k == n.as_bytes()).collect();
+            assert!(all.len() <= 1, "{n} sent twice");
+            all.first()
+                .map(|(_, v)| String::from_utf8(v.clone()).unwrap())
+        })
+        .collect()
+    }
+    fn some(v: [&str; 5]) -> Vec<Option<String>> {
+        v.iter()
+            .map(|x| (!x.is_empty()).then(|| x.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn rewrite_mode_gives_one_address_to_the_sites_own_requests() {
+        let own = [
+            h("host", "x"),
+            h("origin", PUB),
+            h("referer", &format!("{PUB}/form?x=1")),
+            h("x-forwarded-host", "app-x7k.on.authproxy.app"),
+            h("x-forwarded-proto", "https"),
+            h("x-forwarded-port", "8443"),
+        ];
+        assert_eq!(
+            seen(HostMode::Rewrite, "http://localhost:3000", &own),
+            some([
+                "localhost:3000",
+                "http://localhost:3000",
+                "localhost:3000",
+                "https",
+                "https://localhost:3000/form?x=1"
+            ])
         );
         assert_eq!(
-            out,
-            vec![
-                h("host", "localhost:3000"),
-                h("origin", "http://localhost:3000"),
-                h("x-forwarded-for", "203.0.113.7"),
-                h("cookie", "a=b"),
-                h("x-forwarded-host", "app-x7k.on.authproxy.app"),
-                h("x-forwarded-proto", "https"),
-            ]
+            seen(HostMode::Rewrite, "https://127.0.0.1:8443", &own),
+            some([
+                "127.0.0.1:8443",
+                "https://127.0.0.1:8443",
+                "127.0.0.1:8443",
+                "https",
+                "https://127.0.0.1:8443/form?x=1"
+            ])
         );
-    }
-
-    #[test]
-    fn rewrite_mode_keeps_a_cross_site_origin() {
-        let t = Target::parse("http://localhost:3000").unwrap();
+        assert_eq!(
+            seen(HostMode::Preserve, "http://localhost:3000", &own),
+            some([
+                "app-x7k.on.authproxy.app",
+                PUB,
+                "app-x7k.on.authproxy.app",
+                "https",
+                &format!("{PUB}/form?x=1")
+            ])
+        );
         let out = local_request_headers(
-            &[h("origin", "https://evil.example")],
+            &own,
             HostMode::Rewrite,
-            &t,
-            "app.on.authproxy.app",
-            "https://app.on.authproxy.app",
+            &Target::parse("3000").unwrap(),
+            &public_of(PUB),
         );
-        assert!(out.contains(&h("origin", "https://evil.example")));
-        assert!(out.contains(&h("host", "localhost:3000")));
+        assert!(!out.iter().any(|(k, _)| k == b"x-forwarded-port"));
     }
 
     #[test]
-    fn preserve_mode_keeps_public_host_and_origin() {
-        let t = Target::parse("https://127.0.0.1:8443").unwrap();
-        let out = local_request_headers(
-            &[h("origin", "https://app.on.authproxy.app")],
-            HostMode::Preserve,
-            &t,
-            "app.on.authproxy.app",
-            "https://app.on.authproxy.app",
+    fn rewrite_mode_leaves_every_other_request_public() {
+        // A page load: no Origin, and its Referer stays.
+        assert_eq!(
+            seen(
+                HostMode::Rewrite,
+                "3000",
+                &[h("referer", &format!("{PUB}/x"))]
+            ),
+            some([
+                "localhost:3000",
+                "",
+                "app-x7k.on.authproxy.app",
+                "https",
+                &format!("{PUB}/x")
+            ])
         );
-        assert_eq!(out[0], h("host", "app.on.authproxy.app"));
-        assert!(out.contains(&h("origin", "https://app.on.authproxy.app")));
+        // Another site never becomes the app itself, whatever else it sends.
+        for evil in [
+            "https://evil.example",
+            "null",
+            "https://app-x7k.on.authproxy.app.evil.example",
+            "http://app-x7k.on.authproxy.app",
+        ] {
+            assert_eq!(
+                seen(
+                    HostMode::Rewrite,
+                    "3000",
+                    &[h("origin", evil), h("referer", &format!("{PUB}/x"))]
+                ),
+                some([
+                    "localhost:3000",
+                    evil,
+                    "app-x7k.on.authproxy.app",
+                    "https",
+                    &format!("{PUB}/x")
+                ])
+            );
+        }
+        // Two Origin headers: neither is trusted.
+        let two = local_request_headers(
+            &[h("origin", PUB), h("origin", "https://evil.example")],
+            HostMode::Rewrite,
+            &Target::parse("3000").unwrap(),
+            &public_of(PUB),
+        );
+        assert!(two.contains(&h("origin", PUB)) && two.contains(&h("x-forwarded-proto", "https")));
+        // Someone else's Referer on the site's own request.
+        for r in [
+            "https://evil.example/x",
+            "https://app-x7k.on.authproxy.app.evil.example/x",
+        ] {
+            assert_eq!(
+                seen(
+                    HostMode::Rewrite,
+                    "3000",
+                    &[h("origin", PUB), h("referer", r)]
+                )[4]
+                .as_deref(),
+                Some(r)
+            );
+        }
+    }
+
+    #[test]
+    fn a_custom_domain_is_the_sites_own_address_too() {
+        let custom = [
+            h("origin", "https://admin.acme.com"),
+            h("x-forwarded-host", "admin.acme.com"),
+        ];
+        assert_eq!(
+            seen(HostMode::Rewrite, "3000", &custom),
+            some([
+                "localhost:3000",
+                "http://localhost:3000",
+                "localhost:3000",
+                "https",
+                ""
+            ])
+        );
+        assert_eq!(
+            seen(HostMode::Preserve, "3000", &custom),
+            some([
+                "admin.acme.com",
+                "https://admin.acme.com",
+                "admin.acme.com",
+                "https",
+                ""
+            ])
+        );
+        // The other address of the same site is another site to it.
+        assert_eq!(
+            seen(
+                HostMode::Rewrite,
+                "3000",
+                &[h("origin", PUB), h("x-forwarded-host", "admin.acme.com")]
+            )[1]
+            .as_deref(),
+            Some(PUB)
+        );
+        // Not a host name, or named twice: WELCOME's address.
+        for bad in [
+            vec![h("x-forwarded-host", "a b")],
+            vec![h("x-forwarded-host", "")],
+            vec![
+                h("x-forwarded-host", "a.com"),
+                h("x-forwarded-host", "b.com"),
+            ],
+        ] {
+            assert_eq!(request_public(&bad, &public_of(PUB)).origin, PUB);
+        }
+    }
+
+    #[test]
+    fn a_hint_is_for_a_refused_form_of_the_sites_own_pages() {
+        let form = |origin: &str, kind: &str| [h("origin", origin), h("content-type", kind)];
+        let hinted = |method: &str, headers: &[Header], status: u16| {
+            refused_own_form(method, headers, &public_of(PUB), status)
+        };
+        let own = form(PUB, "application/x-www-form-urlencoded; charset=UTF-8");
+        assert!(hinted("POST", &own, 422) && hinted("PATCH", &own, 403));
+        assert!(hinted(
+            "POST",
+            &form(PUB, "multipart/form-data; boundary=x"),
+            403
+        ));
+        assert!(!hinted("POST", &own, 200) && !hinted("POST", &own, 401));
+        assert!(!hinted("GET", &own, 403));
+        // An API's validation errors, and what an app is right to refuse.
+        assert!(!hinted("POST", &form(PUB, "application/json"), 422));
+        let evil = form("https://evil.example", "application/x-www-form-urlencoded");
+        assert!(!hinted("POST", &evil, 403));
+        assert!(!hinted("POST", &own[1..], 403));
+    }
+
+    #[test]
+    fn a_location_that_names_the_target_becomes_the_sites() {
+        let answer = |to: &str, l: &str, method: &str, status: u16| {
+            public_location(
+                l.as_bytes(),
+                &Target::parse(to).unwrap(),
+                PUB,
+                (method, "/f?a=1"),
+                status,
+            )
+            .map(|v| String::from_utf8(v).unwrap())
+        };
+        let map = |to: &str, l: &str, method: &str| answer(to, l, method, 302);
+        for (from, path) in [
+            ("http://localhost:3000/done?x=1#y", "/done?x=1#y"),
+            ("https://localhost:3000/done", "/done"),
+            ("HTTP://LOCALHOST:3000/Done", "/Done"),
+            ("http://127.0.0.1:3000/done", "/done"),
+            ("http://[::1]:3000/done", "/done"),
+            ("//localhost:3000/done", "/done"),
+            ("http://localhost:3000", "/"),
+            ("http://localhost:3000?q=1", "/?q=1"),
+            ("http://localhost:3000//evil.example/x", "//evil.example/x"),
+            ("http://localhost:3000/f?a=1", "/f?a=1"),
+        ] {
+            assert_eq!(
+                map("3000", from, "POST"),
+                Some(format!("{PUB}{path}")),
+                "{from}"
+            );
+        }
+        for from in [
+            "/done",
+            "done",
+            "",
+            "?x",
+            "http://localhost/done",
+            "http://localhost:3001/x",
+            "https://example.com:3000/x",
+            "http://localhost:3000.evil.example/x",
+            "http://localhost.evil.example:3000/",
+            "http://localhost:3000\\@evil.example",
+            "https://idp.example/a?redirect_uri=http://localhost:3000/cb",
+            "myapp://localhost:3000/x",
+            "http://localhost:99999/",
+        ] {
+            assert_eq!(map("3000", from, "POST"), None, "{from}");
+        }
+        // A name in front of the host (built here: a secret scanner takes the whole URL for a password).
+        let named = ["http://localhost:3000", "evil.example/x"].join("@");
+        assert_eq!(map("3000", &named, "POST"), None);
+        // A GET sent to its own address would loop.
+        assert_eq!(map("3000", "https://localhost:3000/f?a=1#z", "GET"), None);
+        assert_eq!(
+            map("3000", "http://localhost:3000/f?a=2", "GET"),
+            Some(format!("{PUB}/f?a=2"))
+        );
+        // So would a POST that must stay a POST (Rails' force_ssl); after a 302 or 303 it becomes a GET.
+        for status in [307, 308] {
+            assert_eq!(
+                answer("3000", "https://localhost:3000/f?a=1", "POST", status),
+                None
+            );
+            assert_eq!(
+                answer("3000", "https://localhost:3000/g", "POST", status),
+                Some(format!("{PUB}/g"))
+            );
+        }
+        // Default ports, and a target that isn't this machine.
+        assert_eq!(
+            map("https://nas.lan", "https://nas.lan/x", "POST"),
+            Some(format!("{PUB}/x"))
+        );
+        assert_eq!(map("https://nas.lan", "https://localhost/x", "POST"), None);
     }
 
     #[test]

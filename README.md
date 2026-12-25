@@ -231,7 +231,7 @@ authproxy-connector version | help
 | Option | Environment | Meaning |
 |---|---|---|
 | `--to <url>` | `AUTHPROXY_CONNECTOR_TO` | The local app: `http(s)://host[:port]`, an origin with no path. The connector only ever connects there |
-| `--host-header rewrite\|preserve` | `AUTHPROXY_CONNECTOR_HOST_HEADER` | `rewrite` (default): `Host` becomes the target's, and so does `Origin` when it is the site's own (so CSRF checks in Django, Rails or Express pass); the public host is in `X-Forwarded-Host`. `preserve`: keep both public |
+| `--host-header rewrite\|preserve` | `AUTHPROXY_CONNECTOR_HOST_HEADER` | `rewrite` (default): your app sees its own local address. `Host` is always the target's. On a form, a `fetch` or a WebSocket from the site's own pages, `Origin`, `X-Forwarded-Host` and `Referer` name the target too, so the checks of Next.js, n8n, Django, Express and others pass; page loads keep the public host in `X-Forwarded-Host`. `X-Forwarded-Proto` is always `https`, as for your visitors. A redirect to the target becomes one to the site. `preserve`: the public address everywhere, for an app configured with it, and for apps that also compare the scheme: Rails, SvelteKit, Sinatra, Open WebUI, and Django with `SECURE_PROXY_SSL_HEADER` |
 | `--key-env <VAR>` | | Read the connector key from `VAR` instead of `AUTHPROXY_CONNECTOR_KEY` |
 | `--key-file <path>` | `AUTHPROXY_CONNECTOR_KEY_FILE` | Read the connector key from a file |
 | `--takeover` | | Replace a connector with another identity that holds the site (its admins get an email) |

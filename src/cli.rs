@@ -53,8 +53,9 @@ CREDENTIALS
 
 OPTIONS
   --to <url>              Local target, http(s)://host[:port] (env AUTHPROXY_CONNECTOR_TO)
-  --host-header <mode>    rewrite (default: Host and a same-site Origin become the
-                          target's) | preserve (keep the public host and origin)
+  --host-header <mode>    rewrite (default: the app sees its own local address) |
+                          preserve (it sees the site's: for an app configured with
+                          that address, and for Rails, SvelteKit or Open WebUI)
                           (env AUTHPROXY_CONNECTOR_HOST_HEADER)
   --mcp -- <program> …    Instead of --to: run this program for each MCP session and serve it at
                           /mcp. Whoever may sign in to the site can use all it can do, with your
