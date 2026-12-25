@@ -58,8 +58,8 @@ const WS_TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HostMode {
     /// The app sees its own local address: `Host` always, and on a request with the site's own `Origin` also
-    /// `Origin`, `X-Forwarded-Host`, `X-Forwarded-Proto` and the site's `Referer`. Page loads keep the public
-    /// host in `X-Forwarded-Host`.
+    /// `Origin`, `X-Forwarded-Host` and the site's `Referer`. Page loads keep the public host in
+    /// `X-Forwarded-Host`, and `X-Forwarded-Proto` is always `https`.
     Rewrite,
     /// Keep the public host and origin.
     Preserve,
@@ -1476,13 +1476,40 @@ fn request_public(incoming: &[Header], welcome: &Public) -> Public {
     }
 }
 
+/// The site's own page sent it: one `Origin`, the address the client used.
+fn is_own_request(incoming: &[Header], public: &Public) -> bool {
+    let mut origins = incoming.iter().filter(|(k, _)| k == b"origin");
+    matches!((origins.next(), origins.next()), (Some((_, v)), None)
+        if v.eq_ignore_ascii_case(public.origin.as_bytes()))
+}
+
+/// The app refused a form that the site's own page sent, with a status frameworks use for a wrong address.
+/// It may have another reason (a permission, a wrong field), so this is only worth a hint.
+fn refused_own_form(method: &str, incoming: &[Header], public: &Public, status: u16) -> bool {
+    let form = incoming.iter().any(|(k, v)| {
+        let v = v.to_ascii_lowercase();
+        k == b"content-type"
+            && (v.starts_with(b"application/x-www-form-urlencoded")
+                || v.starts_with(b"multipart/form-data"))
+    });
+    matches!(status, 403 | 422)
+        && !matches!(method, "GET" | "HEAD")
+        && form
+        && is_own_request(incoming, public)
+}
+
 /// Builds the local request headers: Host, Origin and the forwarding headers (§3.8).
 ///
 /// Apps accept a form, a server action or a WebSocket only from their own address: they compare `Origin` with
-/// `Host`, or with the forwarded host and scheme. In rewrite mode, on a request with the site's own `Origin`,
-/// all of them (and the site's `Referer`) therefore name the target. Every other request keeps the public host
-/// and `https` in the forwarded headers, so that links in pages stay right. A cross-site `Origin` stays as it
-/// is, with the public host: the app's own check still refuses it.
+/// `Host`, or with the forwarded host. In rewrite mode, on a request with the site's own `Origin`, all of them
+/// (and the site's `Referer`) therefore name the target. Every other request keeps the public host in
+/// `X-Forwarded-Host`, so that links in pages stay right. A cross-site `Origin` stays as it is, with the public
+/// host: the app's own check still refuses it.
+///
+/// `X-Forwarded-Proto` stays `https`, whatever the target's scheme. The visitor is on https, and an app that is
+/// told `http` drops its `Secure` cookies (so a sign-in silently fails) or redirects to https. The price: an app
+/// that also compares the scheme (Rails, SvelteKit, Sinatra, Django with `SECURE_PROXY_SSL_HEADER`, Open WebUI) still
+/// refuses with an http target, and needs `preserve`.
 fn local_request_headers(
     incoming: &[Header],
     mode: HostMode,
@@ -1490,10 +1517,7 @@ fn local_request_headers(
     public: &Public,
 ) -> Vec<Header> {
     let mut out: Vec<Header> = Vec::with_capacity(incoming.len() + 3);
-    let is_own = |v: &[u8]| v.eq_ignore_ascii_case(public.origin.as_bytes());
-    let mut origins = incoming.iter().filter(|(k, _)| k == b"origin");
-    let as_target = mode == HostMode::Rewrite
-        && matches!((origins.next(), origins.next()), (Some((_, v)), None) if is_own(v));
+    let as_target = mode == HostMode::Rewrite && is_own_request(incoming, public);
     let host = match mode {
         HostMode::Rewrite => target.authority(),
         HostMode::Preserve => public.host.clone(),
@@ -1506,10 +1530,13 @@ fn local_request_headers(
             b"origin" if as_target => out.push((k.clone(), target.origin().into_bytes())),
             b"referer" if as_target => {
                 let n = public.origin.len();
-                let ours = v.len() >= n && is_own(&v[..n]) && matches!(v.get(n), None | Some(b'/'));
+                let ours = v.len() >= n
+                    && v[..n].eq_ignore_ascii_case(public.origin.as_bytes())
+                    && matches!(v.get(n), None | Some(b'/'));
                 let mut value = v.clone();
                 if ours {
-                    value = target.origin().into_bytes();
+                    // The scheme of `X-Forwarded-Proto`: Flask-WTF compares the two.
+                    value = format!("https://{}", target.authority()).into_bytes();
                     value.extend_from_slice(&v[n..]);
                 }
                 out.push((k.clone(), value));
@@ -1517,16 +1544,13 @@ fn local_request_headers(
             _ => out.push((k.clone(), v.clone())),
         }
     }
-    let (host, proto) = if as_target {
-        (
-            target.authority(),
-            if target.tls { "https" } else { "http" },
-        )
+    let host = if as_target {
+        target.authority()
     } else {
-        (public.host.clone(), "https")
+        public.host.clone()
     };
     out.push((b"x-forwarded-host".to_vec(), host.into_bytes()));
-    out.push((b"x-forwarded-proto".to_vec(), proto.into()));
+    out.push((b"x-forwarded-proto".to_vec(), b"https".to_vec()));
     out
 }
 
@@ -1650,6 +1674,7 @@ pub fn cookie_drop_reason(set_cookie: &[u8]) -> Option<&'static str> {
 }
 
 static COOKIE_WARNED: AtomicBool = AtomicBool::new(false);
+static FORM_HINTED: AtomicBool = AtomicBool::new(false);
 
 impl Worker {
     fn fail(&self, code: u16) {
@@ -1853,6 +1878,13 @@ impl Worker {
         let mut relay_head = relay_response_head(status, head.headers);
         if self.cfg.host_mode == HostMode::Rewrite {
             let public = request_public(&self.head.headers, &self.public);
+            if refused_own_form(&self.head.method, &self.head.headers, &public, status)
+                && !FORM_HINTED.swap(true, Ordering::Relaxed)
+            {
+                log::warn(&format!(
+                    "your app answered {status} to a form from your site's own pages. If it refused the form's address (Rails, SvelteKit and some Django apps do), use --host-header preserve. Shown once. See https://authproxy.app/docs/tunnel#host-and-origin-headers"
+                ));
+            }
             for (_, v) in relay_head
                 .headers
                 .iter_mut()
@@ -2263,8 +2295,8 @@ mod tests {
                 "localhost:3000",
                 "http://localhost:3000",
                 "localhost:3000",
-                "http",
-                "http://localhost:3000/form?x=1"
+                "https",
+                "https://localhost:3000/form?x=1"
             ])
         );
         assert_eq!(
@@ -2372,7 +2404,7 @@ mod tests {
                 "localhost:3000",
                 "http://localhost:3000",
                 "localhost:3000",
-                "http",
+                "https",
                 ""
             ])
         );
@@ -2407,6 +2439,28 @@ mod tests {
         ] {
             assert_eq!(request_public(&bad, &public_of(PUB)).origin, PUB);
         }
+    }
+
+    #[test]
+    fn a_hint_is_for_a_refused_form_of_the_sites_own_pages() {
+        let form = |origin: &str, kind: &str| [h("origin", origin), h("content-type", kind)];
+        let hinted = |method: &str, headers: &[Header], status: u16| {
+            refused_own_form(method, headers, &public_of(PUB), status)
+        };
+        let own = form(PUB, "application/x-www-form-urlencoded; charset=UTF-8");
+        assert!(hinted("POST", &own, 422) && hinted("PATCH", &own, 403));
+        assert!(hinted(
+            "POST",
+            &form(PUB, "multipart/form-data; boundary=x"),
+            403
+        ));
+        assert!(!hinted("POST", &own, 200) && !hinted("POST", &own, 401));
+        assert!(!hinted("GET", &own, 403));
+        // An API's validation errors, and what an app is right to refuse.
+        assert!(!hinted("POST", &form(PUB, "application/json"), 422));
+        let evil = form("https://evil.example", "application/x-www-form-urlencoded");
+        assert!(!hinted("POST", &evil, 403));
+        assert!(!hinted("POST", &own[1..], 403));
     }
 
     #[test]

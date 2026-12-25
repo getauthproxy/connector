@@ -387,7 +387,7 @@ fn websockets_through_the_tunnel() {
         header(&req, "x-forwarded-host"),
         Some(format!("127.0.0.1:{app_port}").as_str())
     );
-    assert_eq!(header(&req, "x-forwarded-proto"), Some("http"));
+    assert_eq!(header(&req, "x-forwarded-proto"), Some("https"));
     assert_eq!(header(&req, "sec-websocket-protocol"), Some("chat, other"));
     assert_eq!(header(&req, "sec-websocket-version"), Some("13"));
     assert!(header(&req, "sec-websocket-extensions").is_none());
