@@ -22,6 +22,7 @@
 use crate::config;
 use crate::http1::{self, BodyKind, ReadError, RequestFraming, ResponseReader, Target};
 use crate::log;
+use crate::mcp::{self, Bridge};
 use crate::net::{self, Closer};
 use crate::protocol::{
     self, format_notice, forwardable_ws_close_code, reset_code, ws_close_code, ConnectorSession,
@@ -54,6 +55,11 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// the app's socket is closed (an app that doesn't read would block that write forever).
 const WS_TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// `--mcp`: how often a response stream looks whether its client left or the connector stops.
+const MCP_POLL: Duration = Duration::from_secs(1);
+/// `--mcp`: a comment on a stream quiet for this long, well under the relay's 15 idle minutes.
+const MCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
 /// How the `Host` header reaches the local app (§3.8).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HostMode {
@@ -64,9 +70,27 @@ pub enum HostMode {
     Preserve,
 }
 
+/// Where requests go.
+#[derive(Debug, Clone)]
+pub enum Local {
+    /// The `--to` origin, over HTTP/1.1.
+    Http(Target),
+    /// `--mcp`: the owner's program, in this process ([`crate::mcp`]).
+    Mcp(Arc<Bridge>),
+}
+
+impl std::fmt::Display for Local {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Local::Http(t) => write!(f, "{}", t.origin()),
+            Local::Mcp(b) => write!(f, "{} (MCP over stdio)", b.name()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunConfig {
-    pub target: Target,
+    pub local: Local,
     pub host_mode: HostMode,
     pub local_insecure_tls: bool,
     pub access_log: bool,
@@ -1564,7 +1588,10 @@ impl Worker {
 
     fn run(self, body_rx: Option<Receiver<Body>>) {
         let started = Instant::now();
-        let outcome = self.serve(body_rx);
+        let outcome = match &self.cfg.local {
+            Local::Http(t) => self.serve(t, body_rx),
+            Local::Mcp(b) => self.serve_mcp(b, body_rx),
+        };
         if self.cfg.access_log {
             let ms = started.elapsed().as_millis();
             let target = truncate(&self.head.target, 120);
@@ -1601,8 +1628,7 @@ impl Worker {
 
     /// Connects to the configured target, and only to it (§3.8). On failure the stream is
     /// already RESET and the access-log outcome is returned.
-    fn connect(&self) -> Result<(net::ReadHalf, net::WriteHalf, Closer), Served> {
-        let t = &self.cfg.target;
+    fn connect(&self, t: &Target) -> Result<(net::ReadHalf, net::WriteHalf, Closer), Served> {
         let tcp = match net::connect_tcp(&t.host, t.port, LOCAL_CONNECT_TIMEOUT) {
             Ok(s) => s,
             Err(e) => {
@@ -1659,10 +1685,9 @@ impl Worker {
         Ok((read_half, write_half, closer))
     }
 
-    fn serve(&self, body_rx: Option<Receiver<Body>>) -> Served {
-        let t = &self.cfg.target;
+    fn serve(&self, t: &Target, body_rx: Option<Receiver<Body>>) -> Served {
         // 1. Connect.
-        let (read_half, mut write_half, closer) = match self.connect() {
+        let (read_half, mut write_half, closer) = match self.connect(t) {
             Ok(c) => c,
             Err(outcome) => return outcome,
         };
@@ -1717,6 +1742,134 @@ impl Worker {
         }
         closer.close();
         result
+    }
+
+    /// `--mcp`: the request goes to the owner's program, in this process.
+    fn serve_mcp(&self, bridge: &Arc<Bridge>, body_rx: Option<Receiver<Body>>) -> Served {
+        let mut body = Vec::new();
+        let mut too_large = false;
+        if let Some(rx) = &body_rx {
+            loop {
+                match rx.recv() {
+                    Ok(Body::Data(d)) => {
+                        let n = d.len() as u64;
+                        too_large |= body.len() + d.len() > mcp::MAX_MESSAGE;
+                        if too_large {
+                            // Read to its end all the same: the credit goes back.
+                            body = Vec::new();
+                        } else {
+                            body.extend_from_slice(&d);
+                        }
+                        let stream = self.stream;
+                        if self.tx.send(Input::Consumed { stream, n }).is_err() {
+                            return Served::Cancelled(None);
+                        }
+                    }
+                    Ok(Body::End) => break,
+                    Err(_) => return Served::Cancelled(None),
+                }
+            }
+        }
+        let reply = if too_large {
+            mcp::too_large()
+        } else {
+            bridge.handle(&mcp::Request {
+                method: &self.head.method,
+                target: &self.head.target,
+                headers: &self.head.headers,
+                body: &body,
+            })
+        };
+        let bytes_of = |headers: mcp::Headers| -> Vec<Header> {
+            headers
+                .into_iter()
+                .map(|(k, v)| (k.as_bytes().to_vec(), v.into_bytes()))
+                .collect()
+        };
+        match reply {
+            mcp::Reply::Full {
+                status,
+                headers,
+                body,
+            } => {
+                let headers = bytes_of(headers);
+                if !self.send_head(status, headers, body.is_empty()) {
+                    return Served::Cancelled(Some(status));
+                }
+                let n = body.len() as u64;
+                if n > 0 && !self.send_body(&body, true) {
+                    return Served::Cancelled(Some(status));
+                }
+                Served::Done { status, bytes: n }
+            }
+            mcp::Reply::Events(events) => {
+                let headers = bytes_of(vec![
+                    ("content-type", "text/event-stream".into()),
+                    ("cache-control", "no-cache, no-transform".into()),
+                    ("x-accel-buffering", "no".into()),
+                ]);
+                // At once: the relay waits 120 s for a head, and a tool may take longer.
+                if !self.send_head(200, headers, false) {
+                    return Served::Cancelled(Some(200));
+                }
+                self.stream_events(bridge, &events)
+            }
+        }
+    }
+
+    fn stream_events(&self, bridge: &Bridge, events: &mcp::Events) -> Served {
+        let mut bytes = 0u64;
+        let mut quiet_since = Instant::now();
+        loop {
+            if self.budget.cancelled() {
+                return Served::Cancelled(Some(200));
+            }
+            let event = match events.next(MCP_POLL) {
+                mcp::Next::Event(e) => e,
+                mcp::Next::Idle if events.standing && bridge.stopping() => Vec::new(),
+                mcp::Next::Idle if quiet_since.elapsed() >= MCP_KEEPALIVE => {
+                    b": keepalive\n\n".to_vec()
+                }
+                mcp::Next::Idle => continue,
+                mcp::Next::End => Vec::new(),
+            };
+            let end = event.is_empty();
+            if !self.send_body(&event, end) {
+                return Served::Cancelled(Some(200));
+            }
+            if end {
+                return Served::Done { status: 200, bytes };
+            }
+            bytes += event.len() as u64;
+            quiet_since = Instant::now();
+        }
+    }
+
+    fn send_head(&self, status: u16, headers: Vec<Header>, end: bool) -> bool {
+        let head = ResponseHead { status, headers };
+        let stream = self.stream;
+        self.tx.send(Input::Head { stream, head, end }).is_ok()
+    }
+
+    /// `end`: these are the last bytes (there may be none). False when the client left.
+    fn send_body(&self, bytes: &[u8], end: bool) -> bool {
+        let mut rest = bytes;
+        loop {
+            let (now, later) = rest.split_at(rest.len().min(protocol::MAX_PAYLOAD));
+            let last = later.is_empty();
+            let data = Input::Data {
+                stream: self.stream,
+                data: now.to_vec(),
+                end: end && last,
+            };
+            if !self.budget.acquire(now.len()) || self.tx.send(data).is_err() {
+                return false;
+            }
+            if last {
+                return true;
+            }
+            rest = later;
+        }
     }
 
     fn respond(&self, read_half: net::ReadHalf, closer: &Closer) -> Served {
@@ -1840,7 +1993,8 @@ impl Worker {
                 "502 the local app closed the connection".to_string(),
             ),
             ReadError::Io(err)
-                if err.kind() == std::io::ErrorKind::InvalidData && self.cfg.target.tls =>
+                if err.kind() == std::io::ErrorKind::InvalidData
+                    && matches!(&self.cfg.local, Local::Http(t) if t.tls) =>
             {
                 (
                     reset_code::LOCAL_TLS,
@@ -1907,8 +2061,19 @@ impl Worker {
         reader_down: Sender<Down>,
         stats: &Arc<wsleg::Stats>,
     ) -> Result<(), Served> {
+        let t = match &self.cfg.local {
+            Local::Http(t) => t,
+            Local::Mcp(_) => {
+                // Refused as an app would: an ordinary answer to the handshake.
+                self.send_head(426, Vec::new(), true);
+                return Err(Served::Done {
+                    status: 426,
+                    bytes: 0,
+                });
+            }
+        };
         // 1. Connect: only the configured target (ADR-040 §3.8).
-        let (read_half, mut write_half, closer) = self.connect()?;
+        let (read_half, mut write_half, closer) = self.connect(t)?;
         closer.set_read_timeout(Some(WS_HANDSHAKE_TIMEOUT));
         // 2. The handshake, with our own key, the Host / Origin rules of an HTTP request, the
         //    client's subprotocol list, and no extension.
@@ -1920,7 +2085,7 @@ impl Worker {
         let headers = local_request_headers(
             &self.head.headers,
             self.cfg.host_mode,
-            &self.cfg.target,
+            t,
             &self.public.host,
             &self.public.origin,
         );

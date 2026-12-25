@@ -31,6 +31,11 @@ ring = "0.17"
 # Ctrl-C and SIGTERM (`docker stop`) for a graceful GOAWAY: std has no signal handling.
 ctrlc = { version = "3.5", features = ["termination"] }
 
+[target.'cfg(unix)'.dependencies]
+# `--mcp`: signals to the process group of the owner's program (src/mcp/process.rs). std has no `kill` and our code
+# forbids `unsafe`. Already linked by ctrlc with this feature, so this adds no code.
+nix = { version = "0.32", default-features = false, features = ["signal"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 

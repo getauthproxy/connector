@@ -1,0 +1,233 @@
+//! One JSON-RPC message, as MCP frames it: classified, and kept as the bytes that came in.
+//!
+//! A message is never rebuilt from its parsed form: numbers, key order and unknown fields reach the
+//! other side as they were written. Only raw line breaks change, into spaces: JSON allows them
+//! between tokens only (inside a string they must be escaped), and stdio frames messages by lines.
+
+use crate::json::{self, Json};
+
+/// A message in either direction. Larger ones are refused.
+pub const MAX_MESSAGE: usize = 10 * 1024 * 1024;
+/// [`json::parse`] recurses, so the depth is checked first: a caller must not be able to exhaust
+/// the stack.
+const MAX_DEPTH: usize = 128;
+
+#[derive(Debug, PartialEq)]
+pub enum Kind {
+    Request { id: String, method: String },
+    Notification { method: String },
+    Response { id: String },
+}
+
+#[derive(Debug)]
+pub struct Message {
+    /// One line, without its end.
+    pub raw: Vec<u8>,
+    pub json: Json,
+    pub kind: Kind,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Invalid {
+    NotJson,
+    TooDeep,
+    /// An array of messages: only MCP 2025-03-26 had them.
+    Batch,
+    NotJsonRpc,
+}
+
+impl Invalid {
+    pub fn text(&self) -> &'static str {
+        match self {
+            Invalid::NotJson => "not valid JSON",
+            Invalid::TooDeep => "nested too deeply",
+            Invalid::Batch => "batches are not supported",
+            Invalid::NotJsonRpc => "not a JSON-RPC 2.0 message",
+        }
+    }
+}
+
+fn too_deep(raw: &[u8]) -> bool {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for &b in raw {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return true;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// An id or a progress token as a key: its JSON text, so `1` and `"1"` stay different.
+fn key(v: Option<&Json>) -> Option<String> {
+    match v {
+        Some(v @ (Json::Str(_) | Json::Num(_))) => Some(v.to_compact()),
+        _ => None,
+    }
+}
+
+pub fn parse(bytes: &[u8]) -> Result<Message, Invalid> {
+    if too_deep(bytes) {
+        return Err(Invalid::TooDeep);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| Invalid::NotJson)?;
+    let json = json::parse(text).map_err(|_| Invalid::NotJson)?;
+    if json.as_array().is_some() {
+        return Err(Invalid::Batch);
+    }
+    if json.get_str("jsonrpc") != Some("2.0") {
+        return Err(Invalid::NotJsonRpc);
+    }
+    let id = key(json.get("id"));
+    let method = json.get_str("method").map(str::to_string);
+    let answers = json.get("result").is_some() || json.get("error").is_some();
+    let kind = match (method, id) {
+        (Some(method), Some(id)) => Kind::Request { id, method },
+        (Some(method), None) if json.get("id").is_none() => Kind::Notification { method },
+        (None, Some(id)) if answers => Kind::Response { id },
+        _ => return Err(Invalid::NotJsonRpc),
+    };
+    let raw = bytes
+        .iter()
+        .map(|&b| if b == b'\n' || b == b'\r' { b' ' } else { b })
+        .collect();
+    Ok(Message { raw, json, kind })
+}
+
+impl Message {
+    fn param(&self, name: &str) -> Option<&Json> {
+        self.json.get("params")?.get(name)
+    }
+
+    /// The token this request wants its progress under.
+    pub fn asked_progress_token(&self) -> Option<String> {
+        key(self.param("_meta")?.get("progressToken"))
+    }
+
+    /// The token a `notifications/progress` is about.
+    pub fn progress_token(&self) -> Option<String> {
+        key(self.param("progressToken"))
+    }
+
+    /// The request a `notifications/cancelled` is about.
+    pub fn cancelled_id(&self) -> Option<String> {
+        key(self.param("requestId"))
+    }
+
+    /// The message as one server-sent event.
+    pub fn event(&self) -> Vec<u8> {
+        event(&self.raw)
+    }
+}
+
+pub fn event(line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len() + 24);
+    out.extend_from_slice(b"event: message\ndata: ");
+    out.extend_from_slice(line);
+    out.extend_from_slice(b"\n\n");
+    out
+}
+
+/// A JSON-RPC error. `id` is a [`Kind`] id (already JSON), or `null`.
+pub fn error(id: &str, code: i32, message: &str) -> Vec<u8> {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":{}}}}}",
+        Json::Str(message.to_string()).to_compact()
+    )
+    .into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(s: &str) -> Result<Kind, Invalid> {
+        parse(s.as_bytes()).map(|m| m.kind)
+    }
+
+    #[test]
+    fn classifies() {
+        assert_eq!(
+            kind(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
+            Ok(Kind::Request {
+                id: "1".into(),
+                method: "tools/list".into()
+            })
+        );
+        assert_eq!(
+            kind(r#"{"jsonrpc":"2.0","id":"1","result":{}}"#),
+            Ok(Kind::Response { id: "\"1\"".into() })
+        );
+        assert_eq!(
+            kind(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+            Ok(Kind::Notification {
+                method: "notifications/initialized".into()
+            })
+        );
+        for bad in [
+            r#"{"id":1,"method":"x"}"#,
+            r#"{"jsonrpc":"2.0","id":null,"method":"x"}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","result":{}}"#,
+            "3",
+        ] {
+            assert_eq!(kind(bad), Err(Invalid::NotJsonRpc), "{bad}");
+        }
+        assert_eq!(kind("[]"), Err(Invalid::Batch));
+        assert_eq!(kind("Server started"), Err(Invalid::NotJson));
+        assert_eq!(parse(&[b'"', 0xff, b'"']).unwrap_err(), Invalid::NotJson);
+    }
+
+    #[test]
+    fn deep_nesting_is_refused_before_it_is_parsed() {
+        let deep = "[".repeat(5_000_000);
+        assert_eq!(parse(deep.as_bytes()).unwrap_err(), Invalid::TooDeep);
+        // Brackets in a string don't count.
+        let s = format!(
+            r#"{{"jsonrpc":"2.0","method":"x","params":{{"s":"\"{}"}}}}"#,
+            "[".repeat(1000)
+        );
+        assert!(parse(s.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn the_bytes_are_kept_on_one_line() {
+        let src = "{\r\n \"jsonrpc\": \"2.0\", \"id\": 1.50,\n \"method\": \"x\", \"params\": {\"s\": \"a\\nb\"}}";
+        let m = parse(src.as_bytes()).unwrap();
+        assert_eq!(
+            String::from_utf8(m.raw).unwrap(),
+            "{   \"jsonrpc\": \"2.0\", \"id\": 1.50,  \"method\": \"x\", \"params\": {\"s\": \"a\\nb\"}}"
+        );
+    }
+
+    #[test]
+    fn tokens_and_cancelled_ids() {
+        let m = parse(
+            br#"{"jsonrpc":"2.0","id":1,"method":"x","params":{"_meta":{"progressToken":"t"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.asked_progress_token().as_deref(), Some("\"t\""));
+        let m = parse(
+            br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.cancelled_id().as_deref(), Some("7"));
+        assert!(json::parse(std::str::from_utf8(&error("7", -1, "a \"b\"")).unwrap()).is_ok());
+    }
+}

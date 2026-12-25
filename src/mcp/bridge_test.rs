@@ -1,0 +1,644 @@
+//! The bridge against a real child process: this test binary itself, run again as [`fake_program`].
+
+use super::*;
+use crate::json;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+// --- The program -----------------------------------------------------------------------------
+
+fn say(line: &str) {
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "{line}").and_then(|()| o.flush());
+}
+
+/// Not a test: an MCP server over stdio when the arguments say so. libtest's own output on stdout
+/// is the rubbish that a real program may print.
+#[test]
+fn fake_program() {
+    let arg = |name: &str| std::env::args().find_map(|a| a.strip_prefix(name).map(str::to_string));
+    let Some(mode) = arg("fake=") else { return };
+    // libtest printed `test … ` without a line end.
+    say("");
+    if mode == "deaf" {
+        // Ignores the end of its stdin.
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(0);
+    }
+    if mode == "exits" {
+        eprintln!("no configuration");
+        std::process::exit(3);
+    }
+    // `flag=<file>`: once the file exists, the program behaves otherwise.
+    let flagged = arg("flag=").is_some_and(|f| std::path::Path::new(&f).exists());
+    if mode == "breaks" && flagged {
+        std::process::exit(3);
+    }
+    let version = if mode == "changes" && flagged {
+        "2025-03-26"
+    } else {
+        "2025-11-25"
+    };
+    let mut calls = 0;
+    let mut initialized = false;
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(line) = lines.next() {
+        let line = line.unwrap();
+        let m = json::parse(&line).unwrap();
+        let id = m.get("id").map(Json::to_compact).unwrap_or_default();
+        let answer = |r: &str| say(&format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{r}}}"#));
+        let params = m.get("params");
+        let what = params.and_then(|p| p.get_str("name")).unwrap_or("");
+        match (m.get_str("method"), what) {
+            (Some("initialize"), _) if mode == "refuses" => say(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32602,"message":"no thanks"}}}}"#
+            )),
+            (Some("initialize"), _) => answer(&format!(
+                r#"{{"protocolVersion":"{version}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"fake","version":"1"}}}}"#
+            )),
+            (Some("notifications/initialized"), _) => initialized = true,
+            (Some("notifications/cancelled"), _) => say(
+                r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"cancelled"}}"#,
+            ),
+            (Some(_), "count") => {
+                calls += 1;
+                answer(&format!(
+                    r#"{{"calls":{calls},"pid":{},"initialized":{initialized}}}"#,
+                    std::process::id()
+                ));
+            }
+            (Some(_), "progress") => {
+                let token = params
+                    .and_then(|p| p.get("_meta"))
+                    .and_then(|t| t.get("progressToken"))
+                    .unwrap()
+                    .to_compact();
+                say(&format!(
+                    r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":1}}}}"#
+                ));
+                answer("{}");
+            }
+            // Asks the client something, and answers with what it said.
+            (Some(_), "ask") => {
+                say(r#"{"jsonrpc":"2.0","id":"q1","method":"elicitation/create","params":{}}"#);
+                let reply = lines.next().unwrap().unwrap();
+                answer(reply.trim());
+            }
+            (Some(_), "changed") => {
+                say(r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#);
+                answer("{}");
+            }
+            (Some(_), "crash") => std::process::exit(7),
+            (Some(_), "silent") => {}
+            (Some(_), "rubbish") => {
+                say("Listening on stdio");
+                say(r#"{"level":"info"}"#);
+                answer(r#"{"fine":true}"#);
+            }
+            (Some(_), "big") => answer(&format!(r#""{}""#, "x".repeat(MAX_MESSAGE))),
+            (Some(_), "env") => {
+                let ours: Vec<_> = std::env::vars()
+                    .map(|(k, _)| k)
+                    .filter(|k| k.starts_with("AUTHPROXY_") || k == "MY_KEY_VAR")
+                    .collect();
+                answer(&Json::Str(ours.join(",")).to_compact());
+            }
+            // Starts a process that would outlive us, as `npx` does with the real server.
+            (Some(_), "child") => {
+                #[allow(clippy::zombie_processes)] // the point of the test
+                let c = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(fake_args("deaf"))
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                answer(&format!(r#"{{"child":{}}}"#, c.id()));
+            }
+            _ => {}
+        }
+    }
+    std::process::exit(0);
+}
+
+fn fake_args(mode: &str) -> Vec<String> {
+    [
+        "mcp::bridge_test::fake_program",
+        "--exact",
+        "--nocapture",
+        "--skip",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .chain([format!("fake={mode}")])
+    .collect()
+}
+
+// --- Helpers ---------------------------------------------------------------------------------
+
+fn quick() -> Timing {
+    Timing {
+        handshake: WAIT,
+        first_handshake: WAIT,
+        ..Timing::default()
+    }
+}
+
+struct Flag(PathBuf);
+
+impl Flag {
+    fn new(name: &str) -> Flag {
+        let p = std::env::temp_dir().join(format!("ap-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        Flag(p)
+    }
+    fn set(&self) {
+        std::fs::write(&self.0, "").unwrap();
+    }
+}
+
+impl Drop for Flag {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn bridge_with(mode: &str, max: usize, timing: Timing, flag: Option<&Flag>) -> Arc<Bridge> {
+    let mut args = fake_args(mode);
+    if let Some(f) = flag {
+        args.extend(["--skip".to_string(), format!("flag={}", f.0.display())]);
+    }
+    let spec = CommandSpec {
+        program: std::env::current_exe().unwrap(),
+        args,
+        secret_env: vec!["MY_KEY_VAR".into()],
+    };
+    Bridge::new(spec, max, timing, Control::new())
+}
+
+fn bridge(mode: &str) -> Arc<Bridge> {
+    bridge_with(mode, 8, quick(), None)
+}
+
+struct Answer {
+    status: u16,
+    headers: Headers,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        let h = self.headers.iter().find(|(k, _)| *k == name)?;
+        Some(&h.1)
+    }
+}
+
+/// `who` is the caller's id; `session` the `Mcp-Session-Id`.
+fn send(b: &Arc<Bridge>, method: &str, who: &str, session: Option<&str>, body: &str) -> Reply {
+    let mut headers = vec![
+        (b"content-type".to_vec(), b"application/json".to_vec()),
+        (
+            b"accept".to_vec(),
+            b"application/json, text/event-stream".to_vec(),
+        ),
+        (b"x-auth-user-id".to_vec(), who.as_bytes().to_vec()),
+    ];
+    if let Some(s) = session {
+        headers.push((b"mcp-session-id".to_vec(), s.as_bytes().to_vec()));
+    }
+    b.handle(&Request {
+        method,
+        target: "/mcp",
+        headers: &headers,
+        body: body.as_bytes(),
+    })
+}
+
+fn answer(r: Reply) -> Answer {
+    match r {
+        Reply::Full {
+            status,
+            headers,
+            body,
+        } => Answer {
+            status,
+            headers,
+            body,
+        },
+        Reply::Events(_) => panic!("a stream"),
+    }
+}
+
+fn events(r: Reply) -> Events {
+    match r {
+        Reply::Events(e) => e,
+        Reply::Full { status, body, .. } => {
+            panic!("{status}: {}", String::from_utf8_lossy(&body))
+        }
+    }
+}
+
+/// The next message of a stream; `None` at its end.
+fn next(e: &Events) -> Option<Json> {
+    match e.next(WAIT) {
+        Next::Event(raw) => {
+            let text = String::from_utf8(raw).unwrap();
+            let data = text
+                .strip_prefix("event: message\ndata: ")
+                .and_then(|t| t.strip_suffix("\n\n"))
+                .unwrap_or_else(|| panic!("not one event: {text:?}"));
+            Some(json::parse(data).unwrap())
+        }
+        Next::End => None,
+        Next::Idle => panic!("nothing came"),
+    }
+}
+
+const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#;
+
+fn open(b: &Arc<Bridge>, who: &str) -> String {
+    let a = answer(send(b, "POST", who, None, INITIALIZE));
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    let id = a.header("mcp-session-id").unwrap().to_string();
+    let r = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    assert_eq!(answer(send(b, "POST", who, Some(&id), r)).status, 202);
+    id
+}
+
+fn call_body(id: u32, name: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","_meta":{{"progressToken":{id}}}}}}}"#
+    )
+}
+
+fn call(b: &Arc<Bridge>, who: &str, s: &str, id: u32, name: &str) -> Reply {
+    send(b, "POST", who, Some(s), &call_body(id, name))
+}
+
+/// Calls a tool and returns the whole last message.
+fn ask(b: &Arc<Bridge>, who: &str, s: &str, id: u32, name: &str) -> Json {
+    let e = events(call(b, who, s, id, name));
+    let m = next(&e).unwrap();
+    assert_eq!(next(&e), None);
+    m
+}
+
+fn number(m: &Json, field: &str) -> i64 {
+    let v = m.get("result").and_then(|r| r.get(field));
+    v.and_then(Json::as_i64)
+        .unwrap_or_else(|| panic!("no {field} in {}", m.to_compact()))
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn programs(b: &Bridge) -> usize {
+    lock(&b.state).programs
+}
+
+// --- Sessions --------------------------------------------------------------------------------
+
+#[test]
+fn a_session_has_its_own_program_and_belongs_to_its_caller() {
+    let b = bridge("normal");
+    let (ada, ada2, bob) = (open(&b, "ada"), open(&b, "ada"), open(&b, "bob"));
+    let first = ask(&b, "ada", &ada, 1, "count");
+    assert_eq!(number(&first, "calls"), 1);
+    assert_eq!(number(&ask(&b, "ada", &ada, 2, "count"), "calls"), 2);
+    for (who, s) in [("ada", &ada2), ("bob", &bob)] {
+        let other = ask(&b, who, s, 1, "count");
+        assert_eq!(number(&other, "calls"), 1, "its own state");
+        assert_ne!(number(&other, "pid"), number(&first, "pid"));
+    }
+    assert_eq!(programs(&b), 3);
+
+    // Bob with Ada's session: as if it didn't exist, for every method, and nothing ends.
+    for method in ["POST", "GET", "DELETE"] {
+        let body = call_body(9, "count");
+        let a = answer(send(&b, method, "bob", Some(&ada), &body));
+        assert_eq!(a.status, 404, "{method}");
+    }
+    assert_eq!(number(&ask(&b, "ada", &ada, 3, "count"), "calls"), 3);
+
+    assert_eq!(
+        answer(send(&b, "DELETE", "ada", Some(&ada), "")).status,
+        204
+    );
+    assert_eq!(answer(call(&b, "ada", &ada, 4, "count")).status, 404);
+    until("the program ends with its session", || programs(&b) == 2);
+    b.shutdown();
+    until("none is left", || programs(&b) == 0);
+}
+
+#[test]
+fn requests_that_are_refused() {
+    let b = bridge("normal");
+    let s = open(&b, "ada");
+    let status = |method: &str, session: Option<&str>, body: &str| {
+        answer(send(&b, method, "ada", session, body)).status
+    };
+    // No session: what a client of a later MCP version reads as "use `initialize`".
+    let discover = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}"#;
+    assert_eq!(status("POST", None, discover), 400);
+    assert_eq!(status("GET", None, ""), 400);
+    assert_eq!(status("POST", Some("nope"), discover), 404);
+    assert_eq!(status("POST", Some(&s), INITIALIZE), 400);
+    assert_eq!(status("POST", Some(&s), "{"), 400);
+    assert_eq!(status("POST", Some(&s), "[]"), 400);
+    assert_eq!(status("POST", Some(&s), &"[".repeat(1_000_000)), 400);
+    assert_eq!(status("POST", Some(&s), &" ".repeat(MAX_MESSAGE + 1)), 413);
+    let long = INITIALIZE.replace("{}", &format!("\"{}\"", "x".repeat(MAX_INITIALIZE)));
+    assert_eq!(status("POST", None, &long), 413);
+    assert_eq!(status("PUT", Some(&s), ""), 405);
+
+    let with = |target: &str, headers: &[(&str, &str)]| {
+        let headers: Vec<_> = headers
+            .iter()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect();
+        let body = call_body(1, "count");
+        answer(b.handle(&Request {
+            method: "POST",
+            target,
+            headers: &headers,
+            body: body.as_bytes(),
+        }))
+        .status
+    };
+    let (json, me) = (
+        ("content-type", "application/json"),
+        ("x-auth-user-id", "ada"),
+    );
+    let session = ("mcp-session-id", s.as_str());
+    assert_eq!(with("/other", &[json]), 404);
+    assert_eq!(with("/mcp", &[("content-type", "text/plain")]), 415);
+    assert_eq!(with("/mcp", &[]), 415);
+    assert_eq!(
+        with("/mcp", &[json, me, session, ("accept", "text/html")]),
+        406
+    );
+    let version = ("mcp-protocol-version", "2026-07-28");
+    assert_eq!(with("/mcp", &[json, me, session, version]), 400);
+    b.shutdown();
+}
+
+#[test]
+fn the_same_request_id_twice_is_refused_while_the_first_runs() {
+    let b = bridge("normal");
+    let s = open(&b, "ada");
+    let _waiting = events(call(&b, "ada", &s, 1, "silent"));
+    assert_eq!(answer(call(&b, "ada", &s, 1, "count")).status, 400);
+    assert_eq!(number(&ask(&b, "ada", &s, 2, "count"), "calls"), 1);
+    b.shutdown();
+}
+
+// --- Messages --------------------------------------------------------------------------------
+
+#[test]
+fn progress_questions_and_changes_reach_the_right_stream() {
+    let b = bridge("normal");
+    let s = open(&b, "ada");
+    let other = events(call(&b, "ada", &s, 1, "silent"));
+    let e = events(call(&b, "ada", &s, 2, "progress"));
+    assert_eq!(
+        next(&e).unwrap().get_str("method"),
+        Some("notifications/progress")
+    );
+    assert!(next(&e).unwrap().get("result").is_some());
+    assert_eq!(other.next(Duration::ZERO), Next::Idle);
+
+    // A question goes to the standing stream; its answer to the program, once.
+    let standing = events(send(&b, "GET", "ada", Some(&s), ""));
+    let asking = events(call(&b, "ada", &s, 3, "ask"));
+    assert_eq!(next(&standing).unwrap().get_str("id"), Some("q1"));
+    let made_up = r#"{"jsonrpc":"2.0","id":"q9","result":{"no":1}}"#;
+    assert_eq!(
+        answer(send(&b, "POST", "ada", Some(&s), made_up)).status,
+        202
+    );
+    let reply = r#"{"jsonrpc":"2.0","id":"q1","result":{"yes":1}}"#;
+    assert_eq!(answer(send(&b, "POST", "ada", Some(&s), reply)).status, 202);
+    let got = next(&asking).unwrap();
+    assert_eq!(got.get("result").unwrap().to_compact(), reply);
+
+    // Without a standing stream: the oldest request, here the silent one.
+    drop(standing);
+    ask(&b, "ada", &s, 4, "changed");
+    assert_eq!(
+        next(&other).unwrap().get_str("method"),
+        Some("notifications/tools/list_changed")
+    );
+    b.shutdown();
+}
+
+#[test]
+fn messages_wait_for_a_stream_and_a_new_standing_stream_replaces_the_old() {
+    let b = bridge("normal");
+    let s = open(&b, "ada");
+    let note = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":77}}"#;
+    assert_eq!(answer(send(&b, "POST", "ada", Some(&s), note)).status, 202);
+    until("the program's message is kept", || {
+        let session = lock(&b.state).sessions[&s].clone();
+        let kept = !lock(&session.running).queued.is_empty();
+        kept
+    });
+    let one = events(send(&b, "GET", "ada", Some(&s), ""));
+    assert!(next(&one).is_some());
+    let _two = events(send(&b, "GET", "ada", Some(&s), ""));
+    assert_eq!(next(&one), None);
+    b.shutdown();
+}
+
+#[test]
+fn a_cancelled_request_ends_without_an_answer() {
+    let b = bridge("normal");
+    let s = open(&b, "ada");
+    let e = events(call(&b, "ada", &s, 5, "silent"));
+    let note = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}"#;
+    assert_eq!(answer(send(&b, "POST", "ada", Some(&s), note)).status, 202);
+    assert_eq!(next(&e), None);
+    b.shutdown();
+}
+
+#[test]
+fn rubbish_on_stdout_is_dropped_and_a_message_too_large_is_an_error() {
+    let b = bridge("normal");
+    let s = open(&b, "ada");
+    let m = ask(&b, "ada", &s, 1, "rubbish");
+    assert_eq!(m.get("result").unwrap().to_compact(), r#"{"fine":true}"#);
+    let m = ask(&b, "ada", &s, 2, "big");
+    assert!(m.get("error").unwrap().to_compact().contains("10 MiB"));
+    assert_eq!(number(&ask(&b, "ada", &s, 3, "count"), "calls"), 1);
+    b.shutdown();
+}
+
+#[test]
+fn the_program_gets_none_of_our_variables() {
+    // Set for this process only by this test; the names are read nowhere else.
+    std::env::set_var("AUTHPROXY_CONNECTOR_TEST_ONLY", "secret");
+    std::env::set_var("MY_KEY_VAR", "secret");
+    let b = bridge("normal");
+    let s = open(&b, "ada");
+    assert_eq!(ask(&b, "ada", &s, 1, "env").get_str("result"), Some(""));
+    b.shutdown();
+}
+
+// --- The program's life ----------------------------------------------------------------------
+
+#[test]
+fn a_crash_is_an_error_then_the_same_session_goes_on() {
+    let b = bridge("normal");
+    let s = open(&b, "ada");
+    let before = ask(&b, "ada", &s, 1, "count");
+    let m = ask(&b, "ada", &s, 2, "crash");
+    assert!(m.get("error").unwrap().to_compact().contains("stopped"));
+    let after = ask(&b, "ada", &s, 3, "count");
+    assert_eq!(number(&after, "calls"), 1, "a new program");
+    assert_ne!(number(&after, "pid"), number(&before, "pid"));
+    let r = after.get("result").unwrap();
+    assert_eq!(
+        r.get("initialized").and_then(Json::as_bool),
+        Some(true),
+        "the whole handshake was replayed"
+    );
+    // The third crash in a minute ends the session.
+    ask(&b, "ada", &s, 4, "crash");
+    ask(&b, "ada", &s, 5, "crash");
+    until("the session ends", || {
+        !lock(&b.state).sessions.contains_key(&s)
+    });
+    assert_eq!(answer(call(&b, "ada", &s, 6, "count")).status, 404);
+    assert!(b.fatal().is_none(), "other sessions can still be opened");
+    open(&b, "ada");
+    b.shutdown();
+}
+
+#[test]
+fn a_program_that_changed_ends_the_session() {
+    let flag = Flag::new("changes");
+    let b = bridge_with("changes", 8, quick(), Some(&flag));
+    let s = open(&b, "ada");
+    flag.set();
+    ask(&b, "ada", &s, 1, "crash");
+    assert_eq!(answer(call(&b, "ada", &s, 2, "count")).status, 404);
+    assert_eq!(answer(call(&b, "ada", &s, 3, "count")).status, 404);
+    b.shutdown();
+}
+
+#[test]
+fn the_idle_program_stops_and_starts_again() {
+    let timing = Timing {
+        idle: Duration::from_millis(300),
+        ..quick()
+    };
+    let b = bridge_with("normal", 8, timing, None);
+    let s = open(&b, "ada");
+    let first = number(&ask(&b, "ada", &s, 1, "count"), "pid");
+    until("it stops", || programs(&b) == 0);
+    assert_ne!(number(&ask(&b, "ada", &s, 2, "count"), "pid"), first);
+    // Not while somebody waits for an answer, or listens.
+    let waiting = events(call(&b, "ada", &s, 3, "silent"));
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(programs(&b), 1);
+    let _listening = events(send(&b, "GET", "ada", Some(&s), ""));
+    drop(waiting);
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(programs(&b), 1);
+    b.shutdown();
+}
+
+#[test]
+fn a_full_house_stops_the_callers_own_idle_program_first() {
+    let b = bridge_with("normal", 2, quick(), None);
+    let (one, two) = (open(&b, "ada"), open(&b, "ada"));
+    let old = number(&ask(&b, "ada", &one, 1, "count"), "pid");
+    ask(&b, "ada", &two, 1, "count");
+    // Bob can't push out programs used a moment ago.
+    let a = answer(send(&b, "POST", "bob", None, INITIALIZE));
+    assert_eq!((a.status, a.header("retry-after")), (503, Some("30")));
+    // Ada can, and only the oldest of hers goes.
+    let three = open(&b, "ada");
+    assert_eq!(number(&ask(&b, "ada", &two, 2, "count"), "calls"), 2);
+    assert_eq!(number(&ask(&b, "ada", &three, 1, "count"), "calls"), 1);
+    // Its session is still there.
+    assert_ne!(number(&ask(&b, "ada", &one, 2, "count"), "pid"), old);
+    assert!(programs(&b) <= 2);
+    b.shutdown();
+}
+
+#[test]
+fn the_check_names_the_server_or_says_what_is_wrong() {
+    assert_eq!(bridge("normal").first_check(), Ok("fake".to_string()));
+    let why = |mode: &str| bridge(mode).first_check().unwrap_err();
+    assert!(why("exits").contains("ended before it answered"));
+    assert!(why("refuses").contains("no thanks"));
+    let short = Timing {
+        first_handshake: Duration::from_millis(300),
+        ..quick()
+    };
+    let b = bridge_with("deaf", 8, short, None);
+    assert!(b.first_check().unwrap_err().contains("no MCP answer"));
+    until("nothing is left running", || programs(&b) == 0);
+}
+
+#[test]
+fn a_program_that_refuses_the_client_gives_no_session() {
+    let b = bridge("refuses");
+    let a = answer(send(&b, "POST", "ada", None, INITIALIZE));
+    assert_eq!((a.status, a.header("mcp-session-id")), (200, None));
+    assert!(String::from_utf8_lossy(&a.body).contains("no thanks"));
+    until("its program ends", || programs(&b) == 0);
+}
+
+#[test]
+fn a_program_that_cannot_start_any_more_stops_the_tunnel() {
+    let flag = Flag::new("breaks");
+    let b = bridge_with("breaks", 8, quick(), Some(&flag));
+    assert!(b.first_check().is_ok());
+    flag.set();
+    for _ in 0..3 {
+        assert!(b.fatal().is_none() && !b.stopping());
+        assert_eq!(
+            answer(send(&b, "POST", "ada", None, INITIALIZE)).status,
+            502
+        );
+    }
+    assert!(b.fatal().unwrap().contains("nobody can reach it now"));
+    assert!(b.stopping(), "the connector closes the tunnel");
+    b.shutdown();
+}
+
+/// `npx` starts the real server as its child: ending the session must end both.
+#[cfg(unix)]
+#[test]
+fn nothing_the_program_started_is_left_behind() {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    let gone = |pid: i64| {
+        let pid = Pid::from_raw(pid as i32);
+        // A zombie nobody reaps (no init in this container) is gone too.
+        kill(pid, None).is_err()
+            || std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|s| s.contains(") Z "))
+    };
+    // Stopped by us, then ending by itself.
+    for how in ["delete", "crash"] {
+        let b = bridge("normal");
+        let s = open(&b, "ada");
+        let child = number(&ask(&b, "ada", &s, 1, "child"), "child");
+        assert!(!gone(child));
+        if how == "delete" {
+            send(&b, "DELETE", "ada", Some(&s), "");
+        } else {
+            ask(&b, "ada", &s, 2, "crash");
+        }
+        until(how, || gone(child));
+        b.shutdown();
+    }
+}

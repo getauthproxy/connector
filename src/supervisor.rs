@@ -17,7 +17,7 @@ use crate::proxy::Outbound;
 use crate::session;
 use crate::store;
 use crate::trust::Trust;
-use crate::tunnel::{self, Control, Outcome, RunConfig};
+use crate::tunnel::{self, Control, Local, Outcome, RunConfig};
 use crate::ws::{self, HandshakeError};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::sync::Arc;
@@ -379,16 +379,20 @@ impl Supervisor<'_> {
                 }
                 Ok(conn) => {
                     reminted = false;
-                    let target = self.cfg.target.origin();
+                    let target = self.cfg.local.to_string();
+                    let path = match self.cfg.local {
+                        Local::Mcp(_) => "/mcp",
+                        Local::Http(_) => "",
+                    };
                     let mut welcomed_at: Option<Instant> = None;
                     let is_first = first;
                     let mut on_welcome = |w: &protocol::Welcome| {
                         welcomed_at = Some(Instant::now());
                         if is_first {
-                            log::info(&format!("✓ {} → {}", w.site_url, target));
+                            log::info(&format!("✓ {}{path} → {}", w.site_url, target));
                             log::info("  Press Ctrl-C to stop.");
                         } else {
-                            log::info(&format!("✓ reconnected: {} → {}", w.site_url, target));
+                            log::info(&format!("✓ reconnected: {}{path} → {}", w.site_url, target));
                         }
                         // ADR-071: the relay's release versions (or, from an older relay, the generic line).
                         notice::on_welcome(

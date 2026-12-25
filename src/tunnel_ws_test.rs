@@ -293,7 +293,7 @@ fn start_connector(app_port: u16) -> (Relay, std::thread::JoinHandle<Outcome>) {
     )
     .unwrap();
     let cfg = Arc::new(RunConfig {
-        target: Target::parse(&format!("http://127.0.0.1:{app_port}")).unwrap(),
+        local: Local::Http(Target::parse(&format!("http://127.0.0.1:{app_port}")).unwrap()),
         host_mode: HostMode::Rewrite,
         local_insecure_tls: false,
         access_log: false,

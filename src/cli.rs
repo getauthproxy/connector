@@ -10,6 +10,7 @@ use crate::error::AppError;
 use crate::http1::Target;
 use crate::httpcore::Http;
 use crate::log;
+use crate::mcp::{self, Bridge, CommandSpec};
 use crate::oauth::{self, PollHooks};
 use crate::protocol::sanitize_terminal_text;
 use crate::proxy::Outbound;
@@ -18,7 +19,7 @@ use crate::share;
 use crate::store::{self, Credentials};
 use crate::supervisor::{exit, Credential, Supervisor};
 use crate::trust::Trust;
-use crate::tunnel::{Control, HostMode, RunConfig};
+use crate::tunnel::{Control, HostMode, Local, RunConfig};
 use std::sync::Arc;
 
 /// Scopes for the interactive login: minting connect tickets and creating sites (`<port>`).
@@ -30,6 +31,9 @@ authproxy-connector: serve a local app behind AuthProxy over an outbound tunnel.
 
 USAGE
   authproxy-connector run [<org>/<site>] --to <url>   Connect a site's tunnel
+  authproxy-connector run [<org>/<site>] --mcp -- <program> [<args>…]
+                                                      Serve an MCP server that speaks stdio, for a
+                                                      site of type MCP
   authproxy-connector <port>                          Tunnel http://localhost:<port> through your
                                                       site for this directory (created if needed;
                                                       the same site and URL as `authproxy share`)
@@ -52,13 +56,17 @@ OPTIONS
   --host-header <mode>    rewrite (default: Host and a same-site Origin become the
                           target's) | preserve (keep the public host and origin)
                           (env AUTHPROXY_CONNECTOR_HOST_HEADER)
+  --mcp -- <program> …    Instead of --to: run this program for each MCP session and serve it at
+                          /mcp. Whoever may sign in to the site can use all it can do, with your
+                          rights and files. No port is opened
+  --mcp-max <n>           With --mcp: how many programs may run at once (default 8, at most 64)
   --takeover              Replace another connector that holds this site
   --local-insecure-tls    Don't verify the local target's certificate (local leg only)
   --system-ca             On a network whose proxy re-signs TLS: also accept this system's CA
                           roots (or SSL_CERT_FILE / SSL_CERT_DIR) for AuthProxy. Whoever runs
                           that proxy can then read and change the tunnel's traffic and use
                           its credentials (env AUTHPROXY_CONNECTOR_SYSTEM_CA=1)
-  --quiet                 No access log
+  --quiet                 No access log (with --mcp: nor what the program writes on stderr)
   --org <org>             The organization for `<port>` (when you belong to several)
   --name <name>           The project name for `<port>` (default: this directory's name)
   --allow <list>          For `<port>`: emails and @domains to ADD to who may sign in
@@ -98,6 +106,10 @@ pub struct Opts {
     /// `--allow` values as given (each comma-separated); checked by [`share::parse_allow`].
     pub allow: Vec<String>,
     pub reset_allow: bool,
+    pub mcp: bool,
+    pub mcp_max: Option<String>,
+    /// What follows `--`: the program of `--mcp` and its arguments.
+    pub command: Vec<String>,
     pub verbose: bool,
 }
 
@@ -112,6 +124,15 @@ pub fn parse(argv: &[String]) -> Result<Opts, AppError> {
     };
     while i < argv.len() {
         let a = argv[i].as_str();
+        if a == "--" {
+            o.command = argv[i + 1..].to_vec();
+            if !o.mcp {
+                return Err(AppError::Usage(
+                    "`--` introduces the program of --mcp: authproxy-connector run <org>/<site> --mcp -- <program>".into(),
+                ));
+            }
+            break;
+        }
         let (flag, inline) = match a.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
             _ => (a, None),
@@ -138,6 +159,15 @@ pub fn parse(argv: &[String]) -> Result<Opts, AppError> {
                 }
                 o.reset_allow = true
             }
+            "--mcp" => {
+                if inline.is_some() {
+                    return Err(AppError::Usage(
+                        "--mcp takes no value: the program goes after `--`.".into(),
+                    ));
+                }
+                o.mcp = true
+            }
+            "--mcp-max" => o.mcp_max = Some(take(&mut i)?),
             "--takeover" => o.takeover = true,
             "--local-insecure-tls" => o.local_insecure_tls = true,
             "--system-ca" => {
@@ -207,6 +237,11 @@ fn dispatch(argv: &[String], deps: &Deps) -> Result<i32, AppError> {
     if (!o.allow.is_empty() || o.reset_allow) && !is_port {
         return Err(AppError::Usage(
             "--allow and --reset-allow go with `authproxy-connector <port>`.".into(),
+        ));
+    }
+    if (o.mcp || o.mcp_max.is_some()) && !matches!(cmd, Some("run" | "help" | "version")) {
+        return Err(AppError::Usage(
+            "--mcp goes with `authproxy-connector run`.".into(),
         ));
     }
     if !matches!(cmd, Some("help" | "version")) {
@@ -287,12 +322,34 @@ fn run_config(o: &Opts, target: Option<Target>) -> Result<RunConfig, AppError> {
         log::warn("--local-insecure-tls has no effect on an http:// target.");
     }
     Ok(RunConfig {
-        target,
+        local: Local::Http(target),
         host_mode,
         local_insecure_tls: o.local_insecure_tls,
         access_log: !o.quiet,
         max_streams: MAX_STREAMS_CAP,
     })
+}
+
+/// `--mcp`: the program is found now, and started once by [`cmd_run`] before the tunnel opens.
+fn mcp_bridge(o: &Opts, ctl: &Arc<Control>) -> Result<Arc<Bridge>, AppError> {
+    if o.to.is_some() || o.host_header.is_some() || o.local_insecure_tls {
+        return Err(AppError::Usage(
+            "--to, --host-header and --local-insecure-tls are for an app that speaks HTTP, not for --mcp."
+                .into(),
+        ));
+    }
+    let max = match &o.mcp_max {
+        None => mcp::DEFAULT_MAX_PROGRAMS,
+        Some(n) => n
+            .parse()
+            .ok()
+            .filter(|n| (1..=MAX_STREAMS_CAP as usize).contains(n))
+            .ok_or_else(|| AppError::Usage("--mcp-max must be between 1 and 64.".into()))?,
+    };
+    let mut spec = CommandSpec::resolve(&o.command, std::env::var_os("PATH").as_deref())
+        .map_err(AppError::Usage)?;
+    spec.secret_env.extend(o.key_env.clone());
+    Ok(Bridge::new(spec, max, mcp::Timing::default(), ctl.clone()))
 }
 
 fn split_site(s: &str) -> Result<(String, String), AppError> {
@@ -314,7 +371,23 @@ fn cmd_run(
     http: &Http,
     deps: &Deps,
 ) -> Result<i32, AppError> {
-    let cfg = Arc::new(run_config(o, None)?);
+    let bridge = if o.mcp {
+        Some(mcp_bridge(o, &deps.ctl)?)
+    } else if o.mcp_max.is_some() {
+        return Err(AppError::Usage("--mcp-max goes with --mcp.".into()));
+    } else {
+        None
+    };
+    let cfg = Arc::new(match &bridge {
+        Some(b) => RunConfig {
+            local: Local::Mcp(b.clone()),
+            host_mode: HostMode::Rewrite,
+            local_insecure_tls: false,
+            access_log: !o.quiet,
+            max_streams: MAX_STREAMS_CAP,
+        },
+        None => run_config(o, None)?,
+    });
     deps.trust.check()?;
     let key_env = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
     let credential = match api::load_key(o.key_file.as_deref(), key_env)? {
@@ -337,7 +410,32 @@ fn cmd_run(
             Credential::Ticket { org, site }
         }
     };
-    Ok(supervise(env, credential, o.takeover, cfg, http, deps))
+    let Some(bridge) = bridge else {
+        return Ok(supervise(env, credential, o.takeover, cfg, http, deps));
+    };
+    log::info(&format!(
+        "Starting {} once, to check it (the first time, it may have to be downloaded)…",
+        bridge.name()
+    ));
+    let checked = bridge.first_check();
+    if deps.ctl.stopping() {
+        return Ok(exit::OK);
+    }
+    match checked {
+        Ok(server) => log::info(&format!("✓ {} answers MCP as \"{server}\".", bridge.name())),
+        Err(why) => {
+            return Err(AppError::Generic(format!(
+                "{} doesn't work as an MCP server over stdio: {why}. Nothing is shared.",
+                bridge.name()
+            )))
+        }
+    }
+    let code = supervise(env, credential, o.takeover, cfg, http, deps);
+    bridge.shutdown();
+    match bridge.fatal() {
+        Some(why) => Err(AppError::Generic(why)),
+        None => Ok(code),
+    }
 }
 
 fn supervise(
@@ -572,6 +670,36 @@ mod tests {
     }
 
     #[test]
+    fn parses_mcp() {
+        // What follows `--` is the program's, whatever it looks like.
+        let o = parse(&args(
+            "run acme/notes --mcp --mcp-max 3 -q -- npx -y server --key x --mcp-max=9 -- z",
+        ))
+        .unwrap();
+        assert!(o.mcp && o.quiet);
+        assert_eq!(o.positional, vec!["run", "acme/notes"]);
+        assert_eq!(o.mcp_max.as_deref(), Some("3"));
+        assert_eq!(o.command, args("npx -y server --key x --mcp-max=9 -- z"));
+        assert!(parse(&args("run acme/notes -- npx")).is_err());
+        assert!(parse(&args("run acme/notes --mcp=npx")).is_err());
+
+        let bridge = |s: &str| mcp_bridge(&parse(&args(s)).unwrap(), &Control::new());
+        let exe = std::env::current_exe().unwrap();
+        let mut ok = parse(&args("run --mcp --key-env MY_KEY")).unwrap();
+        ok.command = vec![exe.display().to_string()];
+        assert!(mcp_bridge(&ok, &Control::new()).is_ok());
+        for bad in ["0", "65", "x", "-1"] {
+            ok.mcp_max = Some(bad.into());
+            assert!(mcp_bridge(&ok, &Control::new()).is_err(), "{bad}");
+        }
+        assert!(bridge("run --mcp").is_err(), "no program");
+        assert!(bridge("run --mcp -- no-such-program-here").is_err());
+        assert!(bridge("run --mcp --to http://localhost:1 -- x").is_err());
+        // The CLI looks for this before it creates a site.
+        assert!(HELP.contains("--mcp"));
+    }
+
+    #[test]
     fn parses_allow_flags() {
         let o = parse(&args(
             "3000 --allow a@x.com,@y.com --allow=b@z.io --reset-allow",
@@ -693,7 +821,7 @@ mod tests {
         let o = parse(&args("run --to http://localhost:3000")).unwrap();
         let c = run_config(&o, None).unwrap();
         assert_eq!(c.host_mode, HostMode::Rewrite);
-        assert_eq!(c.target.origin(), "http://localhost:3000");
+        assert_eq!(c.local.to_string(), "http://localhost:3000");
         let o = parse(&args("run --to http://x --host-header sideways")).unwrap();
         assert!(run_config(&o, None).is_err());
         let o = parse(&args("run")).unwrap();
@@ -701,7 +829,7 @@ mod tests {
         std::env::set_var("AUTHPROXY_CONNECTOR_TO", "http://app:8080");
         std::env::set_var("AUTHPROXY_CONNECTOR_HOST_HEADER", "preserve");
         let c = run_config(&o, None).unwrap();
-        assert_eq!(c.target.origin(), "http://app:8080");
+        assert_eq!(c.local.to_string(), "http://app:8080");
         assert_eq!(c.host_mode, HostMode::Preserve);
         std::env::remove_var("AUTHPROXY_CONNECTOR_TO");
         std::env::remove_var("AUTHPROXY_CONNECTOR_HOST_HEADER");
