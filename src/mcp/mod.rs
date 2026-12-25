@@ -599,8 +599,15 @@ impl Bridge {
         match answer {
             Ok(m) => Ok(m),
             Err(e) => {
-                lock(&s.running).handshake = None;
                 process.stop();
+                {
+                    // `ended` may have run before the program was stored above.
+                    let mut r = lock(&s.running);
+                    if r.generation == generation {
+                        r.handshake = None;
+                        r.process = None;
+                    }
+                }
                 Err(StartError::Failed(match e {
                     mpsc::RecvTimeoutError::Timeout => {
                         format!("no MCP answer within {} s", wait.as_secs())

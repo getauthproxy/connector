@@ -666,6 +666,21 @@ fn a_program_that_cannot_start_any_more_stops_the_tunnel() {
     b.shutdown();
 }
 
+/// Even one that ends the moment it starts, before we have noted that it runs.
+#[test]
+fn a_program_that_failed_to_start_again_is_started_by_the_next_request() {
+    let flag = Flag::new("breaks-again");
+    let b = bridge_with("breaks", 8, quick(), Some(&flag));
+    let s = open(&b, "ada");
+    ask(&b, "ada", &s, 1, "crash");
+    until("it ended", || programs(&b) == 0);
+    flag.set();
+    assert_eq!(answer(call(&b, "ada", &s, 2, "count")).status, 502);
+    std::fs::remove_file(&flag.0).unwrap();
+    assert!(ask(&b, "ada", &s, 3, "count").get("result").is_some());
+    b.shutdown();
+}
+
 /// `npx` starts the real server as its child: ending the session must end both.
 #[cfg(unix)]
 #[test]
