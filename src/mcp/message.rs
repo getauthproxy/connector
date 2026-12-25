@@ -207,6 +207,17 @@ mod tests {
     }
 
     #[test]
+    fn a_message_of_the_largest_size_is_read_at_once() {
+        // A caller must not be able to keep a CPU busy with one message.
+        let text = "é\\n text ".repeat(MAX_MESSAGE / 12);
+        let m = format!(r#"{{"jsonrpc":"2.0","method":"x","params":{{"t":"{text}"}}}}"#);
+        assert!(m.len() > MAX_MESSAGE * 8 / 10 && m.len() <= MAX_MESSAGE);
+        let started = std::time::Instant::now();
+        assert!(parse(m.as_bytes()).is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
     fn the_bytes_are_kept_on_one_line() {
         let src = "{\r\n \"jsonrpc\": \"2.0\", \"id\": 1.50,\n \"method\": \"x\", \"params\": {\"s\": \"a\\nb\"}}";
         let m = parse(src.as_bytes()).unwrap();
