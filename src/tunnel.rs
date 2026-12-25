@@ -1568,12 +1568,13 @@ fn public_location(
 ) -> Option<Vec<u8>> {
     let raw = std::str::from_utf8(location).ok()?;
     let lower = raw.to_ascii_lowercase();
+    let own_port = if target.tls { 443 } else { 80 };
     let (scheme_port, at) = if lower.starts_with("https://") {
         (443, 8)
     } else if lower.starts_with("http://") {
         (80, 7)
     } else if lower.starts_with("//") {
-        (if target.tls { 443 } else { 80 }, 2)
+        (own_port, 2)
     } else {
         return None;
     };
@@ -1585,6 +1586,8 @@ fn public_location(
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) if !p.contains(']') => (h, p.parse::<u16>().ok()?),
+        // `Host: app` with `X-Forwarded-Proto: https` gives `https://app/`, for a target on port 80 too.
+        _ if target.port == own_port => (authority, own_port),
         _ => (authority, scheme_port),
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -2531,7 +2534,19 @@ mod tests {
                 Some(format!("{PUB}/g"))
             );
         }
-        // Default ports, and a target that isn't this machine.
+        // Default ports, under either scheme, and a target that isn't this machine.
+        for (to, from) in [
+            ("http://app", "https://app/x"),
+            ("http://app", "http://app/x"),
+            ("http://app", "http://app:80/x"),
+            ("https://app", "http://app/x"),
+            ("http://app:443", "https://app/x"),
+        ] {
+            assert_eq!(map(to, from, "POST"), Some(format!("{PUB}/x")), "{from}");
+        }
+        assert_eq!(map("http://app", "https://app:8443/x", "POST"), None);
+        assert_eq!(map("http://app:8080", "https://app/x", "POST"), None);
+        assert_eq!(map("http://app", "https://app/f?a=1", "GET"), None);
         assert_eq!(
             map("https://nas.lan", "https://nas.lan/x", "POST"),
             Some(format!("{PUB}/x"))
