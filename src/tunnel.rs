@@ -1533,14 +1533,14 @@ fn local_request_headers(
 /// In rewrite mode, a `Location` that names the target, as the browser must see it; None = leave it alone.
 ///
 /// The scheme doesn't count (an app that trusts `X-Forwarded-Proto` says `https://localhost:3000`), the port
-/// does, and the loopback names are one. The result is always on the site itself. A GET sent to its own
-/// address is left alone: rewriting it would loop.
+/// does, and the loopback names are one. The result is always on the site itself. A request sent again to its
+/// own address (a GET, or any method with 307 or 308) is left alone: rewriting it would loop.
 fn public_location(
     location: &[u8],
     target: &Target,
     public_origin: &str,
-    method: &str,
-    request_target: &str,
+    (method, request_target): (&str, &str),
+    status: u16,
 ) -> Option<Vec<u8>> {
     let raw = std::str::from_utf8(location).ok()?;
     let lower = raw.to_ascii_lowercase();
@@ -1578,7 +1578,8 @@ fn public_location(
     let slash = if rest.starts_with('/') { "" } else { "/" };
     let path = format!("{slash}{rest}");
     let asked = path.split('#').next().unwrap_or_default();
-    if matches!(method, "GET" | "HEAD") && asked == request_target {
+    let same_method = matches!(method, "GET" | "HEAD") || matches!(status, 307 | 308);
+    if same_method && asked == request_target {
         return None;
     }
     Some(format!("{public_origin}{path}").into_bytes())
@@ -1861,8 +1862,8 @@ impl Worker {
                     v,
                     &self.cfg.target,
                     &public.origin,
-                    &self.head.method,
-                    &self.head.target,
+                    (&self.head.method, &self.head.target),
+                    status,
                 ) {
                     *v = l;
                 }
@@ -2410,16 +2411,17 @@ mod tests {
 
     #[test]
     fn a_location_that_names_the_target_becomes_the_sites() {
-        let map = |to: &str, l: &str, method: &str| {
+        let answer = |to: &str, l: &str, method: &str, status: u16| {
             public_location(
                 l.as_bytes(),
                 &Target::parse(to).unwrap(),
                 PUB,
-                method,
-                "/f?a=1",
+                (method, "/f?a=1"),
+                status,
             )
             .map(|v| String::from_utf8(v).unwrap())
         };
+        let map = |to: &str, l: &str, method: &str| answer(to, l, method, 302);
         for (from, path) in [
             ("http://localhost:3000/done?x=1#y", "/done?x=1#y"),
             ("https://localhost:3000/done", "/done"),
@@ -2464,6 +2466,17 @@ mod tests {
             map("3000", "http://localhost:3000/f?a=2", "GET"),
             Some(format!("{PUB}/f?a=2"))
         );
+        // So would a POST that must stay a POST (Rails' force_ssl); after a 302 or 303 it becomes a GET.
+        for status in [307, 308] {
+            assert_eq!(
+                answer("3000", "https://localhost:3000/f?a=1", "POST", status),
+                None
+            );
+            assert_eq!(
+                answer("3000", "https://localhost:3000/g", "POST", status),
+                Some(format!("{PUB}/g"))
+            );
+        }
         // Default ports, and a target that isn't this machine.
         assert_eq!(
             map("https://nas.lan", "https://nas.lan/x", "POST"),
