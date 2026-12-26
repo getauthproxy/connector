@@ -1751,8 +1751,33 @@ fn public_location(
     Some(format!("{public_origin}{path}").into_bytes())
 }
 
-/// A Next.js server action redirects with this header on a 200, as `<address>;push` or `;replace`: the browser code of
-/// the page follows it as it would a `Location`.
+/// Headers that redirect: `Location`, and those whose framework's own script in the page follows them the same way
+/// (Next.js server actions, Remix, Inertia, htmx). A JSON `HX-Location` isn't an address, so it stays as it is.
+const REDIRECT_HEADERS: [&[u8]; 7] = [
+    b"location",
+    b"x-action-redirect",
+    b"x-remix-redirect",
+    b"x-inertia-location",
+    b"x-inertia-redirect",
+    b"hx-redirect",
+    b"hx-location",
+];
+
+/// `map` (see [`public_location`]) on every header that redirects.
+fn public_redirects(headers: &mut [Header], map: impl Fn(&[u8]) -> Option<Vec<u8>>) {
+    for (k, v) in headers {
+        let mapped = match k.as_slice() {
+            b"x-action-redirect" => action_redirect(v, &map),
+            name if REDIRECT_HEADERS.contains(&name) => map(v),
+            _ => None,
+        };
+        if let Some(l) = mapped {
+            *v = l;
+        }
+    }
+}
+
+/// Next.js writes `<address>;push` or `;replace`.
 fn action_redirect(value: &[u8], map: impl Fn(&[u8]) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
     let kind = [&b";push"[..], b";replace"]
         .into_iter()
@@ -2182,17 +2207,9 @@ impl Worker {
                 ));
             }
             let asked = (self.head.method.as_str(), self.head.target.as_str());
-            for (k, v) in relay_head.headers.iter_mut() {
-                let map = |l: &[u8]| public_location(l, t, &public.origin, asked, status);
-                let mapped = match k.as_slice() {
-                    b"location" => map(v),
-                    b"x-action-redirect" => action_redirect(v, map),
-                    _ => None,
-                };
-                if let Some(l) = mapped {
-                    *v = l;
-                }
-            }
+            public_redirects(&mut relay_head.headers, |l| {
+                public_location(l, t, &public.origin, asked, status)
+            });
         }
         if self
             .tx
@@ -2766,6 +2783,39 @@ mod tests {
         let evil = form("https://evil.example", "application/x-www-form-urlencoded");
         assert!(!hinted("POST", &evil, 403));
         assert!(!hinted("POST", &own[1..], 403));
+    }
+
+    #[test]
+    fn every_header_that_redirects_leads_to_the_site() {
+        let target = Target::parse("3000").unwrap();
+        let after = |name: &str, value: &str| {
+            let mut headers = [h(name, value)];
+            public_redirects(&mut headers, |l| {
+                public_location(l, &target, PUB, ("POST", "/f"), 200)
+            });
+            String::from_utf8(headers[0].1.clone()).unwrap()
+        };
+        for name in REDIRECT_HEADERS {
+            let name = std::str::from_utf8(name).unwrap();
+            assert_eq!(
+                after(name, "http://localhost:3000/a"),
+                format!("{PUB}/a"),
+                "{name}"
+            );
+            for same in [
+                "/a",
+                "https://evil.example/a",
+                r#"{"path":"http://localhost:3000/a"}"#,
+            ] {
+                assert_eq!(after(name, same), same, "{name}");
+            }
+        }
+        let local = "http://localhost:3000/a";
+        assert_eq!(
+            after("x-action-redirect", &format!("{local};push")),
+            format!("{PUB}/a;push")
+        );
+        assert_eq!(after("link", local), local);
     }
 
     #[test]
