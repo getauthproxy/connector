@@ -36,6 +36,7 @@ use outbox::Outbox;
 use process::{Line, Process};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -45,8 +46,13 @@ pub const DEFAULT_MAX_PROGRAMS: usize = 8;
 const MAX_SESSIONS: usize = 256;
 /// An `initialize` is kept for as long as its session, so it is held to a smaller size.
 const MAX_INITIALIZE: usize = 64 * 1024;
+/// A body over this needs a [`LargeBody`], and at most this many are held at once.
+pub const LARGE_BODY: usize = 256 * 1024;
+const MAX_LARGE_BODIES: usize = 4;
 /// The program's own messages waiting for a stream to go to.
 const MAX_QUEUED: usize = 64;
+/// For a program that was starting when the connector stops: its three steps of [`Process::stop`], and a little.
+const STOP_WAIT: Duration = Duration::from_secs(8);
 const MAX_CRASHES: usize = 3;
 const MAX_FAILED_STARTS: u32 = 3;
 /// The versions this transport exists in, for `MCP-Protocol-Version`.
@@ -266,6 +272,15 @@ impl Session {
         *lock(&self.last_used) = Instant::now();
     }
 
+    /// Somebody waits for an answer or listens, or the program is starting.
+    fn in_use(&self) -> bool {
+        if self.starting.try_lock().is_err() {
+            return true;
+        }
+        let r = lock(&self.running);
+        r.busy() || r.standing.as_ref().is_some_and(|o| o.open())
+    }
+
     /// Since when nobody has needed the program, if it runs and nobody waits for it.
     fn idle_since(&self) -> Option<Instant> {
         // Starting: not idle.
@@ -380,8 +395,43 @@ enum StartError {
 #[derive(Default)]
 struct State {
     sessions: HashMap<String, Arc<Session>>,
-    /// Programs running or about to.
-    programs: usize,
+    /// Programs running or about to, by caller. Our own checks have no caller and take nobody's place.
+    programs: HashMap<String, usize>,
+}
+
+impl State {
+    fn taken(&self) -> usize {
+        self.held_by_callers().sum()
+    }
+
+    fn held_by_callers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.programs
+            .iter()
+            .filter(|(c, _)| !c.is_empty())
+            .map(|(_, n)| *n)
+    }
+
+    fn held(&self, caller: &str) -> usize {
+        self.programs.get(caller).copied().unwrap_or(0)
+    }
+
+    /// The session to forget for one more of `caller`: their own used the longest ago, else one of whoever has
+    /// the most. Never one in use.
+    fn least_needed(&self, caller: &str) -> Option<String> {
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for s in self.sessions.values() {
+            *count.entry(&s.caller).or_default() += 1;
+        }
+        self.sessions
+            .values()
+            .filter(|s| !s.in_use())
+            .min_by_key(|s| {
+                let theirs = s.caller != caller;
+                let many = std::cmp::Reverse(count[s.caller.as_str()]);
+                (theirs, many, *lock(&s.last_used))
+            })
+            .map(|s| s.id.clone())
+    }
 }
 
 pub struct Bridge {
@@ -392,7 +442,20 @@ pub struct Bridge {
     state: Mutex<State>,
     room: Condvar,
     failed_starts: Mutex<u32>,
+    /// We are asking the program ourselves whether it still works.
+    checking: AtomicBool,
+    /// Large request bodies held in memory now.
+    large: AtomicUsize,
     fatal: Mutex<Option<String>>,
+}
+
+/// The right to hold one large body in memory.
+pub struct LargeBody(Arc<Bridge>);
+
+impl Drop for LargeBody {
+    fn drop(&mut self) {
+        self.0.large.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for Bridge {
@@ -416,6 +479,8 @@ impl Bridge {
             state: Mutex::new(State::default()),
             room: Condvar::new(),
             failed_starts: Mutex::new(0),
+            checking: AtomicBool::new(false),
+            large: AtomicUsize::new(0),
             fatal: Mutex::new(None),
         });
         let weak = Arc::downgrade(&b);
@@ -479,8 +544,10 @@ impl Bridge {
         self.check(self.timing.first_handshake)
     }
 
-    /// Ends every session and waits for every program.
+    /// Ends every session and waits for every program, those that are still starting included. What ignores that
+    /// is for [`kill_all`].
     pub fn shutdown(&self) {
+        self.ctl.request_stop();
         let sessions: Vec<_> = lock(&self.state).sessions.drain().map(|(_, s)| s).collect();
         let stops: Vec<_> = sessions
             .into_iter()
@@ -489,23 +556,49 @@ impl Bridge {
         for s in stops {
             let _ = s.join();
         }
+        let deadline = Instant::now() + STOP_WAIT;
+        let mut st = lock(&self.state);
+        while !st.programs.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            st = self
+                .room
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 
     // --- Starting ---------------------------------------------------------------------------
 
-    /// Takes a place for one more program, making room if needed: this caller's program that has
-    /// been idle the longest, else anyone's that has been idle for a while.
+    /// The most programs one caller may hold: from 4 places on, one is left for somebody else.
+    fn share(&self) -> usize {
+        self.max_programs - usize::from(self.max_programs >= 4)
+    }
+
+    /// Takes a place for one more program, making room if needed: this caller's program that has been idle the
+    /// longest, else somebody else's that has been idle for a while, or at all if they hold several and this
+    /// caller none. Never one that somebody waits for.
     fn reserve(&self, for_session: &Session) -> Result<(), StartError> {
+        let caller = &for_session.caller;
+        let full = |st: &State| {
+            !caller.is_empty()
+                && (st.taken() >= self.max_programs || st.held(caller) >= self.share())
+        };
         let mut st = lock(&self.state);
-        if st.programs >= self.max_programs {
+        if full(&st) {
+            let only_own = st.held(caller) >= self.share();
             let mut idle: Vec<(bool, Instant, Arc<Session>)> = st
                 .sessions
                 .values()
                 .filter(|s| !std::ptr::eq(s.as_ref(), for_session))
                 .filter_map(|s| {
                     let since = s.idle_since()?;
-                    let theirs = s.caller != for_session.caller;
-                    (!theirs || since.elapsed() >= self.timing.evictable)
+                    let theirs = s.caller != *caller;
+                    let spare = st.held(caller) == 0 && st.held(&s.caller) > 1;
+                    (!theirs || !only_own && (spare || since.elapsed() >= self.timing.evictable))
                         .then(|| (theirs, since, s.clone()))
                 })
                 .collect();
@@ -518,7 +611,7 @@ impl Bridge {
             p.stop();
             st = lock(&self.state);
             let deadline = Instant::now() + Duration::from_secs(3);
-            while st.programs >= self.max_programs {
+            while full(&st) {
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(StartError::Busy);
@@ -530,13 +623,18 @@ impl Bridge {
                     .0;
             }
         }
-        st.programs += 1;
+        *st.programs.entry(caller.clone()).or_default() += 1;
         Ok(())
     }
 
-    fn release(&self) {
+    fn release(&self, caller: &str) {
         let mut st = lock(&self.state);
-        st.programs = st.programs.saturating_sub(1);
+        if let Some(n) = st.programs.get_mut(caller) {
+            *n -= 1;
+            if *n == 0 {
+                st.programs.remove(caller);
+            }
+        }
         self.room.notify_all();
     }
 
@@ -560,6 +658,7 @@ impl Bridge {
         };
         let (on_line, on_end) = (Arc::downgrade(s), Arc::downgrade(s));
         let bridge = Arc::downgrade(self);
+        let caller = s.caller.clone();
         let started = Process::start(
             &self.spec,
             move |line| {
@@ -567,12 +666,17 @@ impl Bridge {
                     s.on_line(generation, line);
                 }
             },
-            move |how, stopped| ended(&bridge, &on_end, generation, &how, stopped),
+            move |how, stopped| {
+                ended(&bridge, &on_end, generation, &how, stopped);
+                if let Some(b) = bridge.upgrade() {
+                    b.release(&caller);
+                }
+            },
         );
         let process = match started {
             Ok(p) => p,
             Err(e) => {
-                self.release();
+                self.release(&s.caller);
                 lock(&s.running).handshake = None;
                 return Err(StartError::Failed(e.to_string()));
             }
@@ -676,12 +780,19 @@ impl Bridge {
             }
         };
         log::error(&format!("the program didn't start: {why}"));
-        let mut failed = lock(&self.failed_starts);
-        *failed += 1;
-        if *failed >= MAX_FAILED_STARTS && !self.stopping() {
-            // Is it the program, or what this caller sends it? Ask it ourselves.
+        let failed = {
+            let mut n = lock(&self.failed_starts);
+            *n += 1;
+            *n
+        };
+        if failed >= MAX_FAILED_STARTS
+            && !self.stopping()
+            && !self.checking.swap(true, Ordering::SeqCst)
+        {
+            // Is it the program, or what this caller sends it? Ask it ourselves, and only believe its own failure.
             match self.check(self.timing.handshake) {
-                Ok(_) => *failed = 0,
+                Ok(_) => *lock(&self.failed_starts) = 0,
+                Err(_) if self.stopping() => {}
                 Err(why) => {
                     *lock(&self.fatal) = Some(format!(
                         "`{}` doesn't start any more ({why}). The tunnel is closed: nobody can reach it now.",
@@ -690,6 +801,7 @@ impl Bridge {
                     self.ctl.request_stop();
                 }
             }
+            self.checking.store(false, Ordering::SeqCst);
         }
         refuse(
             502,
@@ -723,20 +835,45 @@ impl Bridge {
 
     // --- Requests ---------------------------------------------------------------------------
 
-    pub fn handle(self: &Arc<Self>, req: &Request) -> Reply {
+    /// What the head alone decides, before the body is read: a refusal, or how large the body may be.
+    pub fn admit(&self, req: &Request) -> Result<usize, Reply> {
         let path = req.target.split('?').next().unwrap_or("");
         if !matches!(path, "/" | "/mcp" | "/mcp/") {
-            return full(
+            return Err(full(
                 404,
                 "text/plain; charset=utf-8",
                 b"The MCP endpoint is /mcp.\n".to_vec(),
-            );
+            ));
         }
         if req.is_anonymous() {
-            return refuse(401, "null", -32000, ANONYMOUS);
+            return Err(refuse(401, "null", -32000, ANONYMOUS));
         }
         if self.stopping() {
-            return refuse(503, "null", -32000, "This server is stopping.");
+            return Err(stopping_now());
+        }
+        if req.header("mcp-session-id").is_none() {
+            // Only an `initialize` gets anywhere without a session.
+            return Ok(MAX_INITIALIZE);
+        }
+        self.session(req).map(|_| MAX_MESSAGE)
+    }
+
+    /// The right to hold a large body; `None` when too many are held.
+    pub fn large_body(self: &Arc<Self>) -> Option<LargeBody> {
+        if self.large.fetch_add(1, Ordering::SeqCst) >= MAX_LARGE_BODIES {
+            self.large.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(LargeBody(self.clone()))
+    }
+
+    pub fn handle(self: &Arc<Self>, req: &Request) -> Reply {
+        let max = match self.admit(req) {
+            Ok(max) => max,
+            Err(r) => return r,
+        };
+        if req.body.len() > max {
+            return too_large();
         }
         match req.method {
             "POST" => self.post(req),
@@ -834,9 +971,6 @@ impl Bridge {
                 "Content-Type must be application/json.",
             );
         }
-        if req.body.len() > MAX_MESSAGE {
-            return too_large();
-        }
         let msg = match message::parse(req.body) {
             Ok(m) => m,
             Err(e) => {
@@ -890,9 +1024,6 @@ impl Bridge {
         if req.header("mcp-session-id").is_some() {
             return refuse(400, "null", -32600, "This session is already initialized.");
         }
-        if req.body.len() > MAX_INITIALIZE {
-            return too_large();
-        }
         let Some(id) = new_id() else {
             return refuse(500, "null", -32603, "No random numbers.");
         };
@@ -906,10 +1037,17 @@ impl Bridge {
             }
         };
         *lock(&self.failed_starts) = 0;
+        if self.stopping() {
+            s.end();
+            return stopping_now();
+        }
         let mut headers: Headers = vec![("content-type", "application/json".into())];
         if answer.json.get("result").is_some() {
             *lock(&s.described) = Some(described(&answer));
-            self.remember(&s);
+            if !self.remember(&s) {
+                s.end();
+                return self.not_started(StartError::Busy);
+            }
             headers.push(("mcp-session-id", id));
         } else {
             // The program refused (a version it doesn't speak): its answer, and no session.
@@ -922,30 +1060,30 @@ impl Bridge {
         }
     }
 
-    fn remember(&self, s: &Arc<Session>) {
-        let oldest = {
+    /// False when there is no room: every session is in use.
+    fn remember(&self, s: &Arc<Session>) -> bool {
+        let forgotten = {
             let mut st = lock(&self.state);
-            let oldest = (st.sessions.len() >= MAX_SESSIONS)
-                .then(|| {
-                    st.sessions
-                        .values()
-                        .min_by_key(|s| *lock(&s.last_used))
-                        .map(|s| s.id.clone())
-                })
-                .flatten()
-                .and_then(|id| st.sessions.remove(&id));
+            let mut forgotten = None;
+            if st.sessions.len() >= MAX_SESSIONS {
+                let Some(id) = st.least_needed(&s.caller) else {
+                    return false;
+                };
+                forgotten = st.sessions.remove(&id);
+            }
             st.sessions.insert(s.id.clone(), s.clone());
             log::info(&format!(
                 "Started {} for a new session ({} of {} running).",
                 self.name(),
-                st.programs,
+                st.taken(),
                 self.max_programs
             ));
-            oldest
+            forgotten
         };
-        if let Some(o) = oldest {
+        if let Some(o) = forgotten {
             o.end();
         }
+        true
     }
 
     fn request(self: &Arc<Self>, s: &Arc<Session>, id: &str, msg: &Message) -> Reply {
@@ -1044,7 +1182,6 @@ fn ended(
             b.forget(&s);
         }
     }
-    b.release();
 }
 
 fn described(answer: &Message) -> (Option<Json>, Option<Json>) {
@@ -1056,7 +1193,30 @@ fn described(answer: &Message) -> (Option<Json>, Option<Json>) {
 }
 
 pub fn too_large() -> Reply {
-    refuse(413, "null", -32600, "Messages are limited to 10 MiB.")
+    refuse(
+        413,
+        "null",
+        -32600,
+        "Messages are limited to 10 MiB, and `initialize` to 64 KiB.",
+    )
+}
+
+/// Too many large messages at once.
+pub fn too_many_large() -> Reply {
+    let mut r = refuse(
+        503,
+        "null",
+        -32000,
+        "Too many large messages at once. Try again.",
+    );
+    if let Reply::Full { headers, .. } = &mut r {
+        headers.push(("retry-after", "2".into()));
+    }
+    r
+}
+
+fn stopping_now() -> Reply {
+    refuse(503, "null", -32000, "This server is stopping.")
 }
 
 /// 128 random bits, in hex.

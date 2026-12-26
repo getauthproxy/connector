@@ -312,15 +312,17 @@ authproxy-connector run acme/notes --mcp -- npx -y @modelcontextprotocol/server-
 
 > **Whoever may sign in to the site can use everything the program can do.** It runs as you, on your
 > computer, with your files, your network and your environment variables. Limit it with its own options, and
-> limit who gets in with the site's access rules.
+> limit who gets in with the site's access rules. Give a file server one folder, never your home directory: that
+> one also holds saved sign-ins, the connector's and other tools'.
 
 - **One program per MCP session.** Two people, or two conversations, never share one. A session belongs to
   the person who opened it.
 - **Signed-in callers only.** A request in which AuthProxy names no one gets a 401 and starts nothing: a public
   path, if the site is changed to another type, or an MCP server whose identity headers are turned off.
 - **The program can't see who is calling:** stdio has no place for it. AuthProxy's access log shows it.
-- **At most 8 programs at once** (`--mcp-max`). When all are in use, a new session stops the one of the same
-  person that has been idle the longest, then anyone's idle for 5 minutes, else it is refused (503).
+- **At most 8 programs at once** (`--mcp-max`), and from 4 on, one place is always left for somebody else. When no place
+  is left, a new session stops an idle program: the caller's own, one of somebody who has several, or one idle for 5 minutes.
+  A program that somebody waits for is never stopped; the new session is refused instead (503).
 - **A program stops** after an hour without a request, with its session, and with the connector. After an idle
   stop or a crash, the next request starts it again under the same session, **without what it had in memory**. If it
   then describes itself differently, or crashes 3 times in a minute, the session ends.
@@ -329,7 +331,8 @@ authproxy-connector run acme/notes --mcp -- npx -y @modelcontextprotocol/server-
 - **No shell:** the program and its arguments come from your command line only, as a list. It gets your
   environment without the `AUTHPROXY_*` variables. Its stderr goes to your terminal, never to a caller.
 - **No orphans:** the connector stops the program and everything it started. If the connector itself is
-  killed, the program's stdin closes, which ends any MCP server that follows the specification.
+  killed, the program's stdin closes, which ends any MCP server that follows the specification. On Windows, the same goes
+  for what `npx` started, if `npx` itself crashes.
 - **Protocol:** MCP Streamable HTTP with sessions (2025-03-26 to 2025-11-25). A client that also speaks 2026-07-28
   falls back to them; one that speaks only 2026-07-28 can't connect. Messages up to 10 MiB. No batches, and no
   resumption of a broken stream.

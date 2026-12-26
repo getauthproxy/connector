@@ -433,6 +433,8 @@ fn cmd_run(
     }
     let code = supervise(env, credential, o.takeover, cfg, http, deps);
     bridge.shutdown();
+    // One that ignored every request to stop.
+    mcp::kill_all();
     match bridge.fatal() {
         Some(why) => Err(AppError::Generic(why)),
         None => Ok(code),

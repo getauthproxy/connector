@@ -52,6 +52,8 @@ fn fake_program() {
         let params = m.get("params");
         let what = params.and_then(|p| p.get_str("name")).unwrap_or("");
         match (m.get_str("method"), what) {
+            // Never answers this caller, whatever the reason.
+            (Some("initialize"), "ignored") => {}
             (Some("initialize"), _) if mode == "refuses" => say(&format!(
                 r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32602,"message":"no thanks"}}}}"#
             )),
@@ -299,7 +301,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn programs(b: &Bridge) -> usize {
-    lock(&b.state).programs
+    lock(&b.state).programs.values().sum()
 }
 
 // --- Sessions --------------------------------------------------------------------------------
@@ -611,16 +613,132 @@ fn a_full_house_stops_the_callers_own_idle_program_first() {
     let (one, two) = (open(&b, "ada"), open(&b, "ada"));
     let old = number(&ask(&b, "ada", &one, 1, "count"), "pid");
     ask(&b, "ada", &two, 1, "count");
-    // Bob can't push out programs used a moment ago.
-    let a = answer(send(&b, "POST", "bob", None, INITIALIZE));
-    assert_eq!((a.status, a.header("retry-after")), (503, Some("30")));
-    // Ada can, and only the oldest of hers goes.
+    // Only the oldest of hers goes, and its session is still there.
     let three = open(&b, "ada");
     assert_eq!(number(&ask(&b, "ada", &two, 2, "count"), "calls"), 2);
     assert_eq!(number(&ask(&b, "ada", &three, 1, "count"), "calls"), 1);
-    // Its session is still there.
     assert_ne!(number(&ask(&b, "ada", &one, 2, "count"), "pid"), old);
+    // Ada has two and Bob none: he gets one. Now each has one, used a moment ago: nobody else gets in.
+    open(&b, "bob");
+    let a = answer(send(&b, "POST", "eve", None, INITIALIZE));
+    assert_eq!((a.status, a.header("retry-after")), (503, Some("30")));
     assert!(programs(&b) <= 2);
+    b.shutdown();
+}
+
+#[test]
+fn one_caller_cannot_keep_every_place_nor_lose_a_program_in_use() {
+    let b = bridge_with("normal", 4, quick(), None);
+    let waiting: Vec<_> = (0..3)
+        .map(|_| {
+            let s = open(&b, "ada");
+            (events(call(&b, "ada", &s, 1, "silent")), s)
+        })
+        .collect();
+    let status = |who: &str| match send(&b, "POST", who, None, INITIALIZE) {
+        Reply::Full { status, .. } => status,
+        Reply::Events(_) => 0,
+    };
+    assert_eq!(status("ada"), 503, "the last place is not hers");
+    assert_eq!(status("bob"), 200);
+    assert_eq!(status("eve"), 503, "nobody's program in use is stopped");
+    assert_eq!(programs(&b), 4);
+    // Our own check needs nobody's place: a full house must not look like a broken program.
+    assert_eq!(b.first_check(), Ok("fake".to_string()));
+    drop(waiting);
+    b.shutdown();
+}
+
+#[test]
+fn a_caller_the_program_never_answers_does_not_close_the_tunnel() {
+    let timing = Timing {
+        handshake: Duration::from_millis(1500),
+        ..quick()
+    };
+    let b = bridge_with("normal", 4, timing, None);
+    let ignored = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"name":"ignored"}}"#;
+    let callers: Vec<_> = (0..8)
+        .map(|i| {
+            let b = b.clone();
+            let who = format!("caller-{}", i % 2);
+            std::thread::spawn(move || answer(send(&b, "POST", &who, None, ignored)).status)
+        })
+        .collect();
+    let answers: Vec<_> = callers.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(
+        answers.iter().filter(|s| **s == 502).count() >= 3,
+        "{answers:?}"
+    );
+    assert_eq!((b.fatal(), b.stopping()), (None, false));
+    open(&b, "ada");
+    b.shutdown();
+}
+
+#[test]
+fn a_program_that_is_still_starting_ends_with_the_connector() {
+    let b = bridge("deaf");
+    let starting = {
+        let b = b.clone();
+        std::thread::spawn(move || answer(send(&b, "POST", "ada", None, INITIALIZE)).status)
+    };
+    until("it starts", || programs(&b) == 1);
+    b.shutdown();
+    assert_eq!(programs(&b), 0);
+    assert_eq!(starting.join().unwrap(), 502);
+}
+
+#[test]
+fn a_session_in_use_is_never_forgotten() {
+    let mut st = State::default();
+    for (i, who) in ["ada", "bob", "bob", "bob"].iter().enumerate() {
+        let s = Session::new(
+            i.to_string(),
+            who.to_string(),
+            message::parse(&probe()).unwrap(),
+        );
+        *lock(&s.last_used) = Instant::now() + Duration::from_secs(i as u64);
+        st.sessions.insert(s.id.clone(), s);
+    }
+    let use_it = |st: &State, id: &str| {
+        lock(&st.sessions[id].running).standing = Some(Arc::new(Outbox::default()));
+    };
+    assert_eq!(st.least_needed("ada").as_deref(), Some("0"), "her own");
+    assert_eq!(
+        st.least_needed("eve").as_deref(),
+        Some("1"),
+        "of who has the most"
+    );
+    use_it(&st, "0");
+    use_it(&st, "1");
+    assert_eq!(st.least_needed("ada").as_deref(), Some("2"));
+    use_it(&st, "2");
+    use_it(&st, "3");
+    assert_eq!(st.least_needed("ada"), None);
+}
+
+#[test]
+fn the_head_decides_how_much_is_read() {
+    let b = bridge("normal");
+    let s = open(&b, "ada");
+    let admit = |who: &str, session: Option<&str>| {
+        let mut headers = vec![(b"x-auth-user-id".to_vec(), who.as_bytes().to_vec())];
+        headers.extend(session.map(|s| (b"mcp-session-id".to_vec(), s.as_bytes().to_vec())));
+        let r = b.admit(&Request {
+            method: "POST",
+            target: "/mcp",
+            headers: &headers,
+            body: b"",
+        });
+        r.map_err(|r| answer(r).status)
+    };
+    assert_eq!(admit("ada", Some(&s)), Ok(MAX_MESSAGE));
+    assert_eq!(admit("ada", None), Ok(MAX_INITIALIZE));
+    assert_eq!(admit("bob", Some(&s)), Err(404));
+    assert_eq!(admit("", None), Err(401));
+    let held: Vec<_> = (0..MAX_LARGE_BODIES).map(|_| b.large_body()).collect();
+    assert!(held.iter().all(Option::is_some) && b.large_body().is_none());
+    drop(held);
+    assert!(b.large_body().is_some());
     b.shutdown();
 }
 

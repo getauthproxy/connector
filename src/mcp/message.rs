@@ -8,7 +8,7 @@ use crate::json::{self, Json};
 
 /// A message in either direction. Larger ones are refused.
 pub const MAX_MESSAGE: usize = 10 * 1024 * 1024;
-/// [`json::parse`] recurses, so the depth is checked first: a caller must not be able to exhaust
+/// The parser recurses, so the depth is checked first: a caller must not be able to exhaust
 /// the stack.
 const MAX_DEPTH: usize = 128;
 
@@ -23,6 +23,7 @@ pub enum Kind {
 pub struct Message {
     /// One line, without its end.
     pub raw: Vec<u8>,
+    /// The [`FIELDS`] only.
     pub json: Json,
     pub kind: Kind,
 }
@@ -74,12 +75,37 @@ fn too_deep(raw: &[u8]) -> bool {
     false
 }
 
-/// An id or a progress token as a key: its JSON text, so `1` and `"1"` stay different.
+/// What we read of a message. The rest is checked and passed on, never kept in parsed form: `[0,0,…]` would take
+/// thirty times its size.
+const FIELDS: &[&[&str]] = &[
+    &["jsonrpc"],
+    &["id"],
+    &["method"],
+    &["params", "_meta", "progressToken"],
+    &["params", "progressToken"],
+    &["params", "requestId"],
+    &["result", "protocolVersion"],
+    &["result", "capabilities"],
+    &["result", "serverInfo"],
+    &["error", "message"],
+];
+
+/// An id or a progress token as a key: its JSON text, so `1` and `"1"` stay different. Only one that every program
+/// writes back the same: `1.5`, `1e3`, very large numbers and control characters are refused, since the answer
+/// would never be recognised.
 fn key(v: Option<&Json>) -> Option<String> {
-    match v {
-        Some(v @ (Json::Str(_) | Json::Num(_))) => Some(v.to_compact()),
-        _ => None,
-    }
+    let same = match v? {
+        Json::Num(n) => {
+            let digits = n.strip_prefix('-').unwrap_or(n);
+            digits == "0" && !n.starts_with('-')
+                || (1..=15).contains(&digits.len())
+                    && !digits.starts_with('0')
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+        }
+        Json::Str(s) => !s.chars().any(char::is_control),
+        _ => false,
+    };
+    same.then(|| v.map(Json::to_compact)).flatten()
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Message, Invalid> {
@@ -87,7 +113,7 @@ pub fn parse(bytes: &[u8]) -> Result<Message, Invalid> {
         return Err(Invalid::TooDeep);
     }
     let text = std::str::from_utf8(bytes).map_err(|_| Invalid::NotJson)?;
-    let json = json::parse(text).map_err(|_| Invalid::NotJson)?;
+    let json = json::parse_fields(text, FIELDS).map_err(|_| Invalid::NotJson)?;
     if json.as_array().is_some() {
         return Err(Invalid::Batch);
     }
@@ -185,6 +211,11 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":null,"method":"x"}"#,
             r#"{"jsonrpc":"2.0","id":1}"#,
             r#"{"jsonrpc":"2.0","result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1.5,"method":"x"}"#,
+            r#"{"jsonrpc":"2.0","id":1e3,"method":"x"}"#,
+            r#"{"jsonrpc":"2.0","id":-0,"method":"x"}"#,
+            r#"{"jsonrpc":"2.0","id":12345678901234567890,"method":"x"}"#,
+            "{\"jsonrpc\":\"2.0\",\"id\":\"a\nb\",\"method\":\"x\"}",
             "3",
         ] {
             assert_eq!(kind(bad), Err(Invalid::NotJsonRpc), "{bad}");
@@ -219,11 +250,11 @@ mod tests {
 
     #[test]
     fn the_bytes_are_kept_on_one_line() {
-        let src = "{\r\n \"jsonrpc\": \"2.0\", \"id\": 1.50,\n \"method\": \"x\", \"params\": {\"s\": \"a\\nb\"}}";
+        let src = "{\r\n \"jsonrpc\": \"2.0\", \"id\": 150,\n \"method\": \"x\", \"params\": {\"s\": \"a\\nb\"}}";
         let m = parse(src.as_bytes()).unwrap();
         assert_eq!(
             String::from_utf8(m.raw).unwrap(),
-            "{   \"jsonrpc\": \"2.0\", \"id\": 1.50,  \"method\": \"x\", \"params\": {\"s\": \"a\\nb\"}}"
+            "{   \"jsonrpc\": \"2.0\", \"id\": 150,  \"method\": \"x\", \"params\": {\"s\": \"a\\nb\"}}"
         );
     }
 

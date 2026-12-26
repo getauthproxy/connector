@@ -16,8 +16,8 @@ use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,8 @@ const STOP_STEP: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(50);
 /// Messages waiting for a program that doesn't read its stdin.
 const STDIN_QUEUE: usize = 32;
+/// And in bytes, past the first message.
+const STDIN_QUEUE_BYTES: usize = 2 * MAX_MESSAGE;
 const MAX_STDERR_LINE: usize = 4 * 1024;
 
 /// What to run.
@@ -65,6 +67,13 @@ impl CommandSpec {
         };
         sanitize_terminal_text(&stem.unwrap_or_default().to_string_lossy())
     }
+}
+
+/// `name` in upper case. Without regard to case everywhere, because Windows has none in these names.
+fn is_secret(spec: &CommandSpec, name: &str) -> bool {
+    spec.secret_env
+        .iter()
+        .any(|s| s.to_ascii_uppercase() == name)
 }
 
 fn runnable(p: &Path) -> bool {
@@ -118,6 +127,8 @@ pub enum Line {
 pub struct Process {
     pid: u32,
     stdin: Mutex<Option<SyncSender<Vec<u8>>>>,
+    /// Bytes queued for its stdin.
+    queued: Arc<AtomicUsize>,
     /// How it ended.
     ended: Mutex<Option<String>>,
     wake: Condvar,
@@ -178,7 +189,7 @@ impl Process {
         for (name, _) in std::env::vars_os() {
             // The connector's own settings and credentials.
             let text = name.to_string_lossy().to_ascii_uppercase();
-            if text.starts_with("AUTHPROXY_") || spec.secret_env.iter().any(|s| **s == *name) {
+            if text.starts_with("AUTHPROXY_") || is_secret(spec, &text) {
                 cmd.env_remove(&name);
             }
         }
@@ -206,17 +217,22 @@ impl Process {
         let process = Arc::new(Process {
             pid,
             stdin: Mutex::new(Some(to_stdin)),
+            queued: Arc::new(AtomicUsize::new(0)),
             ended: Mutex::new(None),
             wake: Condvar::new(),
             stopping: AtomicBool::new(false),
         });
+        let queued = process.queued.clone();
         // stdin closes when `Process::stop` drops the sender.
         let writer = std::thread::Builder::new()
             .name("mcp-stdin".into())
             .spawn(move || {
                 for mut line in from_us {
+                    let n = line.len();
                     line.push(b'\n');
-                    if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
+                    let written = stdin.write_all(&line).and_then(|()| stdin.flush());
+                    queued.fetch_sub(n, Ordering::SeqCst);
+                    if written.is_err() {
                         return;
                     }
                 }
@@ -278,18 +294,17 @@ impl Process {
 
     /// Queues a message for the program. False when it ended, or reads nothing any more.
     pub fn send(&self, line: Vec<u8>) -> bool {
-        match self
-            .stdin
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            Some(tx) => !matches!(
-                tx.try_send(line),
-                Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
-            ),
-            None => false,
+        let stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = stdin.as_ref() else {
+            return false;
+        };
+        let n = line.len();
+        let waiting = self.queued.fetch_add(n, Ordering::SeqCst);
+        let sent = (waiting == 0 || waiting + n <= STDIN_QUEUE_BYTES) && tx.try_send(line).is_ok();
+        if !sent {
+            self.queued.fetch_sub(n, Ordering::SeqCst);
         }
+        sent
     }
 
     fn ended_within(&self, d: Duration) -> bool {
@@ -375,6 +390,16 @@ mod tests {
             })
         });
         assert_eq!(got, ["ab", "", "<long>", "cd"]);
+    }
+
+    #[test]
+    fn the_key_is_removed_whatever_its_case() {
+        let spec = CommandSpec {
+            program: PathBuf::new(),
+            args: Vec::new(),
+            secret_env: vec!["My_Key".into()],
+        };
+        assert!(is_secret(&spec, "MY_KEY") && !is_secret(&spec, "MY_KEY_2"));
     }
 
     #[test]

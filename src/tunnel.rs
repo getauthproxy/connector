@@ -1870,17 +1870,37 @@ impl Worker {
 
     /// `--mcp`: the request goes to the owner's program, in this process.
     fn serve_mcp(&self, bridge: &Arc<Bridge>, body_rx: Option<Receiver<Body>>) -> Served {
+        let request = |body| mcp::Request {
+            method: &self.head.method,
+            target: &self.head.target,
+            headers: &self.head.headers,
+            body,
+        };
         let mut body = Vec::new();
-        let mut too_large = false;
+        let mut large = None;
+        // From its head alone, so that a stranger to the session can't fill the memory.
+        let (max, mut refused) = match bridge.admit(&request(&[])) {
+            Ok(max) => (max, None),
+            Err(r) => (0, Some(r)),
+        };
         if let Some(rx) = &body_rx {
             loop {
                 match rx.recv() {
                     Ok(Body::Data(d)) => {
                         let n = d.len() as u64;
-                        too_large |= body.len() + d.len() > mcp::MAX_MESSAGE;
-                        if too_large {
+                        let size = body.len() + d.len();
+                        if refused.is_none() && size > max {
+                            refused = Some(mcp::too_large());
+                        } else if refused.is_none() && size > mcp::LARGE_BODY && large.is_none() {
+                            large = bridge.large_body();
+                            if large.is_none() {
+                                refused = Some(mcp::too_many_large());
+                            }
+                        }
+                        if refused.is_some() {
                             // Read to its end all the same: the credit goes back.
                             body = Vec::new();
+                            large = None;
                         } else {
                             body.extend_from_slice(&d);
                         }
@@ -1894,16 +1914,8 @@ impl Worker {
                 }
             }
         }
-        let reply = if too_large {
-            mcp::too_large()
-        } else {
-            bridge.handle(&mcp::Request {
-                method: &self.head.method,
-                target: &self.head.target,
-                headers: &self.head.headers,
-                body: &body,
-            })
-        };
+        let reply = refused.unwrap_or_else(|| bridge.handle(&request(&body)));
+        drop((body, large));
         let bytes_of = |headers: mcp::Headers| -> Vec<Header> {
             headers
                 .into_iter()
