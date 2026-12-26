@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/getauthproxy/connector/compare/v0.6.0...v0.6.1) - 2026-12-26
+
+### Fixed
+
+- pass on the length of a response, so that a cut download is noticed ([#34](https://github.com/getauthproxy/connector/pull/34))
+- exit with 3 when AuthProxy refuses the site ([#31](https://github.com/getauthproxy/connector/pull/31))
+- refresh a refused login, and say what was refused ([#30](https://github.com/getauthproxy/connector/pull/30))
+
+### Other
+
+- publish a release only once the macOS installer check has passed ([#33](https://github.com/getauthproxy/connector/pull/33))
+
 ## [0.6.0](https://github.com/getauthproxy/connector/compare/v0.5.0...v0.6.0) - 2026-12-26
 
 ### Added
