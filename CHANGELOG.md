@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/getauthproxy/connector/compare/v0.5.0...v0.6.0) - 2026-12-26
+
+### Added
+
+- `--mcp -- <program>` serves an MCP server that speaks stdio, at `/mcp` of a site of type MCP ([#20](https://github.com/getauthproxy/connector/pull/20)):
+  `authproxy-connector run <org>/<site> --mcp -- npx -y some-mcp-server`. Each session gets its own program, no port is opened, and a request without a signed-in caller
+  starts nothing. **Whoever may sign in to the site can use everything the program can do**, with your rights and your files: give a file server one folder, never your home
+  directory.
+  Folders that a client announces (MCP roots) never reach the program: only the ones in your command are open
+  ([#27](https://github.com/getauthproxy/connector/pull/27)).
+- `--to <url> --mcp` does the same for an MCP server that speaks HTTP ([#28](https://github.com/getauthproxy/connector/pull/28)). Without `--mcp`, such a server
+  gets a client's folders as before; the reference file server then opens them unless you start it with `--confine-roots`.
+
+### Fixed
+
+- A connection that dies without being closed (another Wi-Fi, a laptop that slept) is noticed within about 35 seconds instead of up to 95, and the connector reconnects
+  ([#24](https://github.com/getauthproxy/connector/pull/24)). Just after a large upload it can take longer, so that a slow link isn't cut.
+- Redirects that Remix, Inertia and htmx send in a header of their own lead to your site, not to your app's local address
+  ([#26](https://github.com/getauthproxy/connector/pull/26)).
+- After `authproxy share stop` in another terminal, the last line of the share says so first, instead of blaming a revoked key
+  ([#29](https://github.com/getauthproxy/connector/pull/29)).
+
 ## [0.5.0](https://github.com/getauthproxy/connector/compare/v0.4.0...v0.5.0) - 2026-12-26
 
 ### Before you update
