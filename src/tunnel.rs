@@ -1892,7 +1892,7 @@ impl Worker {
                         if refused.is_none() && size > max {
                             refused = Some(mcp::too_large());
                         } else if refused.is_none() && size > mcp::LARGE_BODY && large.is_none() {
-                            large = bridge.large_body();
+                            large = bridge.large_body(&request(&[]));
                             if large.is_none() {
                                 refused = Some(mcp::too_many_large());
                             }

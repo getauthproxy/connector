@@ -735,10 +735,20 @@ fn the_head_decides_how_much_is_read() {
     assert_eq!(admit("ada", None), Ok(MAX_INITIALIZE));
     assert_eq!(admit("bob", Some(&s)), Err(404));
     assert_eq!(admit("", None), Err(401));
-    let held: Vec<_> = (0..MAX_LARGE_BODIES).map(|_| b.large_body()).collect();
-    assert!(held.iter().all(Option::is_some) && b.large_body().is_none());
-    drop(held);
-    assert!(b.large_body().is_some());
+    let large = |who: &str| {
+        b.large_body(&Request {
+            method: "POST",
+            target: "/mcp",
+            headers: &[(b"x-auth-user-id".to_vec(), who.as_bytes().to_vec())],
+            body: b"",
+        })
+    };
+    let ada = (large("ada"), large("ada"));
+    assert!(ada.0.is_some() && ada.1.is_some() && large("ada").is_none());
+    let bob = (large("bob"), large("bob"));
+    assert!(bob.0.is_some() && bob.1.is_some() && large("eve").is_none());
+    drop(ada);
+    assert!(large("eve").is_some() && large("ada").is_some());
     b.shutdown();
 }
 
@@ -781,6 +791,25 @@ fn a_program_that_cannot_start_any_more_stops_the_tunnel() {
     }
     assert!(b.fatal().unwrap().contains("nobody can reach it now"));
     assert!(b.stopping(), "the connector closes the tunnel");
+    b.shutdown();
+}
+
+#[test]
+fn a_program_that_cannot_run_twice_keeps_its_tunnel_while_somebody_works() {
+    let flag = Flag::new("once");
+    let b = bridge_with("breaks", 8, quick(), Some(&flag));
+    let s = open(&b, "ada");
+    flag.set();
+    let bob = || answer(send(&b, "POST", "bob", None, INITIALIZE)).status;
+    for _ in 0..4 {
+        assert_eq!(bob(), 502);
+    }
+    assert_eq!((b.fatal(), b.stopping()), (None, false));
+    assert_eq!(number(&ask(&b, "ada", &s, 1, "count"), "calls"), 1);
+    // Ada leaves: nobody works with it, and it starts for nobody.
+    answer(send(&b, "DELETE", "ada", Some(&s), ""));
+    assert_eq!(bob(), 502);
+    assert!(b.fatal().is_some());
     b.shutdown();
 }
 

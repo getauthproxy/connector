@@ -36,7 +36,7 @@ use outbox::Outbox;
 use process::{Line, Process};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -49,6 +49,8 @@ const MAX_INITIALIZE: usize = 64 * 1024;
 /// A body over this needs a [`LargeBody`], and at most this many are held at once.
 pub const LARGE_BODY: usize = 256 * 1024;
 const MAX_LARGE_BODIES: usize = 4;
+/// Of one caller: a slow upload holds its place.
+const MAX_LARGE_BODIES_EACH: usize = 2;
 /// The program's own messages waiting for a stream to go to.
 const MAX_QUEUED: usize = 64;
 /// For a program that was starting when the connector stops: its three steps of [`Process::stop`], and a little.
@@ -444,17 +446,23 @@ pub struct Bridge {
     failed_starts: Mutex<u32>,
     /// We are asking the program ourselves whether it still works.
     checking: AtomicBool,
-    /// Large request bodies held in memory now.
-    large: AtomicUsize,
+    /// Large request bodies held in memory now, by caller.
+    large: Mutex<HashMap<String, usize>>,
     fatal: Mutex<Option<String>>,
 }
 
 /// The right to hold one large body in memory.
-pub struct LargeBody(Arc<Bridge>);
+pub struct LargeBody(Arc<Bridge>, String);
 
 impl Drop for LargeBody {
     fn drop(&mut self) {
-        self.0.large.fetch_sub(1, Ordering::SeqCst);
+        let mut large = lock(&self.0.large);
+        if let Some(n) = large.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                large.remove(&self.1);
+            }
+        }
     }
 }
 
@@ -480,7 +488,7 @@ impl Bridge {
             room: Condvar::new(),
             failed_starts: Mutex::new(0),
             checking: AtomicBool::new(false),
-            large: AtomicUsize::new(0),
+            large: Mutex::new(HashMap::new()),
             fatal: Mutex::new(None),
         });
         let weak = Arc::downgrade(&b);
@@ -793,6 +801,10 @@ impl Bridge {
             match self.check(self.timing.handshake) {
                 Ok(_) => *lock(&self.failed_starts) = 0,
                 Err(_) if self.stopping() => {}
+                // It may be a program that can't run twice, and somebody is working with it.
+                Err(why) if self.somebody_works() => log::warn(&format!(
+                    "the program doesn't start a second time ({why}). It still runs for somebody, so the tunnel stays open."
+                )),
                 Err(why) => {
                     *lock(&self.fatal) = Some(format!(
                         "`{}` doesn't start any more ({why}). The tunnel is closed: nobody can reach it now.",
@@ -809,6 +821,14 @@ impl Bridge {
             -32603,
             "The MCP server behind this address didn't start. Its owner can see why.",
         )
+    }
+
+    /// A caller's program runs and has answered.
+    fn somebody_works(&self) -> bool {
+        lock(&self.state)
+            .sessions
+            .values()
+            .any(|s| s.starting.try_lock().is_ok() && lock(&s.running).process.is_some())
     }
 
     fn forget(&self, s: &Session) {
@@ -859,12 +879,16 @@ impl Bridge {
     }
 
     /// The right to hold a large body; `None` when too many are held.
-    pub fn large_body(self: &Arc<Self>) -> Option<LargeBody> {
-        if self.large.fetch_add(1, Ordering::SeqCst) >= MAX_LARGE_BODIES {
-            self.large.fetch_sub(1, Ordering::SeqCst);
+    pub fn large_body(self: &Arc<Self>, req: &Request) -> Option<LargeBody> {
+        let caller = req.caller();
+        let mut large = lock(&self.large);
+        let all: usize = large.values().sum();
+        let own = large.get(&caller).copied().unwrap_or(0);
+        if all >= MAX_LARGE_BODIES || own >= MAX_LARGE_BODIES_EACH {
             return None;
         }
-        Some(LargeBody(self.clone()))
+        large.insert(caller.clone(), own + 1);
+        Some(LargeBody(self.clone(), caller))
     }
 
     pub fn handle(self: &Arc<Self>, req: &Request) -> Reply {

@@ -96,11 +96,9 @@ const FIELDS: &[&[&str]] = &[
 fn key(v: Option<&Json>) -> Option<String> {
     let same = match v? {
         Json::Num(n) => {
-            let digits = n.strip_prefix('-').unwrap_or(n);
-            digits == "0" && !n.starts_with('-')
-                || (1..=15).contains(&digits.len())
-                    && !digits.starts_with('0')
-                    && digits.bytes().all(|b| b.is_ascii_digit())
+            // Written the way every program writes it, and exact in a double.
+            n.parse::<i64>()
+                .is_ok_and(|i| i.unsigned_abs() < 1 << 53 && i.to_string() == *n)
         }
         Json::Str(s) => !s.chars().any(char::is_control),
         _ => false,
@@ -215,10 +213,16 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1e3,"method":"x"}"#,
             r#"{"jsonrpc":"2.0","id":-0,"method":"x"}"#,
             r#"{"jsonrpc":"2.0","id":12345678901234567890,"method":"x"}"#,
+            r#"{"jsonrpc":"2.0","id":9007199254740992,"method":"x"}"#,
+            r#"{"jsonrpc":"2.0","id":007,"method":"x"}"#,
             "{\"jsonrpc\":\"2.0\",\"id\":\"a\nb\",\"method\":\"x\"}",
             "3",
         ] {
             assert_eq!(kind(bad), Err(Invalid::NotJsonRpc), "{bad}");
+        }
+        for id in ["0", "-7", "9007199254740991", "-9007199254740991"] {
+            let m = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#);
+            assert_eq!(kind(&m), Ok(Kind::Response { id: id.into() }));
         }
         assert_eq!(kind("[]"), Err(Invalid::Batch));
         assert_eq!(kind("Server started"), Err(Invalid::NotJson));
