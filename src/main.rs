@@ -3,6 +3,7 @@
 use authproxy_connector::cli::{run, Deps};
 use authproxy_connector::clock_now_ms;
 use authproxy_connector::httpcore::HttpRequest;
+use authproxy_connector::mcp;
 use authproxy_connector::proxy::Outbound;
 use authproxy_connector::tls;
 use authproxy_connector::trust::Trust;
@@ -27,6 +28,7 @@ fn main() {
     let handler_ctl = ctl.clone();
     let _ = ctrlc::set_handler(move || {
         if !handler_ctl.request_stop() {
+            mcp::kill_all();
             std::process::exit(130);
         }
     });

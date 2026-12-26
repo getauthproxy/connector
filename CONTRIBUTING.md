@@ -10,7 +10,8 @@ file covers this repository.
 - **No new dependencies without a strong reason.** The connector is hand-written on the Rust
   standard library: the WebSocket client, HTTP/1.1, JSON, the protocol engine and the login. The
   only crates are the TLS stack (`rustls` with `ring`, `webpki-roots`, and `rustls-native-certs` for
-  `--system-ca`) and `ctrlc` for a graceful Ctrl-C / SIGTERM. Discuss a new crate in an issue first. `deny.toml` bans OpenSSL, native-tls
+  `--system-ca`), `ctrlc` for a graceful Ctrl-C / SIGTERM, and `nix`, which `ctrlc` already links, to
+  signal a process group. Discuss a new crate in an issue first. `deny.toml` bans OpenSSL, native-tls
   and aws-lc outright.
 - **No `unsafe`.** The crate sets `unsafe_code = "forbid"`.
 - **The protocol is a contract.** `src/protocol/` must pass every vector in `vectors/`, the same
@@ -25,6 +26,7 @@ file covers this repository.
     (`src/trust.rs`);
   - the connector connects only to its `--to` target, never to a host named by the relay, and never
     through an outbound proxy (`src/proxy.rs` is for AuthProxy and `update` only);
+  - `--mcp` opens no port, and runs only the program on the command line, never through a shell of ours;
   - every head is validated before a byte reaches the local socket;
   - nothing from the network reaches the terminal without the sanitizer.
 

@@ -91,6 +91,14 @@ pub fn access(line: &str) {
     }
 }
 
+/// A line the owner's program wrote on stderr (`--mcp`), on ours. Not with `--quiet`.
+pub fn program(name: &str, line: &str) {
+    let line = crate::protocol::sanitize_terminal_text(line);
+    if !QUIET.load(Ordering::Relaxed) && !line.trim().is_empty() {
+        err(&format!("[{name}] {}", line.trim_end()));
+    }
+}
+
 pub fn warn(line: &str) {
     err(&format!("⚠ {line}"));
 }

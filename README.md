@@ -217,6 +217,8 @@ when the output isn't a terminal (Docker, systemd), since the log is where you'l
 
 ```
 authproxy-connector run [<org>/<site>] --to <url>   Connect a site's tunnel
+authproxy-connector run [<org>/<site>] --mcp -- <program> [<args>…]
+                                                    Serve an MCP server that speaks stdio
 authproxy-connector <port>                          Tunnel http://localhost:<port> through your
                                                     site for this directory (created if needed;
                                                     the same site and URL as `authproxy share`)
@@ -235,7 +237,9 @@ authproxy-connector version | help
 | `--takeover` | | Replace a connector with another identity that holds the site (its admins get an email) |
 | `--local-insecure-tls` | | Don't verify the local target's certificate (a self-signed dev certificate). The relay connection is always verified |
 | `--system-ca` | `AUTHPROXY_CONNECTOR_SYSTEM_CA=1` | On a [network that re-signs TLS](#networks-that-re-sign-tls): also accept this system's CA roots for AuthProxy. Whoever runs that network's proxy can then read and change the tunnel's traffic |
-| `--quiet` | | No access log |
+| `--mcp -- <program> …` | | Instead of `--to`: [an MCP server that speaks stdio](#--mcp-an-mcp-server-that-speaks-stdio) |
+| `--mcp-max <n>` | | With `--mcp`: how many programs may run at once (default 8, at most 64) |
+| `--quiet` | | No access log. With `--mcp`, nor what the program writes on stderr |
 | `--org <org>`, `--name <name>` | | For `<port>`: the organization (if you belong to several) and the project name (default: the current directory's) |
 | `--allow <list>` | | For `<port>`: emails and `@domain` entries to **add** to who may sign in. Comma-separated, repeatable. `*` and public mail domains (`@gmail.com`, …) are refused |
 | `--reset-allow` | | For `<port>`: who may sign in becomes you plus this run's `--allow` (earlier entries are removed) |
@@ -290,6 +294,49 @@ calls. So both commands give a project the same site and the same URL. Then it r
   2027-06-30.
 - With a connector key, `<port>` connects the key's site and creates nothing; `--allow` needs a
   sign-in.
+
+### `--mcp`: an MCP server that speaks stdio
+
+Most MCP servers are programs that a desktop client starts and talks to over stdin and stdout. Clients on the
+web can only reach a server at an HTTPS address. This gives such a program one, for a site of type **MCP**:
+
+```bash
+authproxy-connector run acme/notes --mcp -- npx -y @modelcontextprotocol/server-filesystem ~/notes
+```
+
+```
+12:04:29 Starting npx once, to check it (the first time, it may have to be downloaded)…
+12:04:31 ✓ npx answers MCP as "secure-filesystem-server".
+12:04:31 ✓ https://notes-x7k.on.authproxy.app/mcp → npx (MCP over stdio)
+```
+
+> **Whoever may sign in to the site can use everything the program can do.** It runs as you, on your
+> computer, with your files, your network and your environment variables. Limit it with its own options, and
+> limit who gets in with the site's access rules. Give a file server one folder, never your home directory: that
+> one also holds saved sign-ins, the connector's and other tools'.
+
+- **One program per MCP session.** Two people, or two conversations, never share one. A session belongs to
+  the person who opened it.
+- **Signed-in callers only.** A request in which AuthProxy names no one gets a 401 and starts nothing: a public
+  path, if the site is changed to another type, or an MCP server whose identity headers are turned off.
+- **The program can't see who is calling:** stdio has no place for it. AuthProxy's access log shows it.
+- **At most 8 programs at once** (`--mcp-max`), and from 4 on, one place is always left for somebody else. When no place
+  is left, a new session stops an idle program: the caller's own, one of somebody who has several, or one idle for 5 minutes.
+  A program that somebody waits for is never stopped; the new session is refused instead (503).
+- **A program stops** after an hour without a request, with its session, and with the connector. After an idle
+  stop or a crash, the next request starts it again under the same session, **without what it had in memory**. If it
+  then describes itself differently, or crashes 3 times in a minute, the session ends.
+- **You see it when it stops working.** The program must answer before the tunnel opens. If it can't start 3
+  times in a row later on, the connector closes the tunnel and exits with code 1.
+- **No shell:** the program and its arguments come from your command line only, as a list. It gets your
+  environment without the `AUTHPROXY_*` variables. Its stderr goes to your terminal, never to a caller.
+- **No orphans:** the connector stops the program and everything it started. If the connector itself is
+  killed, the program's stdin closes, which ends any MCP server that follows the specification. On Windows, the same goes
+  for what `npx` started, if `npx` itself crashes.
+- **Protocol:** MCP Streamable HTTP with sessions (2025-03-26 to 2025-11-25). A client that also speaks 2026-07-28
+  falls back to them; one that speaks only 2026-07-28 can't connect. Messages up to 10 MiB. No batches, and no
+  resumption of a broken stream.
+- The container image holds no other program, so `--mcp` needs an image of your own with the connector in it.
 
 ### Credentials
 
@@ -376,7 +423,7 @@ export NO_PROXY=internal.example.com
 | Code | Meaning |
 |---|---|
 | 0 | Stopped (Ctrl-C, SIGTERM, or the relay ended the tunnel normally) |
-| 1 | Error |
+| 1 | Error. With `--mcp`: the program doesn't work, or can't start any more |
 | 2 | Usage error |
 | 3 | Credential refused, or AuthProxy disconnected the connector (a key revoked, the site disabled, deleted or switched to a public URL), or the site can't take a tunnel (plan limit) |
 | 4 | Log in again (`authproxy-connector login`) |
@@ -403,6 +450,7 @@ specification, shared with the relay; `cargo test` runs all of it. In this repos
 | `src/trust.rs` | Which CAs may vouch for AuthProxy: the built-in roots, `--system-ca` |
 | `src/tunnel.rs` | One relay connection: the session thread and one worker per request |
 | `src/http1.rs` | The local leg: HTTP/1.1 to your app |
+| `src/mcp/` | `--mcp`: sessions, one program each, and its start, messages and end |
 | `src/wsleg.rs` | The local leg of a WebSocket: its handshake, and the pumps both ways |
 | `src/supervisor.rs` | Reconnects, back-off, close codes |
 | `src/api.rs`, `src/oauth.rs` | Credentials, connect tickets, device-grant login |
@@ -411,7 +459,8 @@ specification, shared with the relay; `cargo test` runs all of it. In this repos
 | `src/update.rs`, `src/notice.rs` | `update`, and the update notice |
 
 It is hand-written on the Rust standard library. The only dependencies are the TLS stack (`rustls`
-with `ring`, `webpki-roots`, and `rustls-native-certs` for `--system-ca`) and `ctrlc`. See [SECURITY.md](SECURITY.md) for what it guarantees.
+with `ring`, `webpki-roots`, and `rustls-native-certs` for `--system-ca`), `ctrlc`, and `nix` (which `ctrlc`
+uses too) to signal the program of `--mcp`. See [SECURITY.md](SECURITY.md) for what it guarantees.
 
 `AUTHPROXY_CONNECTOR_DEBUG=1` prints a trace of stream events (ids, codes and sizes, never
 contents).

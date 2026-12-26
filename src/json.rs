@@ -212,6 +212,27 @@ pub fn parse(input: &str) -> Result<Json, ()> {
     Ok(v)
 }
 
+/// A field [`parse_fields`] keeps is at most this long in the source; a longer one reads as `null`.
+const MAX_FIELD: usize = 64 * 1024;
+
+/// Reads a whole document but keeps only the fields named, by path, so that its size in memory doesn't depend on
+/// what a stranger sends. `result` is there, empty, when only `result.x` is asked for. An array reads as an empty
+/// one. A kept field named twice is an error: two readers could each believe another one.
+#[allow(clippy::result_unit_err)]
+pub fn parse_fields(text: &str, keep: &[&[&str]]) -> Result<Json, ()> {
+    let mut p = Parser {
+        b: text.as_bytes(),
+        i: 0,
+    };
+    let v = p.parse_fields(keep)?;
+    p.skip_ws();
+    if p.i == p.b.len() {
+        Ok(v)
+    } else {
+        Err(())
+    }
+}
+
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
@@ -243,6 +264,111 @@ impl<'a> Parser<'a> {
             Some(b'n') => self.parse_lit("null", Json::Null),
             Some(c) if c == b'-' || c.is_ascii_digit() => self.parse_number(),
             _ => Err(()),
+        }
+    }
+
+    /// Checks a value and keeps nothing of it.
+    fn skip_value(&mut self) -> Result<(), ()> {
+        self.skip_ws();
+        let end = match self.peek() {
+            Some(b'{') => b'}',
+            Some(b'[') => b']',
+            Some(b'"') => return self.parse_string().map(drop),
+            _ => return self.parse_value().map(drop),
+        };
+        self.i += 1;
+        self.skip_ws();
+        if self.peek() == Some(end) {
+            self.i += 1;
+            return Ok(());
+        }
+        loop {
+            if end == b'}' {
+                self.parse_key()?;
+            }
+            self.skip_value()?;
+            if self.parse_separator(end)? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn parse_key(&mut self) -> Result<String, ()> {
+        self.skip_ws();
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        let key = self.parse_string()?;
+        self.skip_ws();
+        if self.peek() != Some(b':') {
+            return Err(());
+        }
+        self.i += 1;
+        Ok(key)
+    }
+
+    /// `,` (false) or the end of the array or object (true).
+    fn parse_separator(&mut self, end: u8) -> Result<bool, ()> {
+        self.skip_ws();
+        let c = self.peek().ok_or(())?;
+        self.i += 1;
+        match c {
+            b',' => Ok(false),
+            _ if c == end => Ok(true),
+            _ => Err(()),
+        }
+    }
+
+    /// `keep`: paths under the value being read.
+    fn parse_fields(&mut self, keep: &[&[&str]]) -> Result<Json, ()> {
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            let array = self.peek() == Some(b'[');
+            self.skip_value()?;
+            return Ok(if array {
+                Json::Arr(Vec::new())
+            } else {
+                Json::Null
+            });
+        }
+        self.i += 1;
+        let mut fields: Vec<(String, Json)> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(Json::Obj(fields));
+        }
+        loop {
+            let key = self.parse_key()?;
+            let under: Vec<&[&str]> = keep
+                .iter()
+                .filter(|path| path.first() == Some(&key.as_str()))
+                .map(|path| &path[1..])
+                .collect();
+            if under.is_empty() {
+                self.skip_value()?;
+            } else {
+                if fields.iter().any(|(k, _)| *k == key) {
+                    return Err(());
+                }
+                let value = if under.iter().any(|path| path.is_empty()) {
+                    self.skip_ws();
+                    let start = self.i;
+                    self.skip_value()?;
+                    if self.i - start <= MAX_FIELD {
+                        self.i = start;
+                        self.parse_value()?
+                    } else {
+                        Json::Null
+                    }
+                } else {
+                    self.parse_fields(&under)?
+                };
+                fields.push((key, value));
+            }
+            if self.parse_separator(b'}')? {
+                return Ok(Json::Obj(fields));
+            }
         }
     }
 
@@ -362,32 +488,14 @@ impl<'a> Parser<'a> {
                 // A raw control char inside a string is technically invalid JSON,
                 // but we accept it (lenient) since callers sanitize on output.
                 _ => {
-                    // Re-decode this byte as part of a UTF-8 sequence.
-                    self.i -= 1;
-                    let ch = self.next_utf8_char()?;
-                    out.push(ch);
+                    // Everything up to the next quote or escape, at once. Both are ASCII, so the run is whole
+                    // characters. (One character at a time re-checked the rest of the document each time.)
+                    let start = self.i - 1;
+                    while self.peek().is_some_and(|b| b != b'"' && b != b'\\') {
+                        self.i += 1;
+                    }
+                    out.push_str(std::str::from_utf8(&self.b[start..self.i]).map_err(|_| ())?);
                 }
-            }
-        }
-    }
-
-    fn next_utf8_char(&mut self) -> Result<char, ()> {
-        let rest = &self.b[self.i..];
-        let s = std::str::from_utf8(rest).map_err(|e| {
-            // Decode up to the first invalid byte.
-            let _ = e;
-        });
-        match s {
-            Ok(valid) => {
-                let ch = valid.chars().next().ok_or(())?;
-                self.i += ch.len_utf8();
-                Ok(ch)
-            }
-            Err(_) => {
-                // Fall back: take one byte lossily.
-                let b = self.b[self.i];
-                self.i += 1;
-                Ok(b as char)
             }
         }
     }
@@ -481,6 +589,57 @@ pub fn num_from_f64(n: f64) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_document_is_read_in_linear_time() {
+        // 4 MB in many strings. Quadratic, this took minutes; it takes milliseconds.
+        let item = r#""é✓ some text \u00e9 \"quoted\" and more text to read""#;
+        let n = 80_000;
+        let doc = format!("[{}]", vec![item; n].join(","));
+        let started = std::time::Instant::now();
+        let v = parse(&doc).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let items = v.as_array().unwrap();
+        assert_eq!(items.len(), n);
+        assert_eq!(
+            items[n - 1].as_str(),
+            Some("é✓ some text é \"quoted\" and more text to read")
+        );
+        assert!(parse("\"é").is_err() && parse("\"").is_err());
+    }
+
+    #[test]
+    fn only_the_fields_asked_for_are_kept() {
+        let keep: &[&[&str]] = &[&["id"], &["params", "t"], &["result", "v"]];
+        let read = |s: &str| parse_fields(s, keep).map(|v| v.to_compact());
+        assert_eq!(
+            read(
+                r#" {"x":[1,{"id":2}],"id":[1,"a"],"params":{"u":{},"t":{"k":null}},"result":7} "#
+            ),
+            Ok(r#"{"id":[1,"a"],"params":{"t":{"k":null}},"result":null}"#.into())
+        );
+        assert_eq!(read("{}"), Ok("{}".into()));
+        assert_eq!(read("[1,2]"), Ok("[]".into()));
+        let long = format!(r#"{{"id":"{}"}}"#, "x".repeat(MAX_FIELD));
+        assert_eq!(read(&long), Ok(r#"{"id":null}"#.into()));
+        for bad in [
+            r#"{"id":1,"id":2}"#,
+            r#"{"x":1,}"#,
+            r#"{"x" 1}"#,
+            r#"{"x":[1,]}"#,
+            r#"{"x":[1}"#,
+            r#"{"x":tru}"#,
+            r#"{"x":1} 2"#,
+            r#"{"x":{"y":}}"#,
+            "{",
+            "",
+        ] {
+            assert!(
+                read(bad).is_err() && parse(bad).is_err() == !bad.contains(r#""id":2"#),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn round_trips_scalars_and_containers() {

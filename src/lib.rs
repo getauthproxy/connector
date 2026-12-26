@@ -19,6 +19,7 @@
 //! | [`api`] | credentials, connect tickets, the 0.2.0 `<port>` calls |
 //! | [`share`] | `<port>`'s site through `sites_share` (ADR-063), `--allow` |
 //! | [`cli_store`] | shared sign-in: the `authproxy` CLI's session, read-only |
+//! | [`mcp`] | `--mcp`: a stdio MCP server served over the tunnel |
 //! | [`cli`] | the command line |
 
 pub mod api;
@@ -30,6 +31,7 @@ pub mod http1;
 pub mod httpcore;
 pub mod json;
 pub mod log;
+pub mod mcp;
 pub mod net;
 pub mod notice;
 pub mod oauth;
