@@ -93,6 +93,14 @@ images current (preset in getauthproxy/.github).
 Don't bump the version or edit `CHANGELOG.md` yourself: release-plz does it in the release pull
 request, from the Conventional Commit titles (see "Releases" in the README).
 
+A release is published only once CI's `installer (macos-15)` job has passed on its commit. GitHub may have no macOS machine in
+time, or a later push to `main` may cancel that CI run: the release run then stops, with the tag and a draft release. To finish it:
+
+1. Run the CI workflow on the tag (`gh workflow run ci.yml --ref vX.Y.Z`), and its failed jobs again until `installer (macos-15)` passes.
+   Not the old run on `main`: it and the current one would cancel each other.
+2. In the release run, choose **Re-run failed jobs**, within 7 days: the binaries it built are kept no longer. Not "Re-run all jobs": the tag
+   exists by then, so that run would publish nothing and still be green.
+
 Version bumps here, including while the version is `0.x` (`features_always_increment_minor` in
 `release-plz.toml`):
 

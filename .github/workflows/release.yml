@@ -4,7 +4,8 @@
 #    titles since the last tag) in Cargo.toml / Cargo.lock, and the CHANGELOG.md entry.
 # 2. Merging that PR makes `release` tag vX.Y.Z and create a *draft* GitHub release with the
 #    changelog. In the same run, `build` builds the binaries from the tag and `publish` attaches
-#    them with SHA256SUMS and the installers, attests build provenance, and publishes the release.
+#    them with SHA256SUMS and the installers, attests build provenance, and publishes the release,
+#    once `macos-installer` has seen CI's macOS installer check pass on that commit.
 # 3. `docker` (docker.yml) then builds ghcr.io/getauthproxy/connector from those same binaries,
 #    tags it X.Y.Z / X.Y / X / latest, signs and attests it, and adds the digest to the notes.
 #
@@ -68,8 +69,29 @@ jobs:
     permissions:
       contents: read
 
+  # CI tries install.sh on macOS as best effort: with no macOS machine in time it is skipped, and nobody notices.
+  # A release waits for it to pass once on its commit. Refused: the tag and the draft stay, nothing is published.
+  # What to do then: CONTRIBUTING.md, Releases.
+  macos-installer:
+    name: macOS installer passed on this commit
+    needs: release
+    if: needs.release.outputs.released == 'true' && needs.release.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: scripts/ci-require-macos-installer.sh "$TAG"
+
   publish:
-    needs: [release, build]
+    needs: [release, build, macos-installer]
     uses: getauthproxy/.github/.github/workflows/rust-release-publish.yml@9e7f5cee5aa7643bcf864effdc9758c3b6166de2 # main after #6 (v1.2.0 pending)
     with:
       tag: ${{ needs.release.outputs.tag }}
