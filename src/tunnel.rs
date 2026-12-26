@@ -1801,7 +1801,17 @@ fn action_redirect(value: &[u8], map: impl Fn(&[u8]) -> Option<Vec<u8>>) -> Opti
     Some(mapped)
 }
 
-/// The response head for the relay: lowercase names, hop-by-hop and `content-length` dropped,
+/// Adds the body's length as this connector parsed it, so that the client can tell a download that was cut from a
+/// complete one. Older relays drop it.
+fn declare_length(head: &mut ResponseHead, kind: &BodyKind) {
+    if let BodyKind::Length(n) = kind {
+        head.headers
+            .push((b"content-length".to_vec(), n.to_string().into_bytes()));
+    }
+}
+
+/// The response head for the relay: lowercase names, hop-by-hop and `content-length` dropped (the caller adds the
+/// length it parsed),
 /// plus anything the response's own `connection` header lists.
 pub fn relay_response_head(status: u16, headers: Vec<Header>) -> ResponseHead {
     let listed: Vec<Vec<u8>> = headers
@@ -2319,6 +2329,7 @@ impl Worker {
         }
         let empty = kind == BodyKind::Empty;
         let mut relay_head = relay_response_head(status, head.headers);
+        declare_length(&mut relay_head, &kind);
         if self.cfg.host_mode == HostMode::Rewrite {
             let public = request_public(&self.head.headers, &self.public);
             if refused_own_form(&self.head.method, &self.head.headers, &public, status)
@@ -2724,6 +2735,29 @@ mod tests {
         v.iter()
             .map(|x| (!x.is_empty()).then(|| x.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn the_length_goes_on_once_and_as_parsed() {
+        let lengths = |raw: &[u8], method: &str| {
+            let head = http1::parse_head(raw).unwrap();
+            let kind = http1::body_kind(&head, method).unwrap();
+            let mut relay = relay_response_head(head.status, head.headers);
+            declare_length(&mut relay, &kind);
+            relay
+                .headers
+                .iter()
+                .filter(|(k, _)| k == b"content-length")
+                .map(|(_, v)| String::from_utf8(v.clone()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let twice = b"HTTP/1.1 200 OK\r\nContent-Length: 05\r\nContent-Length: 5";
+        assert_eq!(lengths(twice, "GET"), ["5"]);
+        assert!(lengths(twice, "HEAD").is_empty());
+        let chunked = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked";
+        assert!(lengths(chunked, "GET").is_empty());
+        let same = b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5";
+        assert!(lengths(same, "GET").is_empty());
     }
 
     #[test]
