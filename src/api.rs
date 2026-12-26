@@ -123,7 +123,7 @@ fn server_message(body: &Json) -> String {
 
 fn api_error(status: u16, body: &Json, what: &str) -> AppError {
     let msg = server_message(body);
-    // AuthProxy's refusals say why. One without a word is somebody else's (a company proxy's block page): not "refused".
+    // AuthProxy's refusals say why. One without a word, such as a company proxy's HTML page, isn't its answer: not "refused".
     let refused = if msg.is_empty() {
         AppError::Generic
     } else {
