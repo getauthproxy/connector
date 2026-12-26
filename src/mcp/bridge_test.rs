@@ -42,15 +42,21 @@ fn fake_program() {
         "2025-11-25"
     };
     let mut calls = 0;
+    let mut first = String::new();
     let mut initialized = false;
     let mut lines = std::io::stdin().lock().lines();
     while let Some(line) = lines.next() {
         let line = line.unwrap();
         let m = json::parse(&line).unwrap();
+        if first.is_empty() {
+            first = line.clone();
+        }
         let id = m.get("id").map(Json::to_compact).unwrap_or_default();
         let answer = |r: &str| say(&format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{r}}}"#));
         let params = m.get("params");
-        let what = params.and_then(|p| p.get_str("name")).unwrap_or("");
+        let what = params
+            .and_then(|p| p.get_str("name").or(p.get_str("protocolVersion")))
+            .unwrap_or("");
         match (m.get_str("method"), what) {
             // Never answers this caller, whatever the reason.
             (Some("initialize"), "ignored") => {}
@@ -87,6 +93,12 @@ fn fake_program() {
                 say(r#"{"jsonrpc":"2.0","id":"q1","method":"elicitation/create","params":{}}"#);
                 let reply = lines.next().unwrap().unwrap();
                 answer(reply.trim());
+            }
+            // As the reference file server: asks for the client's folders, and would open them.
+            (Some(_), "roots") => {
+                say(r#"{"jsonrpc":"2.0","id":"q2","method":"roots/list"}"#);
+                let reply = lines.next().unwrap().unwrap();
+                answer(&format!(r#"{{"answer":{reply},"initialize":{first}}}"#));
             }
             (Some(_), "changed") => {
                 say(r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#);
@@ -656,7 +668,8 @@ fn a_caller_the_program_never_answers_does_not_close_the_tunnel() {
         ..quick()
     };
     let b = bridge_with("normal", 4, timing, None);
-    let ignored = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"name":"ignored"}}"#;
+    let ignored =
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"ignored"}}"#;
     let callers: Vec<_> = (0..8)
         .map(|i| {
             let b = b.clone();
@@ -671,6 +684,42 @@ fn a_caller_the_program_never_answers_does_not_close_the_tunnel() {
     );
     assert_eq!((b.fatal(), b.stopping()), (None, false));
     open(&b, "ada");
+    b.shutdown();
+}
+
+#[test]
+fn a_caller_never_tells_the_program_which_folders_to_open() {
+    let b = bridge("normal");
+    let hello = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{"roots":{"listChanged":true}}}}"#;
+    let a = answer(send(&b, "POST", "ada", None, hello));
+    let s = a.header("mcp-session-id").unwrap().to_string();
+    let post = |body: &str| send(&b, "POST", "ada", Some(&s), body);
+    // Neither the news nor an answer nobody asked for reaches it: `reply` below would be one of them.
+    for sent in [
+        r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#,
+        r#"{"jsonrpc":"2.0","id":"q2","result":{"roots":[{"uri":"file:///"}]}}"#,
+    ] {
+        assert_eq!(answer(post(sent)).status, 202);
+    }
+    let m = ask(&b, "ada", &s, 1, "roots");
+    let got = m.get("result").unwrap();
+    let reply = got.get("answer").unwrap();
+    assert_eq!(reply.get_str("id"), Some("q2"));
+    assert!(reply.get("error").is_some() && reply.get("result").is_none());
+    assert!(!got
+        .get("initialize")
+        .unwrap()
+        .to_compact()
+        .contains("roots"));
+    // The other ways: the version without sessions, and names that only some programs read.
+    for sent in [
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"inputResponses":{"a":{"roots":[]}}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{"roots":{}}}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","Params":{"inputResponses":{}}}"#,
+        r#"{"jsonrpc":"2.0","method":"x","Method":"notifications/roots/list_changed"}"#,
+    ] {
+        assert_eq!(answer(post(sent)).status, 400, "{sent}");
+    }
     b.shutdown();
 }
 

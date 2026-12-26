@@ -84,6 +84,13 @@ const FIELDS: &[&[&str]] = &[
     &["params", "_meta", "progressToken"],
     &["params", "progressToken"],
     &["params", "requestId"],
+    &["params", "_meta", "io.modelcontextprotocol/protocolVersion"],
+    &[
+        "params",
+        "_meta",
+        "io.modelcontextprotocol/clientCapabilities",
+    ],
+    &["params", "inputResponses"],
     &["result", "protocolVersion"],
     &["result", "capabilities"],
     &["result", "serverInfo"],
@@ -147,6 +154,56 @@ impl Message {
     /// The token a `notifications/progress` is about.
     pub fn progress_token(&self) -> Option<String> {
         key(self.param("progressToken"))
+    }
+
+    /// Written for the version without sessions (2026-07-28), which passes capabilities and answers inside each request.
+    pub fn is_stateless(&self) -> bool {
+        let meta = self.param("_meta");
+        self.param("inputResponses").is_some()
+            || ["protocolVersion", "clientCapabilities"].iter().any(|k| {
+                meta.and_then(|m| m.get(&format!("io.modelcontextprotocol/{k}")))
+                    .is_some()
+            })
+    }
+
+    /// An `initialize` as the program may see it: the fields we know, and among the capabilities not `roots`.
+    ///
+    /// Roots are folders of the client's computer. A program that speaks stdio believes that this is its own computer,
+    /// and some (the reference file server) then open them instead of the folder on their command line. Here the client
+    /// is somewhere else, and it must not choose what is open on this computer.
+    pub fn without_roots(self) -> Result<Message, Invalid> {
+        const CAPABILITIES: [&str; 5] = [
+            "sampling",
+            "elicitation",
+            "tasks",
+            "extensions",
+            "experimental",
+        ];
+        let text = std::str::from_utf8(&self.raw).map_err(|_| Invalid::NotJson)?;
+        let whole = json::parse(text).map_err(|_| Invalid::NotJson)?;
+        let pick = |from: Option<&Json>, names: &[&str]| {
+            Json::Obj(
+                names
+                    .iter()
+                    .filter_map(|n| Some((n.to_string(), from?.get(n)?.clone())))
+                    .collect(),
+            )
+        };
+        let params = whole.get("params");
+        let mut clean = pick(params, &["protocolVersion", "capabilities", "clientInfo"]);
+        if let Json::Obj(fields) = &mut clean {
+            for (k, v) in fields.iter_mut().filter(|(k, _)| k == "capabilities") {
+                *v = pick(params.and_then(|p| p.get(k)), &CAPABILITIES);
+            }
+        }
+        let mut message = pick(Some(&whole), &["jsonrpc", "id", "method"]);
+        if let Json::Obj(fields) = &mut message {
+            fields.push(("params".into(), clean));
+        }
+        Ok(Message {
+            raw: message.to_compact().into_bytes(),
+            ..self
+        })
     }
 
     /// The request a `notifications/cancelled` is about.
@@ -260,6 +317,53 @@ mod tests {
             String::from_utf8(m.raw).unwrap(),
             "{   \"jsonrpc\": \"2.0\", \"id\": 150,  \"method\": \"x\", \"params\": {\"s\": \"a\\nb\"}}"
         );
+    }
+
+    #[test]
+    fn an_initialize_loses_its_roots_and_what_we_do_not_know() {
+        let clean = |s: &str| {
+            let m = parse(s.as_bytes()).unwrap().without_roots().unwrap();
+            assert_eq!(parse(&m.raw).unwrap().kind, m.kind);
+            String::from_utf8(m.raw).unwrap()
+        };
+        assert_eq!(
+            clean(
+                r#"{"jsonrpc":"2.0","x":1,"id":"a","method":"initialize","params":{"protocolVersion":"2025-06-18","y":[],
+                "capabilities":{"roots":{"listChanged":true},"Roots":{},"sampling":{},"elicitation":{"url":{}},"roots2":1},
+                "clientInfo":{"name":"n","version":"1.50"}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"sampling":{},"elicitation":{"url":{}}},"clientInfo":{"name":"n","version":"1.50"}}}"#
+        );
+        assert_eq!(
+            clean(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#),
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#
+        );
+    }
+
+    #[test]
+    fn a_message_of_the_version_without_sessions_is_known() {
+        for (params, stateless) in [
+            (
+                r#"{"_meta":{"io.modelcontextprotocol/clientCapabilities":{"roots":{}}}}"#,
+                true,
+            ),
+            (
+                r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}"#,
+                true,
+            ),
+            (r#"{"inputResponses":{"r":{"roots":[]}}}"#, true),
+            (
+                r#"{"_meta":{"progressToken":1},"arguments":{"inputResponses":1}}"#,
+                false,
+            ),
+        ] {
+            let m = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"x","params":{params}}}"#);
+            assert_eq!(
+                parse(m.as_bytes()).unwrap().is_stateless(),
+                stateless,
+                "{params}"
+            );
+        }
     }
 
     #[test]
