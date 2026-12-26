@@ -6,8 +6,10 @@ use crate::cli_store::{self, Unusable};
 use crate::config::EnvConfig;
 use crate::error::AppError;
 use crate::httpcore::Http;
+use crate::log;
 use crate::oauth;
 use crate::store::{self, Credentials};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Refresh when fewer than this many ms remain on the access token.
 const REFRESH_SKEW_MS: i128 = 60_000;
@@ -79,7 +81,15 @@ fn valid_credentials(
                 expires_at: (now_ms + (refreshed.expires_in as i128) * 1000) as i64,
                 ..creds
             };
-            store::save_credentials(&env.name, &updated).map_err(AppError::from)?;
+            match store::save_credentials(&env.name, &updated) {
+                Ok(()) => {}
+                // The old refresh token is spent: use the new session while this process runs.
+                Err(e) if rejected.is_some() => log::warn(&format!(
+                    "Couldn't save the refreshed login ({}). You may have to sign in again after a restart.",
+                    AppError::from(e)
+                )),
+                Err(e) => return Err(e.into()),
+            }
             Ok(updated)
         }
         Err(AppError::OAuth { .. }) => Err(AppError::Relogin(
@@ -91,7 +101,7 @@ fn valid_credentials(
 
 /// A new bearer after the server refused `rejected`, from the connector's own login. `None` when that login isn't
 /// where the token came from (the CLI's session is read-only for us) or it can't be refreshed.
-pub fn after_rejection(
+fn after_rejection(
     http: &Http,
     env: &EnvConfig,
     now_ms: i128,
@@ -105,6 +115,40 @@ pub fn after_rejection(
         Err(AppError::Relogin(_)) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// A login was refreshed because the server refused it, and nothing worked since. Not again before something does: a
+/// 401 that isn't about the token would otherwise spend a refresh token at every retry.
+static REFRESHED: AtomicBool = AtomicBool::new(false);
+
+/// `call` with a bearer; once more with a refreshed one when the server refuses the first.
+pub fn with_bearer<T>(
+    http: &Http,
+    env: &EnvConfig,
+    now_ms: i128,
+    call: impl Fn(&str) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    with_bearer_once(http, env, now_ms, &REFRESHED, call)
+}
+
+fn with_bearer_once<T>(
+    http: &Http,
+    env: &EnvConfig,
+    now_ms: i128,
+    refreshed: &AtomicBool,
+    call: impl Fn(&str) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let bearer = api_bearer(http, env, now_ms)?;
+    let mut result = call(&bearer);
+    if matches!(result, Err(AppError::Relogin(_))) && !refreshed.swap(true, Ordering::Relaxed) {
+        if let Some(fresh) = after_rejection(http, env, now_ms, &bearer)? {
+            result = call(&fresh);
+        }
+    }
+    if result.is_ok() {
+        refreshed.store(false, Ordering::Relaxed);
+    }
+    result
 }
 
 /// A bearer for the dashboard API (connect tickets, `<port>`'s site lookup), from, in order:
@@ -216,6 +260,25 @@ mod tests {
             let again = after_rejection(&http, &env(), 0, "old").unwrap();
             assert_eq!(again.as_deref(), Some("new"));
             assert_eq!(*calls.borrow(), 1);
+
+            // A 401 that isn't about the token: one refresh, however often we try, until something works.
+            let refreshed = AtomicBool::new(false);
+            let refuse = |_: &str| Err::<(), _>(AppError::Relogin("no".into()));
+            for _ in 0..5 {
+                assert!(with_bearer_once(&http, &env(), 0, &refreshed, refuse).is_err());
+            }
+            assert_eq!(*calls.borrow(), 2);
+            assert!(with_bearer_once(&http, &env(), 0, &refreshed, |_| Ok(())).is_ok());
+            // And the case it is for: the first token refused, the second taken.
+            saved("old", Some("r1"));
+            let got = with_bearer_once(&http, &env(), 0, &refreshed, |b| {
+                if b == "old" {
+                    Err(AppError::Relogin("expired".into()))
+                } else {
+                    Ok(b.to_string())
+                }
+            });
+            assert_eq!(got.unwrap(), "new");
 
             // Nothing to refresh with: the caller keeps its "log in again".
             saved("old", None);

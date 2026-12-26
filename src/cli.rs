@@ -523,11 +523,12 @@ fn cmd_port(
             deps,
         ));
     }
-    let bearer = session::api_bearer(http, env, (deps.now_ms)())?;
     let org = match &o.org {
         Some(org) => org.clone(),
         None => {
-            let orgs = api::list_orgs(http, env, &bearer)?;
+            let orgs = session::with_bearer(http, env, (deps.now_ms)(), |bearer| {
+                api::list_orgs(http, env, bearer)
+            })?;
             match orgs.as_slice() {
                 [(slug, _)] => slug.clone(),
                 [] => return Err(AppError::Generic(
@@ -548,18 +549,16 @@ fn cmd_port(
         }
     };
     let name = project_name(o.name.as_deref(), std::env::current_dir().ok().as_deref());
-    let site = share::port_site(
-        http,
-        env,
-        &bearer,
-        &share::ShareRequest {
-            org: &org,
-            name: &name,
-            local_hint: &target.origin(),
-            allow: &allow,
-            reset_allow: o.reset_allow,
-        },
-    )?;
+    let request = share::ShareRequest {
+        org: &org,
+        name: &name,
+        local_hint: &target.origin(),
+        allow: &allow,
+        reset_allow: o.reset_allow,
+    };
+    let site = session::with_bearer(http, env, (deps.now_ms)(), |bearer| {
+        share::port_site(http, env, bearer, &request)
+    })?;
     for line in share::summary(&org, &name, &site) {
         log::info(&line);
     }
