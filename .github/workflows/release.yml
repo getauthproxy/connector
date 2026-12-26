@@ -71,7 +71,7 @@ jobs:
 
   # CI tries install.sh on macOS as best effort: with no macOS machine in time it is skipped, and nobody notices.
   # A release waits for it to pass once on its commit. Refused: the tag and the draft stay, nothing is published.
-  # Then run CI's failed jobs again, and this run's.
+  # What to do then: CONTRIBUTING.md, Releases.
   macos-installer:
     name: macOS installer passed on this commit
     needs: release

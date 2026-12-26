@@ -8,10 +8,17 @@ set -euo pipefail
 job='installer (macos-15)'
 minutes="${WAIT_MINUTES:-60}"
 repo="${GITHUB_REPOSITORY:?}"
-sha="$(gh api "repos/$repo/commits/$1" --jq .sha)"
+ref="$1"
+sha=''
+for _ in 1 2 3; do
+  if sha="$(gh api "repos/$repo/commits/$ref" --jq .sha)"; then break; fi
+  sha=''
+  sleep 10
+done
+[ -n "$sha" ] || { echo "::error::Can't find the commit of $ref."; exit 1; }
 
 refuse() {
-  echo "::error title=Not published::\"$job\" has not passed on $sha ($1). Nothing was published. Run CI's failed jobs on that commit again (${url:-https://github.com/$repo/actions/workflows/ci.yml}) until it passes, then this run's failed jobs."
+  echo "::error title=Not published::\"$job\" has not passed on $sha ($1). Nothing was published. Run the CI workflow on $ref (https://github.com/$repo/actions/workflows/ci.yml, Run workflow; last run: ${url:-none}) until that job passes, then this run's failed jobs, within 7 days."
   exit 1
 }
 
