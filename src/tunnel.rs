@@ -35,7 +35,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The per-stream window (§3.5): at most this many response bytes wait for credit per stream.
 const STREAM_BUFFER: usize = 256 * 1024;
@@ -202,21 +202,98 @@ pub struct Session {
     pub goaway_code: Option<u16>,
 }
 
+/// At least this often, whatever WELCOME says: a connection can die without a word (another Wi-Fi, a sleep, a
+/// proxy that goes away), and until then visitors get errors.
+const MAX_PING_EVERY: Duration = Duration::from_secs(20);
+/// After a ping, silence for this long means that the connection is dead.
+const PING_GRACE: Duration = Duration::from_secs(10);
+/// A ping waits behind the data sent before it. The slowest upload we make room for, in bytes per second.
+const SLOW_UPLOAD: u64 = 16 * 1024;
+/// How often the loop looks at the clock, to notice that the computer slept.
+const SLEEP_CHECK: Duration = Duration::from_secs(5);
+
 #[derive(Debug, PartialEq)]
 enum Keepalive {
     Wait,
     Ping,
-    /// Two pings went unanswered (§3.6): the connection is dead.
     Dead,
 }
 
-fn keepalive(now: Instant, next_ping: Instant, last_pong: Instant, every: Duration) -> Keepalive {
-    if now < next_ping {
-        Keepalive::Wait
-    } else if now.duration_since(last_pong) > every * 2 + Duration::from_secs(5) {
-        Keepalive::Dead
-    } else {
-        Keepalive::Ping
+/// Is the relay still there? (§3.6)
+struct Liveness {
+    every: Duration,
+    next_ping: Instant,
+    last_pong: Instant,
+    /// The first ping sent since we last heard anything.
+    unanswered: Option<Instant>,
+    /// Anything arrived since the last check. Set by the reader's thread: a slow write holds ours up, and what came
+    /// meanwhile still waits in the channel.
+    heard: Arc<AtomicBool>,
+    /// Bytes sent in this ping interval and in the one before.
+    sent: [u64; 2],
+    seen: (Instant, SystemTime),
+}
+
+impl Liveness {
+    fn new(now: Instant, wall: SystemTime) -> Liveness {
+        Liveness {
+            every: MAX_PING_EVERY,
+            next_ping: now + MAX_PING_EVERY,
+            last_pong: now,
+            unanswered: None,
+            heard: Arc::default(),
+            sent: [0, 0],
+            seen: (now, wall),
+        }
+    }
+
+    fn set_interval(&mut self, seconds: u32, now: Instant) {
+        let every = Duration::from_secs(u64::from(seconds.max(5))).min(MAX_PING_EVERY);
+        if every != self.every {
+            self.every = every;
+            self.next_ping = now + every;
+        }
+    }
+
+    fn pong(&mut self, now: Instant) {
+        self.last_pong = now;
+    }
+
+    fn grace(&self) -> Duration {
+        PING_GRACE + Duration::from_secs((self.sent[0] + self.sent[1]) / SLOW_UPLOAD)
+    }
+
+    /// When to look again.
+    fn wait(&self, now: Instant) -> Duration {
+        let dead_at = self.unanswered.map(|t| t + self.grace());
+        let next = dead_at.map_or(self.next_ping, |d| d.min(self.next_ping));
+        next.saturating_duration_since(now).min(SLEEP_CHECK)
+    }
+
+    fn check(&mut self, now: Instant, wall: SystemTime) -> Keepalive {
+        let (then, wall_then) = std::mem::replace(&mut self.seen, (now, wall));
+        // The monotonic clock stands still while the computer sleeps, the other one doesn't.
+        let slept = wall
+            .duration_since(wall_then)
+            .is_ok_and(|d| d > now.duration_since(then) + PING_GRACE);
+        if self.heard.swap(false, Ordering::Relaxed) {
+            self.unanswered = None;
+        }
+        let silent = self
+            .unanswered
+            .is_some_and(|t| now.duration_since(t) > self.grace());
+        // Heard from, but no pong: what we send doesn't arrive.
+        let unheard = now.duration_since(self.last_pong) > self.every * 3 + Duration::from_secs(5);
+        if silent || unheard {
+            Keepalive::Dead
+        } else if now >= self.next_ping || slept && self.unanswered.is_none() {
+            self.next_ping = now + self.every;
+            self.unanswered.get_or_insert(now);
+            self.sent = [0, self.sent[0]];
+            Keepalive::Ping
+        } else {
+            Keepalive::Wait
+        }
     }
 }
 
@@ -581,11 +658,14 @@ pub fn run(
     }
 
     let reader_tx = tx.clone();
+    let liveness = Liveness::new(Instant::now(), SystemTime::now());
+    let heard = liveness.heard.clone();
     let reader_thread = std::thread::Builder::new()
         .name("relay-reader".into())
         .spawn(move || loop {
             match reader.read_message() {
                 Ok(m) => {
+                    heard.store(true, Ordering::Relaxed);
                     let close = matches!(m, Message::Close(..));
                     if reader_tx.send(Input::Ws(m)).is_err() || close {
                         return;
@@ -609,6 +689,7 @@ pub fn run(
         public: None,
         goaway_code: None,
         pacer: Pacer::new(Instant::now()),
+        liveness,
     };
     let outcome = s.run(&rx, on_welcome);
 
@@ -660,6 +741,7 @@ struct SessionThread<'a> {
     public: Option<Public>,
     goaway_code: Option<u16>,
     pacer: Pacer,
+    liveness: Liveness,
 }
 
 enum Step {
@@ -689,9 +771,6 @@ impl SessionThread<'_> {
         }
 
         let started = Instant::now();
-        let mut ping_every = Duration::from_secs(30);
-        let mut next_ping = Instant::now() + ping_every;
-        let mut last_pong = Instant::now();
         let mut shutdown_deadline: Option<Instant> = None;
 
         loop {
@@ -702,7 +781,7 @@ impl SessionThread<'_> {
             } else if self.welcome.is_none() {
                 (started + WELCOME_TIMEOUT).saturating_duration_since(now)
             } else {
-                next_ping.saturating_duration_since(now)
+                self.liveness.wait(now)
             };
             // Data waiting for the frame rate wakes the loop when it may go.
             let wait = self.pacer.wait(now).map_or(wait, |p| wait.min(p));
@@ -717,7 +796,7 @@ impl SessionThread<'_> {
                     shutdown_deadline = Some(Instant::now() + SHUTDOWN_GRACE);
                     Step::Continue
                 }
-                Ok(input) => self.handle(input, &mut last_pong),
+                Ok(input) => self.handle(input),
                 Err(RecvTimeoutError::Timeout) => {
                     let now = Instant::now();
                     if shutdown_deadline.is_some() {
@@ -747,22 +826,15 @@ impl SessionThread<'_> {
                 return Outcome::Lost(e);
             }
             if let Some(w) = &self.welcome {
-                let p = Duration::from_secs(u64::from(w.ping_seconds.clamp(5, 300)));
-                if p != ping_every {
-                    ping_every = p;
-                    next_ping = Instant::now() + ping_every;
-                }
+                self.liveness.set_interval(w.ping_seconds, Instant::now());
             }
             // §3.6 keepalive, checked on every turn: a busy connection never times out of
             // `recv_timeout`, and must keep pinging (the relay closes 4008 after 75 s silence).
             if self.welcome.is_some() && shutdown_deadline.is_none() {
-                match keepalive(Instant::now(), next_ping, last_pong, ping_every) {
+                match self.liveness.check(Instant::now(), SystemTime::now()) {
                     Keepalive::Wait => {}
-                    Keepalive::Dead => {
-                        return Outcome::Lost("the relay stopped answering keepalives".into())
-                    }
+                    Keepalive::Dead => return Outcome::Lost("the relay stopped answering".into()),
                     Keepalive::Ping => {
-                        next_ping = Instant::now() + ping_every;
                         if let Err(e) = self.writer.text(&self.engine.keepalive_text()) {
                             return Outcome::Lost(e.to_string());
                         }
@@ -804,6 +876,7 @@ impl SessionThread<'_> {
                     f.len()
                 ));
             }
+            self.liveness.sent[0] += f.len() as u64;
             self.writer.binary(&f).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -823,7 +896,7 @@ impl SessionThread<'_> {
         self.flush_frames()
     }
 
-    fn handle(&mut self, input: Input, last_pong: &mut Instant) -> Step {
+    fn handle(&mut self, input: Input) -> Step {
         match input {
             Input::Ws(Message::Binary(b)) => {
                 if log::debug_enabled() && b.len() >= 8 {
@@ -838,7 +911,7 @@ impl SessionThread<'_> {
             }
             Input::Ws(Message::Text(t)) => {
                 if self.engine.is_keepalive_answer(&t) {
-                    *last_pong = Instant::now();
+                    self.liveness.pong(Instant::now());
                 }
                 self.engine.receive_text(&t);
             }
@@ -2628,23 +2701,68 @@ mod tests {
     }
 
     #[test]
-    fn keepalive_schedule() {
-        let t0 = Instant::now();
-        let every = Duration::from_secs(30);
-        assert_eq!(keepalive(t0, t0 + every, t0, every), Keepalive::Wait);
-        assert_eq!(
-            keepalive(t0 + every, t0 + every, t0, every),
-            Keepalive::Ping
-        );
-        // One missed pong is fine; two (plus slack) is dead.
-        assert_eq!(
-            keepalive(t0 + every * 2, t0 + every * 2, t0, every),
-            Keepalive::Ping
-        );
-        assert_eq!(
-            keepalive(t0 + every * 3, t0 + every * 3, t0, every),
-            Keepalive::Dead
-        );
+    fn a_silent_connection_is_dead_soon_after_a_ping() {
+        let (t0, w0) = (Instant::now(), SystemTime::now());
+        let s = Duration::from_secs;
+        let at = |l: &mut Liveness, n: u64| l.check(t0 + s(n), w0 + s(n));
+        // Answered pings: never dead, one every 20 s even when WELCOME says 30.
+        let mut l = Liveness::new(t0, w0);
+        l.set_interval(30, t0);
+        for n in 1..200 {
+            let want = if n % 20 == 0 {
+                Keepalive::Ping
+            } else {
+                Keepalive::Wait
+            };
+            assert_eq!(at(&mut l, n), want, "{n}");
+            if n % 20 == 1 {
+                l.heard.store(true, Ordering::Relaxed);
+                l.pong(t0 + s(n));
+            }
+        }
+        // Silence: noticed at most 10 s after the ping.
+        let mut l = Liveness::new(t0, w0);
+        assert_eq!(at(&mut l, 20), Keepalive::Ping);
+        assert_eq!(l.wait(t0 + s(27)), s(3));
+        assert_eq!(at(&mut l, 30), Keepalive::Wait);
+        assert_eq!(at(&mut l, 31), Keepalive::Dead);
+        // Frames arrive but no pong does: our own direction is dead.
+        let mut l = Liveness::new(t0, w0);
+        let died = (1..200).find(|n| {
+            l.heard.store(true, Ordering::Relaxed);
+            at(&mut l, *n) == Keepalive::Dead
+        });
+        assert_eq!(died, Some(66));
+    }
+
+    #[test]
+    fn a_slow_upload_is_not_a_dead_connection() {
+        let (t0, w0) = (Instant::now(), SystemTime::now());
+        let s = Duration::from_secs;
+        let mut l = Liveness::new(t0, w0);
+        l.sent[0] = 512 * 1024;
+        assert_eq!(l.check(t0 + s(20), w0 + s(20)), Keepalive::Ping);
+        assert_eq!(l.check(t0 + s(39), w0 + s(39)), Keepalive::Wait);
+        assert_eq!(l.check(t0 + s(41), w0 + s(41)), Keepalive::Ping);
+        // Two intervals later that upload no longer counts.
+        l.heard.store(true, Ordering::Relaxed);
+        l.pong(t0 + s(42));
+        assert_eq!(l.check(t0 + s(62), w0 + s(62)), Keepalive::Ping);
+        assert_eq!(l.check(t0 + s(73), w0 + s(73)), Keepalive::Dead);
+    }
+
+    #[test]
+    fn a_computer_that_slept_asks_at_once() {
+        let (t0, w0) = (Instant::now(), SystemTime::now());
+        let s = Duration::from_secs;
+        let mut l = Liveness::new(t0, w0);
+        assert!(l.wait(t0) <= s(5));
+        assert_eq!(l.check(t0 + s(5), w0 + s(5)), Keepalive::Wait);
+        assert_eq!(l.check(t0 + s(6), w0 + s(3600)), Keepalive::Ping);
+        assert_eq!(l.check(t0 + s(17), w0 + s(3611)), Keepalive::Dead);
+        // A clock set back is no sleep.
+        let mut l = Liveness::new(t0, w0);
+        assert_eq!(l.check(t0 + s(5), w0 - s(3600)), Keepalive::Wait);
     }
 
     /// Takes up to `n` data frames at `now`, a fresh round per stream turn; returns how many went.
