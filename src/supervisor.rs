@@ -547,11 +547,12 @@ mod tests {
         match after_close(4004, true, &mut p, &mut a, false) {
             Next::Exit(exit::REFUSED, m) => {
                 // 4004 covers a revoked key, a disabled site and a switch to a public URL.
-                assert!(m.contains("AuthProxy disconnected this connector"), "{m}");
+                assert!(m.contains("AuthProxy ended this tunnel"), "{m}");
                 for cause in [
                     "a key was revoked",
-                    "the site was disabled",
-                    "switched to a public URL",
+                    "the share was stopped",
+                    "turned off, deleted",
+                    "given a public URL",
                 ] {
                     assert!(m.contains(cause), "{m} lacks {cause}");
                 }
