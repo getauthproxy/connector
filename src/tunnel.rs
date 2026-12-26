@@ -606,6 +606,15 @@ impl Pacer {
     }
 }
 
+/// The first header whose value is longer than the tunnel carries: its name, for the log, and its length.
+fn oversize_header(headers: &[Header]) -> Option<(String, usize)> {
+    let (name, value) = headers
+        .iter()
+        .find(|(_, v)| v.len() > protocol::MAX_HEADER_VALUE)?;
+    let name: String = String::from_utf8_lossy(name).chars().take(64).collect();
+    Some((protocol::sanitize_terminal_text(&name), value.len()))
+}
+
 /// The session thread's view of one stream.
 struct StreamCtl {
     body_tx: Option<Sender<Body>>,
@@ -902,7 +911,7 @@ impl SessionThread<'_> {
                 self.liveness.set_interval(w.ping_seconds, Instant::now());
             }
             // §3.6 keepalive, checked on every turn: a busy connection never times out of
-            // `recv_timeout`, and must keep pinging (the relay closes 4008 after 75 s silence).
+            // `recv_timeout`, and must keep pinging (the relay closes 4008 after 45 s silence).
             if self.welcome.is_some() && shutdown_deadline.is_none() {
                 match self.liveness.check(Instant::now(), SystemTime::now()) {
                     Keepalive::Wait => {}
@@ -1864,6 +1873,7 @@ fn header_bytes(headers: mcp::Headers) -> Vec<Header> {
 }
 
 static COOKIE_WARNED: AtomicBool = AtomicBool::new(false);
+static HEAD_WARNED: AtomicBool = AtomicBool::new(false);
 static FORM_HINTED: AtomicBool = AtomicBool::new(false);
 
 impl Worker {
@@ -2217,6 +2227,34 @@ impl Worker {
         }
     }
 
+    /// The session thread refuses such a head too, but its answer comes after this worker's line in the access log.
+    fn head_refused(&self, head: &ResponseHead) -> Option<Served> {
+        let kind = protocol::encode_response_head(&ResponseHead {
+            status: head.status,
+            headers: protocol::lowercase_names(&head.headers),
+        })
+        .err()?
+        .kind;
+        // The details once: visitors must not fill the log.
+        if !HEAD_WARNED.swap(true, Ordering::Relaxed) {
+            log::warn(&match oversize_header(&head.headers) {
+                Some((name, len)) => format!(
+                    "Refused your app's response: its header `{name}` has {len} bytes, and the tunnel carries at most {} per header. The visitor got an error. Shown once.",
+                    protocol::MAX_HEADER_VALUE
+                ),
+                None => "Refused your app's response: its headers are not valid, or too large for the tunnel (64 KiB, 256 headers). The visitor got an error. Shown once.".to_string(),
+            });
+        }
+        self.fail(match kind {
+            protocol::HeadError::TooLarge => reset_code::HEAD_TOO_LARGE,
+            _ => reset_code::PROTOCOL_ERROR,
+        });
+        Some(Served::Failed(format!(
+            "502 the tunnel refused the response headers (the app said {})",
+            head.status
+        )))
+    }
+
     fn send_head(&self, status: u16, headers: Vec<Header>, end: bool) -> bool {
         let head = ResponseHead { status, headers };
         let stream = self.stream;
@@ -2294,6 +2332,9 @@ impl Worker {
             public_redirects(&mut relay_head.headers, |l| {
                 public_location(l, t, &public.origin, asked, status)
             });
+        }
+        if let Some(refused) = self.head_refused(&relay_head) {
+            return refused;
         }
         if self
             .tx
@@ -2683,6 +2724,17 @@ mod tests {
         v.iter()
             .map(|x| (!x.is_empty()).then(|| x.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn the_header_that_is_too_long_is_named() {
+        let h = |n: &str, len: usize| (n.as_bytes().to_vec(), vec![b'a'; len]);
+        let max = protocol::MAX_HEADER_VALUE;
+        assert_eq!(oversize_header(&[h("a", max)]), None);
+        assert_eq!(
+            oversize_header(&[h("a", 1), h("set-cookie", max + 1)]),
+            Some(("set-cookie".to_string(), max + 1))
+        );
     }
 
     #[test]

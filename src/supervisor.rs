@@ -279,8 +279,9 @@ impl Supervisor<'_> {
         match &self.credential {
             Credential::Key(k) => Ok((k.clone(), api::key_site(k))),
             Credential::Ticket { org, site } => {
-                let bearer = session::api_bearer(self.http, &self.env, (self.now_ms)())?;
-                let t = api::mint_ticket(self.http, &self.env, &bearer, org, site)?;
+                let t = session::with_bearer(self.http, &self.env, (self.now_ms)(), |bearer| {
+                    api::mint_ticket(self.http, &self.env, bearer, org, site)
+                })?;
                 Ok((t.ticket, t.site_id))
             }
         }

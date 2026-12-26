@@ -47,6 +47,16 @@ impl std::fmt::Display for HandshakeError {
     }
 }
 
+/// The system calls a read that ran into its time limit "Resource temporarily unavailable".
+fn no_answer(e: &io::Error, timeout: Duration) -> String {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            format!("no answer within {} s", timeout.as_secs())
+        }
+        _ => format!("reading the handshake: {e}"),
+    }
+}
+
 /// A received message.
 #[derive(Debug, PartialEq)]
 pub enum Message {
@@ -244,7 +254,7 @@ pub fn connect(
     };
     let head = wr
         .read_http_head()
-        .map_err(|e| HandshakeError::Connect(format!("reading the handshake: {e}")))?;
+        .map_err(|e| HandshakeError::Connect(no_answer(&e, timeout)))?;
     let (status, resp_headers) = parse_http_head(&head)
         .ok_or_else(|| HandshakeError::Protocol("malformed handshake response".into()))?;
     let get = |name: &str| {
@@ -696,6 +706,15 @@ fn dechunk_complete(mut data: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn a_relay_that_never_answers_is_said_in_words() {
+        let e = io::Error::from(io::ErrorKind::WouldBlock);
+        assert_eq!(
+            no_answer(&e, Duration::from_secs(15)),
+            "no answer within 15 s"
+        );
+    }
 
     #[test]
     fn accept_matches_rfc_example() {
