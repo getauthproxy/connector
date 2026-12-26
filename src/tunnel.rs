@@ -1801,7 +1801,8 @@ fn action_redirect(value: &[u8], map: impl Fn(&[u8]) -> Option<Vec<u8>>) -> Opti
     Some(mapped)
 }
 
-/// The response head for the relay: lowercase names, hop-by-hop and `content-length` dropped,
+/// The response head for the relay: lowercase names, hop-by-hop and `content-length` dropped (the caller adds the
+/// length it parsed),
 /// plus anything the response's own `connection` header lists.
 pub fn relay_response_head(status: u16, headers: Vec<Header>) -> ResponseHead {
     let listed: Vec<Vec<u8>> = headers
@@ -2319,6 +2320,12 @@ impl Worker {
         }
         let empty = kind == BodyKind::Empty;
         let mut relay_head = relay_response_head(status, head.headers);
+        if let BodyKind::Length(n) = kind {
+            // So that the client can tell a download that was cut from a complete one. Older relays drop it.
+            relay_head
+                .headers
+                .push((b"content-length".to_vec(), n.to_string().into_bytes()));
+        }
         if self.cfg.host_mode == HostMode::Rewrite {
             let public = request_public(&self.head.headers, &self.public);
             if refused_own_form(&self.head.method, &self.head.headers, &public, status)
