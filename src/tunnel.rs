@@ -606,6 +606,15 @@ impl Pacer {
     }
 }
 
+/// The first header whose value is longer than the tunnel carries: its name, for the log, and its length.
+fn oversize_header(headers: &[Header]) -> Option<(String, usize)> {
+    let (name, value) = headers
+        .iter()
+        .find(|(_, v)| v.len() > protocol::MAX_HEADER_VALUE)?;
+    let name: String = String::from_utf8_lossy(name).chars().take(64).collect();
+    Some((protocol::sanitize_terminal_text(&name), value.len()))
+}
+
 /// The session thread's view of one stream.
 struct StreamCtl {
     body_tx: Option<Sender<Body>>,
@@ -1004,6 +1013,7 @@ impl SessionThread<'_> {
             Input::Head { stream, head, end } => {
                 log::debug(&format!("head {stream} status={} end={end}", head.status));
                 if self.streams.contains_key(&stream) {
+                    let too_long = oversize_header(&head.headers);
                     match self.engine.send_head(stream, head, end) {
                         Ok(()) => {
                             if end {
@@ -1015,6 +1025,14 @@ impl SessionThread<'_> {
                                 protocol::HeadError::TooLarge => reset_code::HEAD_TOO_LARGE,
                                 _ => reset_code::PROTOCOL_ERROR,
                             };
+                            // Without this line, the access log's "cancelled" would blame the visitor.
+                            log::warn(&match too_long {
+                                Some((name, len)) => format!(
+                                    "Refused your app's response: its header `{name}` has {len} bytes, and the tunnel carries at most {} per header. The visitor got an error.",
+                                    protocol::MAX_HEADER_VALUE
+                                ),
+                                None => "Refused your app's response: its headers are not valid or too large for the tunnel (64 KiB, 256 headers). The visitor got an error.".to_string(),
+                            });
                             let _ = self.engine.reset(stream, code, "response head refused");
                             self.cancel(stream);
                         }
@@ -2683,6 +2701,17 @@ mod tests {
         v.iter()
             .map(|x| (!x.is_empty()).then(|| x.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn the_header_that_is_too_long_is_named() {
+        let h = |n: &str, len: usize| (n.as_bytes().to_vec(), vec![b'a'; len]);
+        let max = protocol::MAX_HEADER_VALUE;
+        assert_eq!(oversize_header(&[h("a", max)]), None);
+        assert_eq!(
+            oversize_header(&[h("a", 1), h("set-cookie", max + 1)]),
+            Some(("set-cookie".to_string(), max + 1))
+        );
     }
 
     #[test]

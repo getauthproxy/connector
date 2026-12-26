@@ -280,7 +280,21 @@ impl Supervisor<'_> {
             Credential::Key(k) => Ok((k.clone(), api::key_site(k))),
             Credential::Ticket { org, site } => {
                 let bearer = session::api_bearer(self.http, &self.env, (self.now_ms)())?;
-                let t = api::mint_ticket(self.http, &self.env, &bearer, org, site)?;
+                let mint = |bearer: &str| api::mint_ticket(self.http, &self.env, bearer, org, site);
+                let t = match mint(&bearer) {
+                    Err(AppError::Relogin(m)) => {
+                        match session::after_rejection(
+                            self.http,
+                            &self.env,
+                            (self.now_ms)(),
+                            &bearer,
+                        )? {
+                            Some(fresh) => mint(&fresh)?,
+                            None => return Err(AppError::Relogin(m)),
+                        }
+                    }
+                    other => other?,
+                };
                 Ok((t.ticket, t.site_id))
             }
         }

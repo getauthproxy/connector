@@ -20,6 +20,17 @@ pub fn get_valid_credentials(
     env: &EnvConfig,
     now_ms: i128,
 ) -> Result<Credentials, AppError> {
+    valid_credentials(http, env, now_ms, None)
+}
+
+/// `rejected`: an access token that the server just refused. It is refreshed whatever this computer's clock says: a
+/// clock that was wrong at sign-in, or corrected since, makes an expired token look fresh for hours.
+fn valid_credentials(
+    http: &Http,
+    env: &EnvConfig,
+    now_ms: i128,
+    rejected: Option<&str>,
+) -> Result<Credentials, AppError> {
     let creds = store::load_credentials(&env.name).ok_or_else(|| {
         AppError::Relogin("Not logged in. Run `authproxy-connector login` first.".into())
     })?;
@@ -38,7 +49,8 @@ pub fn get_valid_credentials(
         ));
     }
 
-    let fresh = now_ms < (creds.expires_at as i128) - REFRESH_SKEW_MS;
+    let fresh = now_ms < (creds.expires_at as i128) - REFRESH_SKEW_MS
+        && rejected != Some(creds.access_token.as_str());
     if fresh {
         return Ok(creds);
     }
@@ -74,6 +86,24 @@ pub fn get_valid_credentials(
             "Your session has expired. Run `authproxy-connector login` to sign in again.".into(),
         )),
         Err(other) => Err(other),
+    }
+}
+
+/// A new bearer after the server refused `rejected`, from the connector's own login. `None` when that login isn't
+/// where the token came from (the CLI's session is read-only for us) or it can't be refreshed.
+pub fn after_rejection(
+    http: &Http,
+    env: &EnvConfig,
+    now_ms: i128,
+    rejected: &str,
+) -> Result<Option<String>, AppError> {
+    if store::load_credentials(&env.name).is_none() {
+        return Ok(None);
+    }
+    match valid_credentials(http, env, now_ms, Some(rejected)) {
+        Ok(c) => Ok(Some(c.access_token).filter(|t| t != rejected)),
+        Err(AppError::Relogin(_)) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -117,5 +147,79 @@ pub fn api_bearer(http: &Http, env: &EnvConfig, now_ms: i128) -> Result<String, 
             }
             Err(AppError::Relogin(msg.trim().to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::EnvName;
+    use crate::httpcore::{HttpRequest, HttpResponse};
+    use std::cell::RefCell;
+
+    fn env() -> EnvConfig {
+        EnvConfig {
+            name: EnvName::Prod,
+            as_base: "https://authproxy.app".into(),
+            api_base: "https://dash.authproxy.app".into(),
+            resource: "https://dash.authproxy.app".into(),
+            tunnel_url: "wss://tunnel.authproxy.app/v1/connect".into(),
+        }
+    }
+
+    fn saved(access: &str, refresh: Option<&str>) {
+        let e = env();
+        store::save_credentials(
+            &e.name,
+            &Credentials {
+                client_id: "c".into(),
+                access_token: access.into(),
+                refresh_token: refresh.map(Into::into),
+                scope: "dashboard:write".into(),
+                // An hour ahead: this computer's clock says that the token is fresh.
+                expires_at: 3_600_000,
+                resource: e.resource,
+                as_base: e.as_base,
+                api_base: e.api_base,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_refused_token_is_refreshed_whatever_the_clock_says() {
+        let _g = crate::testutil::env_lock();
+        crate::testutil::with_temp_config_dir(|_| {
+            let calls = RefCell::new(0);
+            let transport = |_: &HttpRequest| {
+                *calls.borrow_mut() += 1;
+                Ok(HttpResponse {
+                    status: 200,
+                    body: r#"{"access_token":"new","refresh_token":"r2","expires_in":3600,"scope":"dashboard:write","token_type":"Bearer"}"#.into(),
+                    headers: Vec::new(),
+                })
+            };
+            let http = Http {
+                transport: &transport,
+                verbose: false,
+            };
+            // No login of our own (the CLI's session, say): nothing to refresh.
+            assert_eq!(after_rejection(&http, &env(), 0, "old").unwrap(), None);
+
+            saved("old", Some("r1"));
+            assert_eq!(api_bearer(&http, &env(), 0).unwrap(), "old");
+            assert_eq!(*calls.borrow(), 0);
+            let fresh = after_rejection(&http, &env(), 0, "old").unwrap();
+            assert_eq!(fresh.as_deref(), Some("new"));
+            assert_eq!(*calls.borrow(), 1);
+            // Another process refreshed meanwhile: its token, without a second refresh.
+            let again = after_rejection(&http, &env(), 0, "old").unwrap();
+            assert_eq!(again.as_deref(), Some("new"));
+            assert_eq!(*calls.borrow(), 1);
+
+            // Nothing to refresh with: the caller keeps its "log in again".
+            saved("old", None);
+            assert_eq!(after_rejection(&http, &env(), 0, "old").unwrap(), None);
+        });
     }
 }
