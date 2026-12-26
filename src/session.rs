@@ -10,6 +10,7 @@ use crate::log;
 use crate::oauth;
 use crate::store::{self, Credentials};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 /// Refresh when fewer than this many ms remain on the access token.
 const REFRESH_SKEW_MS: i128 = 60_000;
@@ -25,6 +26,14 @@ pub fn get_valid_credentials(
     valid_credentials(http, env, now_ms, None)
 }
 
+/// A refreshed login that couldn't be saved, with the access token that the file still holds (a new sign-in changes
+/// the file, and then the file wins).
+static UNSAVED: Mutex<Option<(String, Credentials)>> = Mutex::new(None);
+
+fn unsaved() -> MutexGuard<'static, Option<(String, Credentials)>> {
+    UNSAVED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// `rejected`: an access token that the server just refused. It is refreshed whatever this computer's clock says: a
 /// clock that was wrong at sign-in, or corrected since, makes an expired token look fresh for hours.
 fn valid_credentials(
@@ -33,9 +42,15 @@ fn valid_credentials(
     now_ms: i128,
     rejected: Option<&str>,
 ) -> Result<Credentials, AppError> {
-    let creds = store::load_credentials(&env.name).ok_or_else(|| {
+    let mut creds = store::load_credentials(&env.name).ok_or_else(|| {
         AppError::Relogin("Not logged in. Run `authproxy-connector login` first.".into())
     })?;
+    let on_disk = creds.access_token.clone();
+    if let Some((old, newer)) = unsaved().as_ref() {
+        if *old == on_disk {
+            creds = newer.clone();
+        }
+    }
 
     // SECURITY (review M1): the token is audience-bound to the origins it was
     // minted for. If the active env's origins differ from what the token was
@@ -81,14 +96,13 @@ fn valid_credentials(
                 expires_at: (now_ms + (refreshed.expires_in as i128) * 1000) as i64,
                 ..creds
             };
-            match store::save_credentials(&env.name, &updated) {
-                Ok(()) => {}
-                // The old refresh token is spent: use the new session while this process runs.
-                Err(e) if rejected.is_some() => log::warn(&format!(
+            if let Err(e) = store::save_credentials(&env.name, &updated) {
+                // The old refresh token is spent, and sending it again would end the login: keep the new one here.
+                log::warn(&format!(
                     "Couldn't save the refreshed login ({}). You may have to sign in again after a restart.",
                     AppError::from(e)
-                )),
-                Err(e) => return Err(e.into()),
+                ));
+                *unsaved() = Some((on_disk, updated.clone()));
             }
             Ok(updated)
         }
@@ -141,8 +155,14 @@ fn with_bearer_once<T>(
     let bearer = api_bearer(http, env, now_ms)?;
     let mut result = call(&bearer);
     if matches!(result, Err(AppError::Relogin(_))) && !refreshed.swap(true, Ordering::Relaxed) {
-        if let Some(fresh) = after_rejection(http, env, now_ms, &bearer)? {
-            result = call(&fresh);
+        match after_rejection(http, env, now_ms, &bearer) {
+            Ok(Some(fresh)) => result = call(&fresh),
+            Ok(None) => {}
+            Err(e) => {
+                // No answer (a 503, no network): that wasn't the one attempt. The caller waits before the next.
+                refreshed.store(false, Ordering::Relaxed);
+                return Err(e);
+            }
         }
     }
     if result.is_ok() {
@@ -279,6 +299,38 @@ mod tests {
                 }
             });
             assert_eq!(got.unwrap(), "new");
+
+            // A refresh that gets no answer isn't the one attempt: the next try refreshes.
+            let down = RefCell::new(true);
+            let flaky = |_: &HttpRequest| {
+                let status = if down.replace(false) { 503 } else { 200 };
+                Ok(HttpResponse {
+                    status,
+                    body: r#"{"access_token":"new","refresh_token":"r2","expires_in":3600,"scope":"","token_type":"Bearer"}"#.into(),
+                    headers: Vec::new(),
+                })
+            };
+            let flaky = Http {
+                transport: &flaky,
+                verbose: false,
+            };
+            saved("old", Some("r1"));
+            let only_new = |b: &str| match b {
+                "new" => Ok(()),
+                _ => Err(AppError::Relogin("expired".into())),
+            };
+            assert!(with_bearer_once(&flaky, &env(), 0, &refreshed, only_new).is_err());
+            assert!(with_bearer_once(&flaky, &env(), 0, &refreshed, only_new).is_ok());
+
+            // Refreshed but not saved: this process goes on with the new login, and a new sign-in wins over it.
+            saved("old", Some("r1"));
+            let mut newer = store::load_credentials(&env().name).unwrap();
+            newer.access_token = "kept".into();
+            *unsaved() = Some(("old".into(), newer));
+            assert_eq!(api_bearer(&http, &env(), 0).unwrap(), "kept");
+            saved("signed-in-again", None);
+            assert_eq!(api_bearer(&http, &env(), 0).unwrap(), "signed-in-again");
+            *unsaved() = None;
 
             // Nothing to refresh with: the caller keeps its "log in again".
             saved("old", None);

@@ -373,8 +373,6 @@ enum Body {
 struct Budget {
     state: Mutex<(usize, bool)>, // (queued, cancelled)
     cv: Condvar,
-    /// The tunnel refused the response's head: the visitor didn't leave.
-    refused: AtomicBool,
 }
 
 impl Budget {
@@ -382,7 +380,6 @@ impl Budget {
         Arc::new(Budget {
             state: Mutex::new((0, false)),
             cv: Condvar::new(),
-            refused: AtomicBool::new(false),
         })
     }
     /// Waits until `n` more bytes fit. False once the stream is cancelled.
@@ -914,7 +911,7 @@ impl SessionThread<'_> {
                 self.liveness.set_interval(w.ping_seconds, Instant::now());
             }
             // §3.6 keepalive, checked on every turn: a busy connection never times out of
-            // `recv_timeout`, and must keep pinging (the relay closes 4008 after 75 s silence).
+            // `recv_timeout`, and must keep pinging (the relay closes 4008 after 45 s silence).
             if self.welcome.is_some() && shutdown_deadline.is_none() {
                 match self.liveness.check(Instant::now(), SystemTime::now()) {
                     Keepalive::Wait => {}
@@ -1016,7 +1013,6 @@ impl SessionThread<'_> {
             Input::Head { stream, head, end } => {
                 log::debug(&format!("head {stream} status={} end={end}", head.status));
                 if self.streams.contains_key(&stream) {
-                    let too_long = oversize_header(&head.headers);
                     match self.engine.send_head(stream, head, end) {
                         Ok(()) => {
                             if end {
@@ -1028,19 +1024,6 @@ impl SessionThread<'_> {
                                 protocol::HeadError::TooLarge => reset_code::HEAD_TOO_LARGE,
                                 _ => reset_code::PROTOCOL_ERROR,
                             };
-                            if let Some(st) = self.streams.get(&stream) {
-                                st.budget.refused.store(true, Ordering::Relaxed);
-                            }
-                            // Once: the access log says it for each request, and visitors must not fill the log.
-                            if !HEAD_WARNED.swap(true, Ordering::Relaxed) {
-                                log::warn(&match too_long {
-                                    Some((name, len)) => format!(
-                                        "Refused your app's response: its header `{name}` has {len} bytes, and the tunnel carries at most {} per header. The visitor got an error. Shown once.",
-                                        protocol::MAX_HEADER_VALUE
-                                    ),
-                                    None => "Refused your app's response: its headers are not valid or too large for the tunnel (64 KiB, 256 headers). The visitor got an error. Shown once.".to_string(),
-                                });
-                            }
                             let _ = self.engine.reset(stream, code, "response head refused");
                             self.cancel(stream);
                         }
@@ -1903,8 +1886,6 @@ impl Worker {
 
     fn run(self, body_rx: Option<Receiver<Body>>) {
         let started = Instant::now();
-        let budget = self.budget.clone();
-        let refused = &budget.refused;
         let outcome = match &self.cfg.local {
             Local::Http(t) => self.serve(t, body_rx, None),
             Local::McpHttp(t, bodies) => self.serve_mcp_http(t, bodies, body_rx),
@@ -1924,10 +1905,6 @@ impl Worker {
                         human_bytes(bytes)
                     )
                 }
-                Served::Cancelled(Some(status)) if refused.load(Ordering::Relaxed) => format!(
-                    "{} {} → {} · refused by the tunnel (response headers too large) after {} ms",
-                    self.head.method, target, status, ms
-                ),
                 Served::Cancelled(Some(status)) => {
                     format!(
                         "{} {} → {} · cancelled by the client after {} ms",
@@ -2250,6 +2227,34 @@ impl Worker {
         }
     }
 
+    /// The session thread refuses such a head too, but its answer comes after this worker's line in the access log.
+    fn head_refused(&self, head: &ResponseHead) -> Option<Served> {
+        let kind = protocol::encode_response_head(&ResponseHead {
+            status: head.status,
+            headers: protocol::lowercase_names(&head.headers),
+        })
+        .err()?
+        .kind;
+        // The details once: visitors must not fill the log.
+        if !HEAD_WARNED.swap(true, Ordering::Relaxed) {
+            log::warn(&match oversize_header(&head.headers) {
+                Some((name, len)) => format!(
+                    "Refused your app's response: its header `{name}` has {len} bytes, and the tunnel carries at most {} per header. The visitor got an error. Shown once.",
+                    protocol::MAX_HEADER_VALUE
+                ),
+                None => "Refused your app's response: its headers are not valid, or too large for the tunnel (64 KiB, 256 headers). The visitor got an error. Shown once.".to_string(),
+            });
+        }
+        self.fail(match kind {
+            protocol::HeadError::TooLarge => reset_code::HEAD_TOO_LARGE,
+            _ => reset_code::PROTOCOL_ERROR,
+        });
+        Some(Served::Failed(format!(
+            "502 the tunnel refused the response headers (the app said {})",
+            head.status
+        )))
+    }
+
     fn send_head(&self, status: u16, headers: Vec<Header>, end: bool) -> bool {
         let head = ResponseHead { status, headers };
         let stream = self.stream;
@@ -2327,6 +2332,9 @@ impl Worker {
             public_redirects(&mut relay_head.headers, |l| {
                 public_location(l, t, &public.origin, asked, status)
             });
+        }
+        if let Some(refused) = self.head_refused(&relay_head) {
+            return refused;
         }
         if self
             .tx
