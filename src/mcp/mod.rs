@@ -353,6 +353,12 @@ impl Session {
                     p.outbox.push(msg.event());
                 }
             }
+            // Answered here, never by the caller: see [`Message::for_the_program`].
+            Kind::Request { id, method } if method == "roots/list" => {
+                if let Some(p) = &r.process {
+                    p.send(message::error(id, -32601, "This client has no roots."));
+                }
+            }
             kind => {
                 if let Kind::Request { id, .. } = kind {
                     r.asked.insert(id.clone());
@@ -995,7 +1001,7 @@ impl Bridge {
                 "Content-Type must be application/json.",
             );
         }
-        let msg = match message::parse(req.body) {
+        let msg = match message::from_caller(req.body) {
             Ok(m) => m,
             Err(e) => {
                 let code = if e == message::Invalid::NotJson {
@@ -1011,6 +1017,14 @@ impl Bridge {
                 );
             }
         };
+        if msg.is_stateless() {
+            return refuse(
+                400,
+                "null",
+                -32600,
+                "This server speaks the MCP versions with sessions, up to 2025-11-25: send `initialize`.",
+            );
+        }
         if let Kind::Request { method, .. } = &msg.kind {
             if method == "initialize" {
                 return self.initialize(req, msg);
@@ -1050,6 +1064,9 @@ impl Bridge {
         }
         let Some(id) = new_id() else {
             return refuse(500, "null", -32603, "No random numbers.");
+        };
+        let Ok(msg) = msg.for_the_program() else {
+            return refuse(400, "null", -32700, "Invalid message: not valid JSON.");
         };
         let s = Session::new(id.clone(), req.caller(), msg);
         let _one = lock(&s.starting);
@@ -1145,6 +1162,9 @@ impl Bridge {
     }
 
     fn notification(self: &Arc<Self>, s: &Arc<Session>, method: &str, msg: &Message) {
+        if method == "notifications/roots/list_changed" {
+            return;
+        }
         let mut r = lock(&s.running);
         match method {
             "notifications/initialized" => r.initialized = true,

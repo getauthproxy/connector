@@ -319,6 +319,9 @@ authproxy-connector run acme/notes --mcp -- npx -y @modelcontextprotocol/server-
   the person who opened it.
 - **Signed-in callers only.** A request in which AuthProxy names no one gets a 401 and starts nothing: a public
   path, if the site is changed to another type, or an MCP server whose identity headers are turned off.
+- **A caller can't choose your folders.** MCP clients can announce folders of their own computer (roots), and some
+  programs, the reference file server among them, then open those instead of the ones on their command line. Here the
+  client is on another computer, so roots never reach the program.
 - **The program can't see who is calling:** stdio has no place for it. AuthProxy's access log shows it.
 - **At most 8 programs at once** (`--mcp-max`), and from 4 on, one place is always left for somebody else. When no place
   is left, a new session stops an idle program: the caller's own, one of somebody who has several, or one idle for 5 minutes.

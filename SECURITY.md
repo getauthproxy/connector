@@ -24,7 +24,7 @@ These are bugs if they don't hold; reports are welcome.
   nothing a caller sends chooses them, adds to them or reaches a shell (on Windows, a `.cmd` file such as `npx`
   runs through `cmd.exe`, as Windows requires, with escaped arguments). No port is opened: only requests from the relay
   reach the program, so web pages and other programs on your computer can't. A caller can't use another caller's
-  session. The program doesn't get the connector's credentials or `AUTHPROXY_*` variables. What the program itself lets
+  session, nor tell the program which folders to open (MCP roots). The program doesn't get the connector's credentials or `AUTHPROXY_*` variables. What the program itself lets
   a caller do is up to you: it runs with your rights.
 - **No request smuggling.** Request heads are validated (methods, targets, header names and values:
   no CR, LF or NUL) before anything is written to the local socket, and the body length is
