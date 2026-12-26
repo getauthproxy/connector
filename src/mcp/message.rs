@@ -488,6 +488,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"sampling":{},"elicitation":{"url":{}}},"clientInfo":{"name":"n","version":"1.50"}}}"#
         );
         assert_eq!(
+            clean("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"\u{2028}\"}}}"),
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"\u2028"}}}"#
+        );
+        assert_eq!(
             clean(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#),
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#
         );
