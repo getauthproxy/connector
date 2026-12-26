@@ -202,6 +202,7 @@ pub fn parse(input: &str) -> Result<Json, ()> {
     let mut p = Parser {
         b: input.as_bytes(),
         i: 0,
+        strict: false,
     };
     p.skip_ws();
     let v = p.parse_value()?;
@@ -229,6 +230,7 @@ pub fn parse_fields(text: &str, keep: &[&[&str]]) -> Result<Json, ()> {
     let mut p = Parser {
         b: text.as_bytes(),
         i: 0,
+        strict: false,
     };
     let v = p.parse_fields(keep)?;
     p.skip_ws();
@@ -239,9 +241,65 @@ pub fn parse_fields(text: &str, keep: &[&[&str]]) -> Result<Json, ()> {
     }
 }
 
+/// The members of an object that are named in `names`, as they were written. Nothing is lenient here, unlike in
+/// [`parse`]: what another program reads must be what we read, so raw control characters in strings, numbers such as
+/// `007` or `1.`, and a name given twice or with other capitals are errors.
+#[allow(clippy::result_unit_err)]
+pub fn members<'t, 'n>(text: &'t str, names: &[&'n str]) -> Result<Vec<(&'n str, &'t str)>, ()> {
+    let mut p = Parser {
+        b: text.as_bytes(),
+        i: 0,
+        strict: true,
+    };
+    let mut found: Vec<(&str, &str)> = Vec::new();
+    p.skip_ws();
+    if p.peek() != Some(b'{') {
+        return Err(());
+    }
+    p.i += 1;
+    p.skip_ws();
+    if p.peek() == Some(b'}') {
+        p.i += 1;
+    } else {
+        loop {
+            let key = p.parse_key()?;
+            p.skip_ws();
+            let start = p.i;
+            p.skip_value()?;
+            let folded = fold(&key);
+            if let Some(name) = names.iter().find(|n| fold(n) == folded) {
+                if *name != key || found.iter().any(|(n, _)| n == name) {
+                    return Err(());
+                }
+                found.push((name, &text[start..p.i]));
+            }
+            if p.parse_separator(b'}')? {
+                break;
+            }
+        }
+    }
+    p.skip_ws();
+    if p.i == p.b.len() {
+        Ok(found)
+    } else {
+        Err(())
+    }
+}
+
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    /// See [`members`].
+    strict: bool,
+}
+
+/// As the grammar of JSON has it: no leading zero, digits on both sides of the point.
+fn exact_number(n: &str) -> bool {
+    let n = n.strip_prefix('-').unwrap_or(n);
+    let digits = n.bytes().take_while(u8::is_ascii_digit).count();
+    let zero = n.starts_with('0') && digits > 1;
+    let fraction = n[digits..].strip_prefix('.');
+    digits > 0 && !zero && fraction.is_none_or(|f| f.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 impl<'a> Parser<'a> {
@@ -447,6 +505,9 @@ impl<'a> Parser<'a> {
         }
         // Safe: the number slice is ASCII.
         let text = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| ())?;
+        if self.strict && !exact_number(text) {
+            return Err(());
+        }
         Ok(Json::Num(text.to_string()))
     }
 
@@ -506,6 +567,9 @@ impl<'a> Parser<'a> {
                     let start = self.i - 1;
                     while self.peek().is_some_and(|b| b != b'"' && b != b'\\') {
                         self.i += 1;
+                    }
+                    if self.strict && self.b[start..self.i].iter().any(|b| *b < 0x20) {
+                        return Err(());
                     }
                     out.push_str(std::str::from_utf8(&self.b[start..self.i]).map_err(|_| ())?);
                 }
@@ -651,6 +715,45 @@ mod tests {
             "",
         ] {
             assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn members_are_read_strictly() {
+        let read = |s: &str| {
+            members(s, &["id", "params"])
+                .map(|m| m.iter().map(|(k, v)| format!("{k}={v}")).collect())
+        };
+        assert_eq!(
+            read(r#" { "x":1 , "params" : {"a": [1.50, -0, 2E+3]} ,"\u0069d":"é" } "#),
+            Ok(vec![
+                r#"params={"a": [1.50, -0, 2E+3]}"#.to_string(),
+                r#"id="é""#.to_string()
+            ])
+        );
+        assert_eq!(read("{}"), Ok(vec![]));
+        for bad in [
+            r#"{"id":1,"id":1}"#,
+            r#"{"id":1,"ID":1}"#,
+            r#"{"Params":1}"#,
+            r#"{"x":007}"#,
+            r#"{"x":-01}"#,
+            r#"{"x":1.}"#,
+            r#"{"x":1.e3}"#,
+            r#"{"x":.5}"#,
+            r#"{"x":-}"#,
+            r#"{"x":NaN}"#,
+            "{\"x\":\"a\nb\"}",
+            "{\"x\n\":1}",
+            "{\"x\":\"\0\"}",
+            "{\u{a0}}",
+            "\u{feff}{}",
+            "{} {}",
+            "{",
+            "[]",
+            "",
+        ] {
+            assert!(read(bad).is_err(), "{bad:?}");
         }
     }
 

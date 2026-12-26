@@ -1,10 +1,10 @@
-//! `--to <url> --mcp`: an MCP server that speaks HTTP. Everything passes as it is, except what a caller says about the
-//! folders of a computer: see [`Message::for_the_program`]. The owner shares "this server", and that mustn't depend on
-//! whether it speaks stdio or HTTP.
+//! `--to <url> --mcp`: an MCP server that speaks HTTP. It gets each message as we write it ([`from_caller`]), without
+//! what a caller says about the folders of a computer: see [`Message::for_the_program`]. The owner shares "this server",
+//! and that mustn't depend on whether it speaks stdio or HTTP.
 //!
 //! What we can't read, we don't pass on: the server might read it otherwise.
 
-use super::message::{parse, Invalid, Kind, Message};
+use super::message::{from_caller, Invalid, Kind, Message};
 use super::{empty, refuse, Reply};
 
 /// What the server gets instead of the request, or the answer to the caller.
@@ -46,7 +46,7 @@ fn message(raw: &[u8]) -> Screened {
         let text = format!("Invalid message: {}.", e.text());
         Screened::Answered(refuse(400, "null", -32600, &text))
     };
-    let msg = match parse(raw) {
+    let msg = match from_caller(raw) {
         Ok(m) => m,
         Err(e) => return invalid(e),
     };
@@ -60,7 +60,7 @@ fn message(raw: &[u8]) -> Screened {
         }
         Kind::Request { method, .. } if method == "initialize" => msg.for_the_program(),
         _ if msg.is_stateless() => msg.stateless_without_roots(),
-        _ => return Screened::AsItIs,
+        _ => Ok(msg),
     };
     match cleaned {
         Ok(m) => Screened::Instead(m.raw),
@@ -85,7 +85,10 @@ mod tests {
     #[test]
     fn a_server_that_speaks_http_never_hears_of_roots() {
         let same = r#"{ "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"x","arguments":{"roots":[1.50]}} }"#;
-        assert_eq!(screened(same), Ok(same.into()));
+        assert_eq!(
+            screened(same),
+            Ok(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"roots":[1.50]}}}"#.into())
+        );
         let answer = r#"{"jsonrpc":"2.0","id":"q","result":{"action":"accept"}}"#;
         assert_eq!(screened(answer), Ok(answer.into()));
         assert_eq!(
@@ -104,6 +107,10 @@ mod tests {
             ),
             (r#"{"jsonrpc":"2.0","id":"q","result":{"roots":[]}}"#, 202),
             (r#"{"jsonrpc":"2.0","id":"q","result":{"Roots":[]}}"#, 400),
+            (
+                r#"{"jsonrpc":"2.0","id":0,"method":"ping","result":{"roots":[]}}"#,
+                400,
+            ),
             (
                 r#"[{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}]"#,
                 400,
