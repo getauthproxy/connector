@@ -159,6 +159,19 @@ mod tests {
         ] {
             assert_eq!(screened(&with(bad)), Err(400), "{bad}");
         }
+        // Two of a kind, or one in other capitals: the server might read the one we didn't.
+        const CAPS: &str = r#""io.modelcontextprotocol/clientCapabilities":{"roots":{}}"#;
+        let shouted = CAPS.replace("client", "Client");
+        for params in [
+            format!(r#""_meta":{{}},"_meta":{{{CAPS}}}"#),
+            format!(r#""_meta":{{{CAPS}}},"_Meta":{{{CAPS}}}"#),
+            format!(r#""_meta":{{{CAPS},{CAPS}}}"#),
+            format!(r#""_meta":{{{CAPS},{shouted}}}"#),
+            r#""inputResponses":{},"inputResponses":{"a":{"roots":[]}}"#.to_string(),
+        ] {
+            let m = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"x","params":{{{params}}}}}"#);
+            assert_eq!(screened(&m), Err(400), "{params}");
+        }
         // Size doesn't matter, and the rest stays as it was written.
         let big = |answer: &str, caps: &str| {
             let text = "x".repeat(300_000);
