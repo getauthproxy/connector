@@ -135,7 +135,7 @@ pub fn after_close(
             // the dashboard's `tunnelCloseReason`: name all three rather than guess.
             4004 => Next::Exit(
                 exit::REFUSED,
-                "AuthProxy disconnected this connector (a key was revoked, or the site was disabled or switched to a public URL)."
+                "AuthProxy ended this tunnel: the share was stopped, the site was turned off, deleted or given a public URL, or a key was revoked."
                     .into(),
             ),
             4006 => Next::Exit(exit::REFUSED, "The site was deleted.".into()),
