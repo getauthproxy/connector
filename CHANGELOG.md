@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/getauthproxy/connector/compare/v0.5.0...v0.6.0) - 2026-12-26
+
+### Added
+
+- --to with --mcp keeps a caller's folders from an MCP server that speaks HTTP ([#28](https://github.com/getauthproxy/connector/pull/28))
+- --mcp serves an MCP server that speaks stdio ([#20](https://github.com/getauthproxy/connector/pull/20))
+
+### Fixed
+
+- say what can end a tunnel, a stopped share first ([#29](https://github.com/getauthproxy/connector/pull/29))
+- --mcp never lets a caller choose which folders the program opens ([#27](https://github.com/getauthproxy/connector/pull/27))
+- redirects of Remix, Inertia and htmx lead to the site ([#26](https://github.com/getauthproxy/connector/pull/26))
+- notice a dead connection within 35 seconds, and at once after a sleep ([#24](https://github.com/getauthproxy/connector/pull/24))
+
 ## [0.5.0](https://github.com/getauthproxy/connector/compare/v0.4.0...v0.5.0) - 2026-12-26
 
 ### Before you update
