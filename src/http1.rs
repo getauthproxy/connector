@@ -463,7 +463,7 @@ fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-fn parse_head(raw: &[u8]) -> Result<ResponseHead, ReadError> {
+pub(crate) fn parse_head(raw: &[u8]) -> Result<ResponseHead, ReadError> {
     let mut lines = raw
         .split(|&b| b == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
