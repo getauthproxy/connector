@@ -1001,7 +1001,7 @@ impl Bridge {
                 "Content-Type must be application/json.",
             );
         }
-        let msg = match message::parse(req.body) {
+        let msg = match message::from_caller(req.body) {
             Ok(m) => m,
             Err(e) => {
                 let code = if e == message::Invalid::NotJson {

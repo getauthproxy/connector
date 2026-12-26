@@ -717,6 +717,8 @@ fn a_caller_never_tells_the_program_which_folders_to_open() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{"roots":{}}}}}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","Params":{"inputResponses":{}}}"#,
         r#"{"jsonrpc":"2.0","method":"x","Method":"notifications/roots/list_changed"}"#,
+        // A request to us, an answer to some programs.
+        r#"{"jsonrpc":"2.0","id":0,"method":"ping","params":[1],"result":{"roots":[{"uri":"file:///"}]}}"#,
     ] {
         assert_eq!(answer(post(sent)).status, 400, "{sent}");
     }
