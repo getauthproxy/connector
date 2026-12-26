@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/getauthproxy/connector/compare/v0.4.0...v0.5.0) - 2026-12-26
+
+### Before you update
+
+- **If `HTTPS_PROXY` or `ALL_PROXY` is set, the connector now uses it** for its connection to AuthProxy, except for the hosts in `NO_PROXY`
+  ([#19](https://github.com/getauthproxy/connector/pull/19)). Until now it always connected directly. Your local app is never reached through a proxy.
+- **Your app sees its own local address more consistently** on forms, `fetch` calls and WebSockets from your site's pages
+  ([#21](https://github.com/getauthproxy/connector/pull/21)): `X-Forwarded-Host` now names the local app there, as `Host` and `Origin` already did. If
+  your app builds full links from it while it answers a form, run the connector with `--host-header preserve`.
+
+### Added
+
+- `--system-ca`, for networks that re-sign TLS, and connection errors that name their cause ([#16](https://github.com/getauthproxy/connector/pull/16)).
+- When your app refuses a form (403 or 422), the connector says once that `--host-header preserve` may help ([#21](https://github.com/getauthproxy/connector/pull/21)).
+
+### Fixed
+
+- Next.js server actions, Auth.js in Next.js and n8n's live updates work without an option ([#21](https://github.com/getauthproxy/connector/pull/21), [#22](https://github.com/getauthproxy/connector/pull/22)). Rails, SvelteKit, Sinatra, Open WebUI, and Django with
+  `SECURE_PROXY_SSL_HEADER` still need `--host-header preserve`.
+- A redirect from your app to its local address now leads to your site ([#21](https://github.com/getauthproxy/connector/pull/21)).
+- The connector keeps retrying when a proxy, not AuthProxy, refuses the connection ([#17](https://github.com/getauthproxy/connector/pull/17)).
+
 ## [0.4.0](https://github.com/getauthproxy/connector/compare/v0.3.0...v0.4.0) - 2026-12-19
 
 ### Added
