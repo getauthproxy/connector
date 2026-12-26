@@ -49,8 +49,9 @@ CREDENTIALS
 
 OPTIONS
   --to <url>              Local target, http(s)://host[:port] (env AUTHPROXY_CONNECTOR_TO)
-  --host-header <mode>    rewrite (default: Host and a same-site Origin become the
-                          target's) | preserve (keep the public host and origin)
+  --host-header <mode>    rewrite (default: the app sees its own local address) |
+                          preserve (it sees the site's: for an app configured with
+                          that address, and for Rails, SvelteKit or Open WebUI)
                           (env AUTHPROXY_CONNECTOR_HOST_HEADER)
   --takeover              Replace another connector that holds this site
   --local-insecure-tls    Don't verify the local target's certificate (local leg only)
