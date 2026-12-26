@@ -1612,6 +1612,18 @@ fn public_location(
     Some(format!("{public_origin}{path}").into_bytes())
 }
 
+/// A Next.js server action redirects with this header on a 200, as `<address>;push` or `;replace`: the browser code of
+/// the page follows it as it would a `Location`.
+fn action_redirect(value: &[u8], map: impl Fn(&[u8]) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let kind = [&b";push"[..], b";replace"]
+        .into_iter()
+        .find(|k| value.ends_with(k))
+        .unwrap_or_default();
+    let mut mapped = map(&value[..value.len() - kind.len()])?;
+    mapped.extend_from_slice(kind);
+    Some(mapped)
+}
+
 /// The response head for the relay: lowercase names, hop-by-hop and `content-length` dropped,
 /// plus anything the response's own `connection` header lists.
 pub fn relay_response_head(status: u16, headers: Vec<Header>) -> ResponseHead {
@@ -1888,18 +1900,16 @@ impl Worker {
                     "your app answered {status} to a form from your site's own pages. If it refused the form's address (Rails, SvelteKit and some Django apps do), use --host-header preserve. Shown once. See https://authproxy.app/docs/tunnel#host-and-origin-headers"
                 ));
             }
-            for (_, v) in relay_head
-                .headers
-                .iter_mut()
-                .filter(|(k, _)| k == b"location")
-            {
-                if let Some(l) = public_location(
-                    v,
-                    &self.cfg.target,
-                    &public.origin,
-                    (&self.head.method, &self.head.target),
-                    status,
-                ) {
+            let asked = (self.head.method.as_str(), self.head.target.as_str());
+            for (k, v) in relay_head.headers.iter_mut() {
+                let map =
+                    |l: &[u8]| public_location(l, &self.cfg.target, &public.origin, asked, status);
+                let mapped = match k.as_slice() {
+                    b"location" => map(v),
+                    b"x-action-redirect" => action_redirect(v, map),
+                    _ => None,
+                };
+                if let Some(l) = mapped {
                     *v = l;
                 }
             }
@@ -2514,6 +2524,20 @@ mod tests {
         ] {
             assert_eq!(map("3000", from, "POST"), None, "{from}");
         }
+        // The same for a server action's redirect, which keeps how it navigates.
+        let action = |v: &str| {
+            let map = |l: &[u8]| map("3000", std::str::from_utf8(l).unwrap(), "POST");
+            action_redirect(v.as_bytes(), |l| map(l).map(String::into_bytes))
+                .map(|v| String::from_utf8(v).unwrap())
+        };
+        for kind in [";push", ";replace", ""] {
+            assert_eq!(
+                action(&format!("https://localhost:3000/a;b{kind}")),
+                Some(format!("{PUB}/a;b{kind}"))
+            );
+        }
+        assert_eq!(action("/done;push"), None);
+        assert_eq!(action("https://evil.example/;push"), None);
         // A name in front of the host (built here: a secret scanner takes the whole URL for a password).
         let named = ["http://localhost:3000", "evil.example/x"].join("@");
         assert_eq!(map("3000", &named, "POST"), None);
