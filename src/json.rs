@@ -213,7 +213,7 @@ pub fn parse(input: &str) -> Result<Json, ()> {
 }
 
 /// Without regard to case, as Go compares names: `ſ` is an `s` there, and the Kelvin sign a `k`.
-fn fold(key: &str) -> String {
+pub fn fold(key: &str) -> String {
     key.to_lowercase().replace('ſ', "s")
 }
 

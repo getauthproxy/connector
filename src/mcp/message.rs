@@ -11,6 +11,10 @@ pub const MAX_MESSAGE: usize = 10 * 1024 * 1024;
 /// The parser recurses, so the depth is checked first: a caller must not be able to exhaust
 /// the stack.
 const MAX_DEPTH: usize = 128;
+/// A message of the version without sessions is read whole, to take the roots out, up to this size.
+const MAX_STATELESS: usize = 256 * 1024;
+/// The client capabilities a program hears of: see [`Message::for_the_program`].
+const CAPABILITIES: [&str; 2] = ["sampling", "elicitation"];
 
 #[derive(Debug, PartialEq)]
 pub enum Kind {
@@ -35,6 +39,8 @@ pub enum Invalid {
     /// An array of messages: only MCP 2025-03-26 had them.
     Batch,
     NotJsonRpc,
+    /// [`Message::stateless_without_roots`].
+    Roots,
 }
 
 impl Invalid {
@@ -44,6 +50,7 @@ impl Invalid {
             Invalid::TooDeep => "nested too deeply",
             Invalid::Batch => "batches are not supported",
             Invalid::NotJsonRpc => "not a JSON-RPC 2.0 message",
+            Invalid::Roots => "it carries roots, or answers that can't be checked for them",
         }
     }
 }
@@ -94,6 +101,7 @@ const FIELDS: &[&[&str]] = &[
     &["result", "protocolVersion"],
     &["result", "capabilities"],
     &["result", "serverInfo"],
+    &["result", "roots"],
     &["error", "message"],
 ];
 
@@ -197,7 +205,7 @@ impl Message {
         if let Some(v) = params.and_then(|p| p.get("protocolVersion")) {
             clean.push(("protocolVersion".to_string(), v.clone()));
         }
-        clean.extend(part("capabilities", &["sampling", "elicitation"]));
+        clean.extend(part("capabilities", &CAPABILITIES));
         clean.extend(part("clientInfo", &["name", "version"]));
         let mut message = pick(Some(&whole), &["jsonrpc", "id", "method"]);
         if let Json::Obj(fields) = &mut message {
@@ -205,6 +213,53 @@ impl Message {
         }
         Ok(Message {
             raw: message.to_compact().into_bytes(),
+            ..self
+        })
+    }
+
+    pub fn answers_with_roots(&self) -> bool {
+        self.json
+            .get("result")
+            .is_some_and(|r| r.get("roots").is_some())
+    }
+
+    /// For a server that speaks the version without sessions: the capabilities of [`Message::for_the_program`], and no
+    /// answer that is a list of roots.
+    pub fn stateless_without_roots(self) -> Result<Message, Invalid> {
+        const META: &str = "io.modelcontextprotocol/clientCapabilities";
+        if self.raw.len() > MAX_STATELESS {
+            return Err(Invalid::Roots);
+        }
+        let text = std::str::from_utf8(&self.raw).map_err(|_| Invalid::NotJson)?;
+        let mut whole = json::parse(text).map_err(|_| Invalid::NotJson)?;
+        let answers = whole.get("params").and_then(|p| p.get("inputResponses"));
+        let harmless = |v: &Json| {
+            v.as_object()
+                .is_some_and(|o| o.iter().all(|(k, _)| json::fold(k) != "roots"))
+        };
+        if answers.is_some_and(|a| {
+            !a.as_object()
+                .is_some_and(|o| o.iter().all(|(_, v)| harmless(v)))
+        }) {
+            return Err(Invalid::Roots);
+        }
+        fn field<'a>(v: &'a mut Json, name: &str) -> Option<&'a mut Json> {
+            match v {
+                Json::Obj(o) => o.iter_mut().find(|(k, _)| k == name).map(|(_, v)| v),
+                _ => None,
+            }
+        }
+        if let Some(caps) = field(&mut whole, "params")
+            .and_then(|p| field(p, "_meta"))
+            .and_then(|m| field(m, META))
+        {
+            let kept = CAPABILITIES
+                .iter()
+                .filter_map(|n| Some((n.to_string(), caps.get(n)?.clone())));
+            *caps = Json::Obj(kept.collect());
+        }
+        Ok(Message {
+            raw: whole.to_compact().into_bytes(),
             ..self
         })
     }

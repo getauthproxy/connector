@@ -785,7 +785,7 @@ fn the_head_decides_how_much_is_read() {
     assert_eq!(admit("bob", Some(&s)), Err(404));
     assert_eq!(admit("", None), Err(401));
     let large = |who: &str| {
-        b.large_body(&Request {
+        b.large.hold(&Request {
             method: "POST",
             target: "/mcp",
             headers: &[(b"x-auth-user-id".to_vec(), who.as_bytes().to_vec())],
