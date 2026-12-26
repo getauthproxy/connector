@@ -15,8 +15,7 @@ pub const MAX_MESSAGE: usize = 10 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 /// A caller's `id` or `method`, at most.
 const MAX_NAME: usize = 1024;
-/// A message of the version without sessions is read whole, to take the roots out, up to this size.
-const MAX_STATELESS: usize = 256 * 1024;
+const MAX_CAPABILITIES: usize = 64 * 1024;
 /// The client capabilities a program hears of: see [`Message::for_the_program`].
 const CAPABILITIES: [&str; 2] = ["sampling", "elicitation"];
 
@@ -54,7 +53,7 @@ impl Invalid {
             Invalid::TooDeep => "nested too deeply",
             Invalid::Batch => "batches are not supported",
             Invalid::NotJsonRpc => "not a JSON-RPC 2.0 message",
-            Invalid::Roots => "it carries roots, or answers that can't be checked for them",
+            Invalid::Roots => "it answers with roots, which stay with the client",
         }
     }
 }
@@ -294,42 +293,47 @@ impl Message {
     }
 
     /// For a server that speaks the version without sessions: the capabilities of [`Message::for_the_program`], and no
-    /// answer that is a list of roots.
+    /// answer that is a list of roots. The rest stays as it is, whatever its size: only the capabilities are read.
     pub fn stateless_without_roots(self) -> Result<Message, Invalid> {
         const META: &str = "io.modelcontextprotocol/clientCapabilities";
-        if self.raw.len() > MAX_STATELESS {
-            return Err(Invalid::Roots);
-        }
         let text = std::str::from_utf8(&self.raw).map_err(|_| Invalid::NotJson)?;
-        let mut whole = json::parse(text).map_err(|_| Invalid::NotJson)?;
-        let answers = whole.get("params").and_then(|p| p.get("inputResponses"));
-        let harmless = |v: &Json| {
-            v.as_object()
-                .is_some_and(|o| o.iter().all(|(k, _)| json::fold(k) != "roots"))
+        let member =
+            |of: Option<&'_ str>, name: &str| -> Result<Option<std::ops::Range<usize>>, Invalid> {
+                let Some(of) = of.filter(|v| v.starts_with('{')) else {
+                    return Ok(None);
+                };
+                let found = json::members(of, &[name]).map_err(|_| Invalid::NotJson)?;
+                Ok(found.first().map(|(_, v)| {
+                    // `v` is a part of `text`.
+                    let start = v.as_ptr() as usize - text.as_ptr() as usize;
+                    start..start + v.len()
+                }))
+            };
+        let at = |r: Option<std::ops::Range<usize>>| r.map(|r| &text[r]);
+        let params = at(member(Some(text), "params")?);
+        if let Some(answers) = at(member(params, "inputResponses")?) {
+            json::each_member(answers, |_, answer| {
+                json::each_member(answer, |k, _| {
+                    (json::fold(k) != "roots").then_some(()).ok_or(())
+                })
+            })
+            .map_err(|()| Invalid::Roots)?;
+        }
+        let meta = at(member(params, "_meta")?);
+        let Some(place) = member(meta, META)? else {
+            return Ok(self);
         };
-        if answers.is_some_and(|a| {
-            !a.as_object()
-                .is_some_and(|o| o.iter().all(|(_, v)| harmless(v)))
-        }) {
-            return Err(Invalid::Roots);
-        }
-        fn field<'a>(v: &'a mut Json, name: &str) -> Option<&'a mut Json> {
-            match v {
-                Json::Obj(o) => o.iter_mut().find(|(k, _)| k == name).map(|(_, v)| v),
-                _ => None,
-            }
-        }
-        if let Some(caps) = field(&mut whole, "params")
-            .and_then(|p| field(p, "_meta"))
-            .and_then(|m| field(m, META))
-        {
-            let kept = CAPABILITIES
-                .iter()
-                .filter_map(|n| Some((n.to_string(), caps.get(n)?.clone())));
-            *caps = Json::Obj(kept.collect());
-        }
+        // Read whole up to a size only: past it, none passes.
+        let caps = Some(&text[place.clone()])
+            .filter(|c| c.len() <= MAX_CAPABILITIES)
+            .and_then(|c| json::parse(c).ok());
+        let kept = CAPABILITIES
+            .iter()
+            .filter_map(|n| Some((n.to_string(), caps.as_ref()?.get(n)?.clone())));
+        let kept = Json::Obj(kept.collect()).to_compact();
+        let raw = [&text[..place.start], &kept, &text[place.end..]].concat();
         Ok(Message {
-            raw: whole.to_compact().into_bytes(),
+            raw: raw.into_bytes(),
             ..self
         })
     }
@@ -351,6 +355,16 @@ pub fn event(line: &[u8]) -> Vec<u8> {
     out.extend_from_slice(line);
     out.extend_from_slice(b"\n\n");
     out
+}
+
+/// Whether a caller's notification may reach the program.
+pub fn is_news(method: &str) -> bool {
+    method.starts_with("notifications/") && method != "notifications/roots/list_changed"
+}
+
+/// What a server that asks for roots gets, always from us.
+pub fn no_roots(id: &str) -> Vec<u8> {
+    error(id, -32601, "This client has no roots.")
 }
 
 /// A JSON-RPC error. `id` is a [`Kind`] id (already JSON), or `null`.

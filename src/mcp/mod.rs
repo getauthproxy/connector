@@ -357,7 +357,7 @@ impl Session {
             // Answered here, never by the caller: see [`Message::for_the_program`].
             Kind::Request { id, method } if method == "roots/list" => {
                 if let Some(p) = &r.process {
-                    p.send(message::error(id, -32601, "This client has no roots."));
+                    p.send(message::no_roots(id));
                 }
             }
             kind => {
@@ -1170,7 +1170,8 @@ impl Bridge {
     fn notification(self: &Arc<Self>, s: &Arc<Session>, method: &str, msg: &Message) {
         // Dropping the capability alone is not enough: the reference file server asks for roots when it hears this,
         // whether the client declared them or not, and then opens what it is told.
-        if method == "notifications/roots/list_changed" {
+        // And what isn't news by its name (an `initialize` without an id) is somebody's trick.
+        if !message::is_news(method) {
             return;
         }
         let mut r = lock(&s.running);

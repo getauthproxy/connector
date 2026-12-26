@@ -697,6 +697,7 @@ fn a_caller_never_tells_the_program_which_folders_to_open() {
     // Neither the news nor an answer nobody asked for reaches it: `reply` below would be one of them.
     for sent in [
         r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#,
+        r#"{"jsonrpc":"2.0","method":"initialize","params":{"capabilities":{"roots":{}}}}"#,
         r#"{"jsonrpc":"2.0","id":"q2","result":{"roots":[{"uri":"file:///"}]}}"#,
     ] {
         assert_eq!(answer(post(sent)).status, 202);

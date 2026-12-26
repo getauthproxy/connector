@@ -325,6 +325,8 @@ authproxy-connector run acme/notes --mcp -- npx -y @modelcontextprotocol/server-
   programs, the reference file server among them, then open those instead of the ones on their command line. Here the
   client is on another computer, so roots never reach the program. For a server that speaks HTTP, `--to <url> --mcp` does
   the same; without `--mcp`, it gets what the client sends.
+- **Clients can do a little less.** Of a client's abilities, only sampling and elicitation are announced, so a server may leave
+  out what needs others, such as MCP Apps. With `--to <url> --mcp`, a POST to any path must be an MCP message: a form gets a 400.
 - **The program can't see who is calling:** stdio has no place for it. AuthProxy's access log shows it.
 - **At most 8 programs at once** (`--mcp-max`), and from 4 on, one place is always left for somebody else. When no place
   is left, a new session stops an idle program: the caller's own, one of somebody who has several, or one idle for 5 minutes.

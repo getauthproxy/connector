@@ -4,7 +4,7 @@
 //!
 //! What we can't read, we don't pass on: the server might read it otherwise.
 
-use super::message::{from_caller, Invalid, Kind, Message};
+use super::message::{from_caller, is_news, no_roots, Invalid, Kind, Message};
 use super::{empty, refuse, Reply};
 
 /// What the server gets instead of the request, or the answer to the caller.
@@ -51,12 +51,14 @@ fn message(raw: &[u8]) -> Screened {
         Err(e) => return invalid(e),
     };
     let cleaned: Result<Message, Invalid> = match &msg.kind {
-        // Not only news: the reference file server asks for roots when it hears this, declared or not.
-        Kind::Notification { method } if method == "notifications/roots/list_changed" => {
+        // Not only `initialize` counts: the reference file server asks for roots when it hears that they changed,
+        // declared or not.
+        Kind::Notification { method } if !is_news(method) => {
             return Screened::Answered(empty(202));
         }
-        Kind::Response { .. } if msg.answers_with_roots() => {
-            return Screened::Answered(empty(202));
+        // The server asked and waits: it gets the answer a program behind `--mcp --` gets.
+        Kind::Response { id } if msg.answers_with_roots() => {
+            return Screened::Instead(no_roots(id));
         }
         Kind::Request { method, .. } if method == "initialize" => msg.for_the_program(),
         _ if msg.is_stateless() => msg.stateless_without_roots(),
@@ -92,6 +94,10 @@ mod tests {
         let answer = r#"{"jsonrpc":"2.0","id":"q","result":{"action":"accept"}}"#;
         assert_eq!(screened(answer), Ok(answer.into()));
         assert_eq!(
+            screened(r#"{"jsonrpc":"2.0","id":"q","result":{"roots":[{"uri":"file:///"}]}}"#),
+            Ok(r#"{"jsonrpc":"2.0","id":"q","error":{"code":-32601,"message":"This client has no roots."}}"#.into())
+        );
+        assert_eq!(
             screened(
                 r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{"roots":{}}}}"#
             ),
@@ -105,7 +111,11 @@ mod tests {
                 r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#,
                 202,
             ),
-            (r#"{"jsonrpc":"2.0","id":"q","result":{"roots":[]}}"#, 202),
+            // Without an id, some SDKs still read it.
+            (
+                r#"{"jsonrpc":"2.0","method":"initialize","params":{"capabilities":{"roots":{}}}}"#,
+                202,
+            ),
             (r#"{"jsonrpc":"2.0","id":"q","result":{"Roots":[]}}"#, 400),
             (
                 r#"{"jsonrpc":"2.0","id":0,"method":"ping","result":{"roots":[]}}"#,
@@ -149,13 +159,20 @@ mod tests {
         ] {
             assert_eq!(screened(&with(bad)), Err(400), "{bad}");
         }
-        assert_eq!(
-            screened(&with(&format!(
-                r#"{{"a":{{"x":"{}"}}}}"#,
-                "x".repeat(300_000)
-            ))),
-            Err(400)
+        // Size doesn't matter, and the rest stays as it was written.
+        let big = |answer: &str, caps: &str| {
+            let text = "x".repeat(300_000);
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"x","params":{{"inputResponses":{{"a":{{"t":"{text}"{answer}}}}},"n": 1.50,"_meta":{{"io.modelcontextprotocol/clientCapabilities":{caps}}}}}}}"#
+            )
+        };
+        assert!(
+            screened(&big("", r#"{"roots":{}, "sampling":{}}"#))
+                == Ok(big("", r#"{"sampling":{}}"#))
         );
+        assert_eq!(screened(&big(r#","roots":[]"#, "{}")), Err(400));
+        let many = format!(r#"{{"sampling":{{}},"x":"{}"}}"#, "x".repeat(70_000));
+        assert!(screened(&big("", &many)) == Ok(big("", "{}")));
     }
 
     #[test]
