@@ -135,7 +135,7 @@ pub fn after_close(
             // the dashboard's `tunnelCloseReason`: name all three rather than guess.
             4004 => Next::Exit(
                 exit::REFUSED,
-                "AuthProxy disconnected this connector (a key was revoked, or the site was disabled or switched to a public URL)."
+                "AuthProxy ended this tunnel: the share was stopped, the site was turned off, deleted or given a public URL, or a key was revoked."
                     .into(),
             ),
             4006 => Next::Exit(exit::REFUSED, "The site was deleted.".into()),
@@ -547,11 +547,12 @@ mod tests {
         match after_close(4004, true, &mut p, &mut a, false) {
             Next::Exit(exit::REFUSED, m) => {
                 // 4004 covers a revoked key, a disabled site and a switch to a public URL.
-                assert!(m.contains("AuthProxy disconnected this connector"), "{m}");
+                assert!(m.contains("AuthProxy ended this tunnel"), "{m}");
                 for cause in [
                     "a key was revoked",
-                    "the site was disabled",
-                    "switched to a public URL",
+                    "the share was stopped",
+                    "turned off, deleted",
+                    "given a public URL",
                 ] {
                     assert!(m.contains(cause), "{m} lacks {cause}");
                 }
