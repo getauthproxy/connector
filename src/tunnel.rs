@@ -33,10 +33,10 @@ use crate::ws::{self, Message, WsReader, WsWriter};
 use crate::wsleg::{self, ClosedBy, Down, UpEvent};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The per-stream window (§3.5): at most this many response bytes wait for credit per stream.
 const STREAM_BUFFER: usize = 256 * 1024;
@@ -226,21 +226,136 @@ pub struct Session {
     pub goaway_code: Option<u16>,
 }
 
+/// At least this often, whatever WELCOME says: a connection can die without a word (another Wi-Fi, a sleep, a
+/// proxy that goes away), and until then visitors get errors.
+const MAX_PING_EVERY: Duration = Duration::from_secs(20);
+/// After a ping, silence for this long means that the connection is dead. A phone that changes cells can pause for
+/// more than ten seconds, and a tunnel that works must never be cut.
+const PING_GRACE: Duration = Duration::from_secs(15);
+/// Frames arrive but no answer to our pings, for this long: what we send doesn't arrive.
+const PONG_GRACE: Duration = Duration::from_secs(65);
+/// A ping waits behind the data sent before it, and its answer behind the data that arrives. The slowest links we
+/// make room for, in bytes per second.
+const SLOW_UPLOAD: u64 = 16 * 1024;
+const SLOW_DOWNLOAD: u64 = 64 * 1024;
+/// No more than this waits in the buffers between us and the relay.
+const MAX_BUFFERED: u64 = 4 * 1024 * 1024;
+/// How often the loop looks at the clock, to notice that the computer slept.
+const SLEEP_CHECK: Duration = Duration::from_secs(5);
+
 #[derive(Debug, PartialEq)]
 enum Keepalive {
     Wait,
     Ping,
-    /// Two pings went unanswered (§3.6): the connection is dead.
     Dead,
 }
 
-fn keepalive(now: Instant, next_ping: Instant, last_pong: Instant, every: Duration) -> Keepalive {
-    if now < next_ping {
-        Keepalive::Wait
-    } else if now.duration_since(last_pong) > every * 2 + Duration::from_secs(5) {
-        Keepalive::Dead
-    } else {
-        Keepalive::Ping
+/// What the reader's thread saw. Written there: a slow write holds the session's thread up, and what came meanwhile
+/// still waits in the channel.
+#[derive(Default)]
+struct Heard {
+    bytes: AtomicU64,
+    /// Text messages: only the answers to our pings are text (§3.6).
+    pongs: AtomicU64,
+}
+
+/// Is the relay still there? (§3.6)
+struct Liveness {
+    every: Duration,
+    next_ping: Instant,
+    heard: Arc<Heard>,
+    /// `heard.bytes` at the last check, and at the last pong.
+    bytes_seen: u64,
+    bytes_at_pong: u64,
+    pongs_seen: u64,
+    last_pong: Instant,
+    /// The first ping sent since anything arrived.
+    unanswered: Option<Instant>,
+    /// Bytes sent on this connection; its value at each ping without a pong yet, and at the last one that got it.
+    /// The difference is all that can still be on its way.
+    sent: u64,
+    pings: VecDeque<u64>,
+    delivered: u64,
+    seen: (Instant, SystemTime),
+}
+
+impl Liveness {
+    fn new(now: Instant, wall: SystemTime) -> Liveness {
+        Liveness {
+            every: MAX_PING_EVERY,
+            next_ping: now + MAX_PING_EVERY,
+            heard: Arc::default(),
+            bytes_seen: 0,
+            bytes_at_pong: 0,
+            pongs_seen: 0,
+            last_pong: now,
+            unanswered: None,
+            sent: 0,
+            pings: VecDeque::new(),
+            delivered: 0,
+            seen: (now, wall),
+        }
+    }
+
+    fn set_interval(&mut self, seconds: u32, now: Instant) {
+        let every = Duration::from_secs(u64::from(seconds.max(5))).min(MAX_PING_EVERY);
+        if every != self.every {
+            self.every = every;
+            self.next_ping = now + every;
+        }
+    }
+
+    /// The time the data on its way may need, at worst.
+    fn upload_time(&self) -> Duration {
+        Duration::from_secs((self.sent - self.delivered).min(MAX_BUFFERED) / SLOW_UPLOAD)
+    }
+
+    fn listen(&mut self, now: Instant) {
+        let bytes = self.heard.bytes.load(Ordering::Relaxed);
+        let pongs = self.heard.pongs.load(Ordering::Relaxed);
+        if bytes != self.bytes_seen {
+            self.bytes_seen = bytes;
+            self.unanswered = None;
+        }
+        if pongs != self.pongs_seen {
+            for _ in self.pongs_seen..pongs {
+                self.delivered = self.pings.pop_front().unwrap_or(self.delivered);
+            }
+            self.pongs_seen = pongs;
+            self.last_pong = now;
+            self.bytes_at_pong = bytes;
+        }
+    }
+
+    /// When to look again.
+    fn wait(&self, now: Instant) -> Duration {
+        let dead_at = self.unanswered.map(|t| t + PING_GRACE + self.upload_time());
+        let next = dead_at.map_or(self.next_ping, |d| d.min(self.next_ping));
+        next.saturating_duration_since(now).min(SLEEP_CHECK)
+    }
+
+    fn check(&mut self, now: Instant, wall: SystemTime) -> Keepalive {
+        let (then, wall_then) = std::mem::replace(&mut self.seen, (now, wall));
+        // The monotonic clock stands still while the computer sleeps, the other one doesn't.
+        let slept = wall
+            .duration_since(wall_then)
+            .is_ok_and(|d| d > now.duration_since(then) + PING_GRACE);
+        self.listen(now);
+        let upload = self.upload_time();
+        let download = Duration::from_secs((self.bytes_seen - self.bytes_at_pong) / SLOW_DOWNLOAD);
+        let silent = self
+            .unanswered
+            .is_some_and(|t| now.duration_since(t) > PING_GRACE + upload);
+        if silent || now.duration_since(self.last_pong) > PONG_GRACE + upload + download {
+            Keepalive::Dead
+        } else if now >= self.next_ping || slept && self.unanswered.is_none() {
+            self.next_ping = now + self.every;
+            self.unanswered.get_or_insert(now);
+            self.pings.push_back(self.sent);
+            Keepalive::Ping
+        } else {
+            Keepalive::Wait
+        }
     }
 }
 
@@ -605,11 +720,21 @@ pub fn run(
     }
 
     let reader_tx = tx.clone();
+    let liveness = Liveness::new(Instant::now(), SystemTime::now());
+    let heard = liveness.heard.clone();
     let reader_thread = std::thread::Builder::new()
         .name("relay-reader".into())
         .spawn(move || loop {
             match reader.read_message() {
                 Ok(m) => {
+                    let n = match &m {
+                        Message::Binary(b) => b.len() as u64,
+                        _ => 1,
+                    };
+                    if matches!(m, Message::Text(_)) {
+                        heard.pongs.fetch_add(1, Ordering::Relaxed);
+                    }
+                    heard.bytes.fetch_add(n, Ordering::Relaxed);
                     let close = matches!(m, Message::Close(..));
                     if reader_tx.send(Input::Ws(m)).is_err() || close {
                         return;
@@ -633,6 +758,7 @@ pub fn run(
         public: None,
         goaway_code: None,
         pacer: Pacer::new(Instant::now()),
+        liveness,
     };
     let outcome = s.run(&rx, on_welcome);
 
@@ -684,6 +810,7 @@ struct SessionThread<'a> {
     public: Option<Public>,
     goaway_code: Option<u16>,
     pacer: Pacer,
+    liveness: Liveness,
 }
 
 enum Step {
@@ -713,9 +840,6 @@ impl SessionThread<'_> {
         }
 
         let started = Instant::now();
-        let mut ping_every = Duration::from_secs(30);
-        let mut next_ping = Instant::now() + ping_every;
-        let mut last_pong = Instant::now();
         let mut shutdown_deadline: Option<Instant> = None;
 
         loop {
@@ -726,7 +850,7 @@ impl SessionThread<'_> {
             } else if self.welcome.is_none() {
                 (started + WELCOME_TIMEOUT).saturating_duration_since(now)
             } else {
-                next_ping.saturating_duration_since(now)
+                self.liveness.wait(now)
             };
             // Data waiting for the frame rate wakes the loop when it may go.
             let wait = self.pacer.wait(now).map_or(wait, |p| wait.min(p));
@@ -741,7 +865,7 @@ impl SessionThread<'_> {
                     shutdown_deadline = Some(Instant::now() + SHUTDOWN_GRACE);
                     Step::Continue
                 }
-                Ok(input) => self.handle(input, &mut last_pong),
+                Ok(input) => self.handle(input),
                 Err(RecvTimeoutError::Timeout) => {
                     let now = Instant::now();
                     if shutdown_deadline.is_some() {
@@ -771,22 +895,15 @@ impl SessionThread<'_> {
                 return Outcome::Lost(e);
             }
             if let Some(w) = &self.welcome {
-                let p = Duration::from_secs(u64::from(w.ping_seconds.clamp(5, 300)));
-                if p != ping_every {
-                    ping_every = p;
-                    next_ping = Instant::now() + ping_every;
-                }
+                self.liveness.set_interval(w.ping_seconds, Instant::now());
             }
             // §3.6 keepalive, checked on every turn: a busy connection never times out of
             // `recv_timeout`, and must keep pinging (the relay closes 4008 after 75 s silence).
             if self.welcome.is_some() && shutdown_deadline.is_none() {
-                match keepalive(Instant::now(), next_ping, last_pong, ping_every) {
+                match self.liveness.check(Instant::now(), SystemTime::now()) {
                     Keepalive::Wait => {}
-                    Keepalive::Dead => {
-                        return Outcome::Lost("the relay stopped answering keepalives".into())
-                    }
+                    Keepalive::Dead => return Outcome::Lost("the relay stopped answering".into()),
                     Keepalive::Ping => {
-                        next_ping = Instant::now() + ping_every;
                         if let Err(e) = self.writer.text(&self.engine.keepalive_text()) {
                             return Outcome::Lost(e.to_string());
                         }
@@ -828,6 +945,7 @@ impl SessionThread<'_> {
                     f.len()
                 ));
             }
+            self.liveness.sent += f.len() as u64;
             self.writer.binary(&f).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -847,7 +965,7 @@ impl SessionThread<'_> {
         self.flush_frames()
     }
 
-    fn handle(&mut self, input: Input, last_pong: &mut Instant) -> Step {
+    fn handle(&mut self, input: Input) -> Step {
         match input {
             Input::Ws(Message::Binary(b)) => {
                 if log::debug_enabled() && b.len() >= 8 {
@@ -861,9 +979,6 @@ impl SessionThread<'_> {
                 self.engine.receive(&b)
             }
             Input::Ws(Message::Text(t)) => {
-                if self.engine.is_keepalive_answer(&t) {
-                    *last_pong = Instant::now();
-                }
                 self.engine.receive_text(&t);
             }
             Input::Ws(Message::Ping(p)) => {
@@ -1636,6 +1751,18 @@ fn public_location(
     Some(format!("{public_origin}{path}").into_bytes())
 }
 
+/// A Next.js server action redirects with this header on a 200, as `<address>;push` or `;replace`: the browser code of
+/// the page follows it as it would a `Location`.
+fn action_redirect(value: &[u8], map: impl Fn(&[u8]) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let kind = [&b";push"[..], b";replace"]
+        .into_iter()
+        .find(|k| value.ends_with(k))
+        .unwrap_or_default();
+    let mut mapped = map(&value[..value.len() - kind.len()])?;
+    mapped.extend_from_slice(kind);
+    Some(mapped)
+}
+
 /// The response head for the relay: lowercase names, hop-by-hop and `content-length` dropped,
 /// plus anything the response's own `connection` header lists.
 pub fn relay_response_head(status: u16, headers: Vec<Header>) -> ResponseHead {
@@ -2054,18 +2181,15 @@ impl Worker {
                     "your app answered {status} to a form from your site's own pages. If it refused the form's address (Rails, SvelteKit and some Django apps do), use --host-header preserve. Shown once. See https://authproxy.app/docs/tunnel#host-and-origin-headers"
                 ));
             }
-            for (_, v) in relay_head
-                .headers
-                .iter_mut()
-                .filter(|(k, _)| k == b"location")
-            {
-                if let Some(l) = public_location(
-                    v,
-                    t,
-                    &public.origin,
-                    (&self.head.method, &self.head.target),
-                    status,
-                ) {
+            let asked = (self.head.method.as_str(), self.head.target.as_str());
+            for (k, v) in relay_head.headers.iter_mut() {
+                let map = |l: &[u8]| public_location(l, t, &public.origin, asked, status);
+                let mapped = match k.as_slice() {
+                    b"location" => map(v),
+                    b"x-action-redirect" => action_redirect(v, map),
+                    _ => None,
+                };
+                if let Some(l) = mapped {
                     *v = l;
                 }
             }
@@ -2692,6 +2816,20 @@ mod tests {
         ] {
             assert_eq!(map("3000", from, "POST"), None, "{from}");
         }
+        // The same for a server action's redirect, which keeps how it navigates.
+        let action = |v: &str| {
+            let map = |l: &[u8]| map("3000", std::str::from_utf8(l).unwrap(), "POST");
+            action_redirect(v.as_bytes(), |l| map(l).map(String::into_bytes))
+                .map(|v| String::from_utf8(v).unwrap())
+        };
+        for kind in [";push", ";replace", ""] {
+            assert_eq!(
+                action(&format!("https://localhost:3000/a;b{kind}")),
+                Some(format!("{PUB}/a;b{kind}"))
+            );
+        }
+        assert_eq!(action("/done;push"), None);
+        assert_eq!(action("https://evil.example/;push"), None);
         // A name in front of the host (built here: a secret scanner takes the whole URL for a password).
         let named = ["http://localhost:3000", "evil.example/x"].join("@");
         assert_eq!(map("3000", &named, "POST"), None);
@@ -2781,24 +2919,83 @@ mod tests {
         assert!(!t.join().unwrap());
     }
 
+    /// Seconds after which a connection is given up, within `for_secs`. Each second the app sends `sends` bytes if
+    /// there is room, the link carries `up` of what waits (at most `buffer`), and `down(second)` bytes arrive. A
+    /// ping is answered once all that was sent before it has gone, unless `up` is 0.
+    fn given_up(
+        sends: u64,
+        up: u64,
+        buffer: u64,
+        down: impl Fn(u64) -> u64,
+        for_secs: u64,
+    ) -> Option<u64> {
+        let (t0, w0) = (Instant::now(), SystemTime::now());
+        let mut l = Liveness::new(t0, w0);
+        let (mut gone, mut pings) = (0, VecDeque::new());
+        for n in 1..for_secs {
+            gone = (gone + up).min(l.sent);
+            l.sent += sends.min(buffer.saturating_sub(l.sent - gone));
+            while up > 0 && pings.front().is_some_and(|at| *at <= gone) {
+                pings.pop_front();
+                l.heard.pongs.fetch_add(1, Ordering::Relaxed);
+                l.heard.bytes.fetch_add(1, Ordering::Relaxed);
+            }
+            l.heard.bytes.fetch_add(down(n), Ordering::Relaxed);
+            match l.check(t0 + Duration::from_secs(n), w0 + Duration::from_secs(n)) {
+                Keepalive::Dead => return Some(n),
+                Keepalive::Ping => pings.push_back(l.sent),
+                Keepalive::Wait => {}
+            }
+        }
+        None
+    }
+
     #[test]
-    fn keepalive_schedule() {
-        let t0 = Instant::now();
-        let every = Duration::from_secs(30);
-        assert_eq!(keepalive(t0, t0 + every, t0, every), Keepalive::Wait);
-        assert_eq!(
-            keepalive(t0 + every, t0 + every, t0, every),
-            Keepalive::Ping
-        );
-        // One missed pong is fine; two (plus slack) is dead.
-        assert_eq!(
-            keepalive(t0 + every * 2, t0 + every * 2, t0, every),
-            Keepalive::Ping
-        );
-        assert_eq!(
-            keepalive(t0 + every * 3, t0 + every * 3, t0, every),
-            Keepalive::Dead
-        );
+    fn a_silent_connection_is_dead_soon_after_a_ping() {
+        // Pinged after 20 s, though WELCOME says 30, and given up 15 s later.
+        assert_eq!(given_up(0, 0, 0, |_| 0, 200), Some(36));
+        // Frames arrive but no pong does: our own direction is dead.
+        assert_eq!(given_up(0, 0, 0, |_| 100, 200), Some(66));
+        // It works, and nobody uses it.
+        assert_eq!(given_up(0, 1000, 0, |_| 0, 2000), None);
+        let mut l = Liveness::new(Instant::now(), SystemTime::now());
+        l.set_interval(30, Instant::now());
+        assert_eq!(l.every, MAX_PING_EVERY);
+    }
+
+    #[test]
+    fn a_slow_link_that_is_full_is_not_a_dead_connection() {
+        const K: u64 = 1024;
+        // Uploads that never end, over 0.25 to 8 Mbit/s, with nothing else heard from the relay.
+        for up in [32 * K, 64 * K, 128 * K, K * K] {
+            for buffer in [256 * K, 640 * K, 4096 * K] {
+                assert_eq!(
+                    given_up(u64::MAX, up, buffer, |_| 0, 2000),
+                    None,
+                    "{up} {buffer}"
+                );
+                assert_eq!(given_up(u64::MAX, up, buffer, |n| n % 7 * 50, 2000), None);
+            }
+        }
+        // The upload ends and the link is dead: noticed all the same, a while later.
+        assert!(given_up(300 * K, 0, 600 * K, |_| 0, 2000).is_some_and(|n| n < 120));
+        assert!(given_up(u64::MAX, 0, 4096 * K, |_| 0, 2000).is_some());
+        // An answer that waits behind a large download.
+        assert_eq!(given_up(0, 0, 0, |_| 128 * K, 1000), None);
+    }
+
+    #[test]
+    fn a_computer_that_slept_asks_at_once() {
+        let (t0, w0) = (Instant::now(), SystemTime::now());
+        let s = Duration::from_secs;
+        let mut l = Liveness::new(t0, w0);
+        assert!(l.wait(t0) <= s(5));
+        assert_eq!(l.check(t0 + s(5), w0 + s(5)), Keepalive::Wait);
+        assert_eq!(l.check(t0 + s(6), w0 + s(3600)), Keepalive::Ping);
+        assert_eq!(l.check(t0 + s(22), w0 + s(3616)), Keepalive::Dead);
+        // A clock set back is no sleep.
+        let mut l = Liveness::new(t0, w0);
+        assert_eq!(l.check(t0 + s(5), w0 - s(3600)), Keepalive::Wait);
     }
 
     /// Takes up to `n` data frames at `now`, a fresh round per stream turn; returns how many went.
