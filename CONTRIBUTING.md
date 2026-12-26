@@ -93,6 +93,9 @@ images current (preset in getauthproxy/.github).
 Don't bump the version or edit `CHANGELOG.md` yourself: release-plz does it in the release pull
 request, from the Conventional Commit titles (see "Releases" in the README).
 
+A release is published only once CI's `installer (macos-15)` job has passed on its commit. If GitHub had no macOS machine in
+time, the release run stops with a draft: run CI's failed jobs on that commit again, then the release run's failed jobs.
+
 Version bumps here, including while the version is `0.x` (`features_always_increment_minor` in
 `release-plz.toml`):
 
