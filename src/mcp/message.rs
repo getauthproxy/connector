@@ -166,19 +166,18 @@ impl Message {
             })
     }
 
-    /// An `initialize` as the program may see it: the fields we know, and among the capabilities not `roots`.
+    /// An `initialize` as the program may see it: only what we have looked at. A caller never says anything about this
+    /// computer.
     ///
-    /// Roots are folders of the client's computer. A program that speaks stdio believes that this is its own computer,
-    /// and some (the reference file server) then open them instead of the folder on their command line. Here the client
-    /// is somewhere else, and it must not choose what is open on this computer.
-    pub fn without_roots(self) -> Result<Message, Invalid> {
-        const CAPABILITIES: [&str; 5] = [
-            "sampling",
-            "elicitation",
-            "tasks",
-            "extensions",
-            "experimental",
-        ];
+    /// Above all not `roots`, which are folders of the client's computer. A program that speaks stdio believes that this
+    /// is its own computer, and some (the reference file server) then open them instead of the folder on their command
+    /// line. What passes:
+    /// - `sampling` and `elicitation`: the program may ask the caller's model or the caller. The questions go out to
+    ///   somebody who can use all of the program anyway, and the answers say nothing about this computer;
+    /// - the client's name and version, which programs use for its quirks.
+    ///
+    /// Other capabilities (`tasks`, `extensions`, `experimental`, any to come) stay off until somebody has looked.
+    pub fn for_the_program(self) -> Result<Message, Invalid> {
         let text = std::str::from_utf8(&self.raw).map_err(|_| Invalid::NotJson)?;
         let whole = json::parse(text).map_err(|_| Invalid::NotJson)?;
         let pick = |from: Option<&Json>, names: &[&str]| {
@@ -190,15 +189,19 @@ impl Message {
             )
         };
         let params = whole.get("params");
-        let mut clean = pick(params, &["protocolVersion", "capabilities", "clientInfo"]);
-        if let Json::Obj(fields) = &mut clean {
-            for (k, v) in fields.iter_mut().filter(|(k, _)| k == "capabilities") {
-                *v = pick(params.and_then(|p| p.get(k)), &CAPABILITIES);
-            }
+        let part = |name: &str, names: &[&str]| {
+            let from = params?.get(name)?;
+            Some((name.to_string(), pick(Some(from), names)))
+        };
+        let mut clean = vec![];
+        if let Some(v) = params.and_then(|p| p.get("protocolVersion")) {
+            clean.push(("protocolVersion".to_string(), v.clone()));
         }
+        clean.extend(part("capabilities", &["sampling", "elicitation"]));
+        clean.extend(part("clientInfo", &["name", "version"]));
         let mut message = pick(Some(&whole), &["jsonrpc", "id", "method"]);
         if let Json::Obj(fields) = &mut message {
-            fields.push(("params".into(), clean));
+            fields.push(("params".into(), Json::Obj(clean)));
         }
         Ok(Message {
             raw: message.to_compact().into_bytes(),
@@ -322,15 +325,15 @@ mod tests {
     #[test]
     fn an_initialize_loses_its_roots_and_what_we_do_not_know() {
         let clean = |s: &str| {
-            let m = parse(s.as_bytes()).unwrap().without_roots().unwrap();
+            let m = parse(s.as_bytes()).unwrap().for_the_program().unwrap();
             assert_eq!(parse(&m.raw).unwrap().kind, m.kind);
             String::from_utf8(m.raw).unwrap()
         };
         assert_eq!(
             clean(
                 r#"{"jsonrpc":"2.0","x":1,"id":"a","method":"initialize","params":{"protocolVersion":"2025-06-18","y":[],
-                "capabilities":{"roots":{"listChanged":true},"Roots":{},"sampling":{},"elicitation":{"url":{}},"roots2":1},
-                "clientInfo":{"name":"n","version":"1.50"}}}"#
+                "capabilities":{"roots":{"listChanged":true},"Roots":{},"sampling":{},"elicitation":{"url":{}},"roots2":1,"tasks":{},"extensions":{"x":{}},"experimental":{"roots":{}}},
+                "clientInfo":{"name":"n","version":"1.50","cwd":"/"}}}"#
             ),
             r#"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"sampling":{},"elicitation":{"url":{}}},"clientInfo":{"name":"n","version":"1.50"}}}"#
         );

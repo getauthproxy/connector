@@ -353,7 +353,7 @@ impl Session {
                     p.outbox.push(msg.event());
                 }
             }
-            // Answered here, never by the caller: see [`Message::without_roots`].
+            // Answered here, never by the caller: see [`Message::for_the_program`].
             Kind::Request { id, method } if method == "roots/list" => {
                 if let Some(p) = &r.process {
                     p.send(message::error(id, -32601, "This client has no roots."));
@@ -1065,7 +1065,7 @@ impl Bridge {
         let Some(id) = new_id() else {
             return refuse(500, "null", -32603, "No random numbers.");
         };
-        let Ok(msg) = msg.without_roots() else {
+        let Ok(msg) = msg.for_the_program() else {
             return refuse(400, "null", -32700, "Invalid message: not valid JSON.");
         };
         let s = Session::new(id.clone(), req.caller(), msg);
