@@ -60,6 +60,8 @@ OPTIONS
   --mcp -- <program> …    Instead of --to: run this program for each MCP session and serve it at
                           /mcp. Whoever may sign in to the site can use all it can do, with your
                           rights and files. No port is opened
+  --to <url> --mcp        For an MCP server that speaks HTTP: a caller never tells it which folders
+                          to open (MCP roots). Everything else passes as it is
   --mcp-max <n>           With --mcp: how many programs may run at once (default 8, at most 64)
   --takeover              Replace another connector that holds this site
   --local-insecure-tls    Don't verify the local target's certificate (local leg only)
@@ -304,6 +306,12 @@ fn run_config(o: &Opts, target: Option<Target>) -> Result<RunConfig, AppError> {
             Target::parse(&raw).map_err(AppError::Usage)?
         }
     };
+    if o.mcp && !o.command.is_empty() {
+        return Err(AppError::Usage(
+            "With --mcp, give a server's address (--to) or a program (after `--`), not both."
+                .into(),
+        ));
+    }
     let mode = o.host_header.clone().or_else(|| {
         std::env::var("AUTHPROXY_CONNECTOR_HOST_HEADER")
             .ok()
@@ -323,7 +331,11 @@ fn run_config(o: &Opts, target: Option<Target>) -> Result<RunConfig, AppError> {
         log::warn("--local-insecure-tls has no effect on an http:// target.");
     }
     Ok(RunConfig {
-        local: Local::Http(target),
+        local: if o.mcp {
+            Local::McpHttp(target, Default::default())
+        } else {
+            Local::Http(target)
+        },
         host_mode,
         local_insecure_tls: o.local_insecure_tls,
         access_log: !o.quiet,
@@ -333,9 +345,9 @@ fn run_config(o: &Opts, target: Option<Target>) -> Result<RunConfig, AppError> {
 
 /// `--mcp`: the program is found now, and started once by [`cmd_run`] before the tunnel opens.
 fn mcp_bridge(o: &Opts, ctl: &Arc<Control>) -> Result<Arc<Bridge>, AppError> {
-    if o.to.is_some() || o.host_header.is_some() || o.local_insecure_tls {
+    if o.host_header.is_some() || o.local_insecure_tls {
         return Err(AppError::Usage(
-            "--to, --host-header and --local-insecure-tls are for an app that speaks HTTP, not for --mcp."
+            "--host-header and --local-insecure-tls are for an app that speaks HTTP, not for --mcp."
                 .into(),
         ));
     }
@@ -372,10 +384,13 @@ fn cmd_run(
     http: &Http,
     deps: &Deps,
 ) -> Result<i32, AppError> {
-    let bridge = if o.mcp {
+    // With `--to`, the server speaks HTTP itself.
+    let bridge = if o.mcp && o.to.is_none() {
         Some(mcp_bridge(o, &deps.ctl)?)
     } else if o.mcp_max.is_some() {
-        return Err(AppError::Usage("--mcp-max goes with --mcp.".into()));
+        return Err(AppError::Usage(
+            "--mcp-max goes with --mcp and a program.".into(),
+        ));
     } else {
         None
     };
@@ -697,7 +712,10 @@ mod tests {
         }
         assert!(bridge("run --mcp").is_err(), "no program");
         assert!(bridge("run --mcp -- no-such-program-here").is_err());
-        assert!(bridge("run --mcp --to http://localhost:1 -- x").is_err());
+        let http = |s: &str| run_config(&parse(&args(s)).unwrap(), None);
+        assert!(http("run --mcp --to http://localhost:1 -- x").is_err());
+        let c = http("run --mcp --to http://localhost:1").unwrap();
+        assert!(matches!(c.local, Local::McpHttp(..)));
         // The CLI looks for this before it creates a site.
         assert!(HELP.contains("--mcp"));
     }

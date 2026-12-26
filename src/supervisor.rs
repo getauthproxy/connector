@@ -382,7 +382,7 @@ impl Supervisor<'_> {
                     let target = self.cfg.local.to_string();
                     let path = match self.cfg.local {
                         Local::Mcp(_) => "/mcp",
-                        Local::Http(_) => "",
+                        Local::Http(_) | Local::McpHttp(..) => "",
                     };
                     let mut welcomed_at: Option<Instant> = None;
                     let is_first = first;

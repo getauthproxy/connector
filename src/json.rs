@@ -215,7 +215,7 @@ pub fn parse(input: &str) -> Result<Json, ()> {
 }
 
 /// Without regard to case, as Go compares names: `ſ` is an `s` there, and the Kelvin sign a `k`.
-fn fold(key: &str) -> String {
+pub fn fold(key: &str) -> String {
     key.to_lowercase().replace('ſ', "s")
 }
 
@@ -242,17 +242,37 @@ pub fn parse_fields(text: &str, keep: &[&[&str]]) -> Result<Json, ()> {
     }
 }
 
-/// The members of an object that are named in `names`, as they were written. Nothing is lenient here, unlike in
-/// [`parse`]: what another program reads must be what we read, so raw control characters in strings, numbers such as
-/// `007` or `1.`, and a name given twice or with other capitals are errors.
+/// The members of an object that are named in `names`, as they were written. A name given twice or with other capitals is
+/// an error, as is what [`each_member`] refuses.
 #[allow(clippy::result_unit_err)]
 pub fn members<'t, 'n>(text: &'t str, names: &[&'n str]) -> Result<Vec<(&'n str, &'t str)>, ()> {
+    let mut found: Vec<(&str, &str)> = Vec::new();
+    each_member(text, |key, value| {
+        let folded = fold(key);
+        if let Some(name) = names.iter().find(|n| fold(n) == folded) {
+            if *name != key || found.iter().any(|(n, _)| n == name) {
+                return Err(());
+            }
+            found.push((name, value));
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Shows each member of an object, its value as it was written, and keeps none. Nothing is lenient here, unlike in
+/// [`parse`]: what another program reads must be what we read, so raw control characters in strings and numbers such as
+/// `007` or `1.` are errors.
+#[allow(clippy::result_unit_err)]
+pub fn each_member<'t>(
+    text: &'t str,
+    mut see: impl FnMut(&str, &'t str) -> Result<(), ()>,
+) -> Result<(), ()> {
     let mut p = Parser {
         b: text.as_bytes(),
         i: 0,
         strict: true,
     };
-    let mut found: Vec<(&str, &str)> = Vec::new();
     p.skip_ws();
     if p.peek() != Some(b'{') {
         return Err(());
@@ -267,13 +287,7 @@ pub fn members<'t, 'n>(text: &'t str, names: &[&'n str]) -> Result<Vec<(&'n str,
             p.skip_ws();
             let start = p.i;
             p.skip_value()?;
-            let folded = fold(&key);
-            if let Some(name) = names.iter().find(|n| fold(n) == folded) {
-                if *name != key || found.iter().any(|(n, _)| n == name) {
-                    return Err(());
-                }
-                found.push((name, &text[start..p.i]));
-            }
+            see(&key, &text[start..p.i])?;
             if p.parse_separator(b'}')? {
                 break;
             }
@@ -281,7 +295,7 @@ pub fn members<'t, 'n>(text: &'t str, names: &[&'n str]) -> Result<Vec<(&'n str,
     }
     p.skip_ws();
     if p.i == p.b.len() {
-        Ok(found)
+        Ok(())
     } else {
         Err(())
     }
@@ -290,7 +304,7 @@ pub fn members<'t, 'n>(text: &'t str, names: &[&'n str]) -> Result<Vec<(&'n str,
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
-    /// See [`members`].
+    /// See [`each_member`].
     strict: bool,
 }
 

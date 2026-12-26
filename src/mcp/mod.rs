@@ -22,6 +22,7 @@
 mod message;
 mod outbox;
 mod process;
+pub mod screen;
 
 pub use message::MAX_MESSAGE;
 pub use outbox::Next;
@@ -356,7 +357,7 @@ impl Session {
             // Answered here, never by the caller: see [`Message::for_the_program`].
             Kind::Request { id, method } if method == "roots/list" => {
                 if let Some(p) = &r.process {
-                    p.send(message::error(id, -32601, "This client has no roots."));
+                    p.send(message::no_roots(id));
                 }
             }
             kind => {
@@ -452,17 +453,35 @@ pub struct Bridge {
     failed_starts: Mutex<u32>,
     /// We are asking the program ourselves whether it still works.
     checking: AtomicBool,
-    /// Large request bodies held in memory now, by caller.
-    large: Mutex<HashMap<String, usize>>,
+    pub large: LargeBodies,
     fatal: Mutex<Option<String>>,
 }
 
+/// Large request bodies held in memory now, by caller.
+#[derive(Debug, Clone, Default)]
+pub struct LargeBodies(Arc<Mutex<HashMap<String, usize>>>);
+
 /// The right to hold one large body in memory.
-pub struct LargeBody(Arc<Bridge>, String);
+pub struct LargeBody(LargeBodies, String);
+
+impl LargeBodies {
+    /// `None` when too many are held.
+    pub fn hold(&self, req: &Request) -> Option<LargeBody> {
+        let caller = req.caller();
+        let mut large = lock(&self.0);
+        let all: usize = large.values().sum();
+        let own = large.get(&caller).copied().unwrap_or(0);
+        if all >= MAX_LARGE_BODIES || own >= MAX_LARGE_BODIES_EACH {
+            return None;
+        }
+        large.insert(caller.clone(), own + 1);
+        Some(LargeBody(self.clone(), caller))
+    }
+}
 
 impl Drop for LargeBody {
     fn drop(&mut self) {
-        let mut large = lock(&self.0.large);
+        let mut large = lock(&self.0 .0);
         if let Some(n) = large.get_mut(&self.1) {
             *n -= 1;
             if *n == 0 {
@@ -494,7 +513,7 @@ impl Bridge {
             room: Condvar::new(),
             failed_starts: Mutex::new(0),
             checking: AtomicBool::new(false),
-            large: Mutex::new(HashMap::new()),
+            large: LargeBodies::default(),
             fatal: Mutex::new(None),
         });
         let weak = Arc::downgrade(&b);
@@ -884,19 +903,6 @@ impl Bridge {
         self.session(req).map(|_| MAX_MESSAGE)
     }
 
-    /// The right to hold a large body; `None` when too many are held.
-    pub fn large_body(self: &Arc<Self>, req: &Request) -> Option<LargeBody> {
-        let caller = req.caller();
-        let mut large = lock(&self.large);
-        let all: usize = large.values().sum();
-        let own = large.get(&caller).copied().unwrap_or(0);
-        if all >= MAX_LARGE_BODIES || own >= MAX_LARGE_BODIES_EACH {
-            return None;
-        }
-        large.insert(caller.clone(), own + 1);
-        Some(LargeBody(self.clone(), caller))
-    }
-
     pub fn handle(self: &Arc<Self>, req: &Request) -> Reply {
         let max = match self.admit(req) {
             Ok(max) => max,
@@ -1162,7 +1168,10 @@ impl Bridge {
     }
 
     fn notification(self: &Arc<Self>, s: &Arc<Session>, method: &str, msg: &Message) {
-        if method == "notifications/roots/list_changed" {
+        // Dropping the capability alone is not enough: the reference file server asks for roots when it hears this,
+        // whether the client declared them or not, and then opens what it is told.
+        // And what isn't news by its name (an `initialize` without an id) is somebody's trick.
+        if !message::is_news(method) {
             return;
         }
         let mut r = lock(&s.running);

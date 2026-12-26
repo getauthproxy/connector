@@ -15,6 +15,9 @@ pub const MAX_MESSAGE: usize = 10 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 /// A caller's `id` or `method`, at most.
 const MAX_NAME: usize = 1024;
+const MAX_CAPABILITIES: usize = 64 * 1024;
+/// The client capabilities a program hears of: see [`Message::for_the_program`].
+const CAPABILITIES: [&str; 2] = ["sampling", "elicitation"];
 
 #[derive(Debug, PartialEq)]
 pub enum Kind {
@@ -39,6 +42,8 @@ pub enum Invalid {
     /// An array of messages: only MCP 2025-03-26 had them.
     Batch,
     NotJsonRpc,
+    /// [`Message::stateless_without_roots`].
+    Roots,
 }
 
 impl Invalid {
@@ -48,6 +53,7 @@ impl Invalid {
             Invalid::TooDeep => "nested too deeply",
             Invalid::Batch => "batches are not supported",
             Invalid::NotJsonRpc => "not a JSON-RPC 2.0 message",
+            Invalid::Roots => "it answers with roots, which stay with the client",
         }
     }
 }
@@ -98,6 +104,7 @@ const FIELDS: &[&[&str]] = &[
     &["result", "protocolVersion"],
     &["result", "capabilities"],
     &["result", "serverInfo"],
+    &["result", "roots"],
     &["error", "message"],
 ];
 
@@ -267,7 +274,7 @@ impl Message {
         if let Some(v) = params.and_then(|p| p.get("protocolVersion")) {
             clean.push(("protocolVersion".to_string(), v.clone()));
         }
-        clean.extend(part("capabilities", &["sampling", "elicitation"]));
+        clean.extend(part("capabilities", &CAPABILITIES));
         clean.extend(part("clientInfo", &["name", "version"]));
         let mut message = pick(Some(&whole), &["jsonrpc", "id", "method"]);
         if let Json::Obj(fields) = &mut message {
@@ -275,6 +282,58 @@ impl Message {
         }
         Ok(Message {
             raw: message.to_compact().into_bytes(),
+            ..self
+        })
+    }
+
+    pub fn answers_with_roots(&self) -> bool {
+        self.json
+            .get("result")
+            .is_some_and(|r| r.get("roots").is_some())
+    }
+
+    /// For a server that speaks the version without sessions: the capabilities of [`Message::for_the_program`], and no
+    /// answer that is a list of roots. The rest stays as it is, whatever its size: only the capabilities are read.
+    pub fn stateless_without_roots(self) -> Result<Message, Invalid> {
+        const META: &str = "io.modelcontextprotocol/clientCapabilities";
+        let text = std::str::from_utf8(&self.raw).map_err(|_| Invalid::NotJson)?;
+        let member =
+            |of: Option<&'_ str>, name: &str| -> Result<Option<std::ops::Range<usize>>, Invalid> {
+                let Some(of) = of.filter(|v| v.starts_with('{')) else {
+                    return Ok(None);
+                };
+                let found = json::members(of, &[name]).map_err(|_| Invalid::NotJson)?;
+                Ok(found.first().map(|(_, v)| {
+                    // `v` is a part of `text`.
+                    let start = v.as_ptr() as usize - text.as_ptr() as usize;
+                    start..start + v.len()
+                }))
+            };
+        let at = |r: Option<std::ops::Range<usize>>| r.map(|r| &text[r]);
+        let params = at(member(Some(text), "params")?);
+        if let Some(answers) = at(member(params, "inputResponses")?) {
+            json::each_member(answers, |_, answer| {
+                json::each_member(answer, |k, _| {
+                    (json::fold(k) != "roots").then_some(()).ok_or(())
+                })
+            })
+            .map_err(|()| Invalid::Roots)?;
+        }
+        let meta = at(member(params, "_meta")?);
+        let Some(place) = member(meta, META)? else {
+            return Ok(self);
+        };
+        // Read whole up to a size only: past it, none passes.
+        let caps = Some(&text[place.clone()])
+            .filter(|c| c.len() <= MAX_CAPABILITIES)
+            .and_then(|c| json::parse(c).ok());
+        let kept = CAPABILITIES
+            .iter()
+            .filter_map(|n| Some((n.to_string(), caps.as_ref()?.get(n)?.clone())));
+        let kept = Json::Obj(kept.collect()).to_compact();
+        let raw = [&text[..place.start], &kept, &text[place.end..]].concat();
+        Ok(Message {
+            raw: raw.into_bytes(),
             ..self
         })
     }
@@ -296,6 +355,16 @@ pub fn event(line: &[u8]) -> Vec<u8> {
     out.extend_from_slice(line);
     out.extend_from_slice(b"\n\n");
     out
+}
+
+/// Whether a caller's notification may reach the program.
+pub fn is_news(method: &str) -> bool {
+    method.starts_with("notifications/") && method != "notifications/roots/list_changed"
+}
+
+/// What a server that asks for roots gets, always from us.
+pub fn no_roots(id: &str) -> Vec<u8> {
+    error(id, -32601, "This client has no roots.")
 }
 
 /// A JSON-RPC error. `id` is a [`Kind`] id (already JSON), or `null`.

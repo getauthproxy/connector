@@ -22,6 +22,7 @@
 use crate::config;
 use crate::http1::{self, BodyKind, ReadError, RequestFraming, ResponseReader, Target};
 use crate::log;
+use crate::mcp::screen::{self, Screened};
 use crate::mcp::{self, Bridge};
 use crate::net::{self, Closer};
 use crate::protocol::{
@@ -76,6 +77,8 @@ pub enum HostMode {
 pub enum Local {
     /// The `--to` origin, over HTTP/1.1.
     Http(Target),
+    /// `--to` with `--mcp`: the same, for an MCP server ([`screen`]).
+    McpHttp(Target, mcp::LargeBodies),
     /// `--mcp`: the owner's program, in this process ([`crate::mcp`]).
     Mcp(Arc<Bridge>),
 }
@@ -84,6 +87,7 @@ impl std::fmt::Display for Local {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Local::Http(t) => write!(f, "{}", t.origin()),
+            Local::McpHttp(t, _) => write!(f, "{} (MCP)", t.origin()),
             Local::Mcp(b) => write!(f, "{} (MCP over stdio)", b.name()),
         }
     }
@@ -1852,6 +1856,13 @@ pub fn cookie_drop_reason(set_cookie: &[u8]) -> Option<&'static str> {
     None
 }
 
+fn header_bytes(headers: mcp::Headers) -> Vec<Header> {
+    headers
+        .into_iter()
+        .map(|(k, v)| (k.as_bytes().to_vec(), v.into_bytes()))
+        .collect()
+}
+
 static COOKIE_WARNED: AtomicBool = AtomicBool::new(false);
 static FORM_HINTED: AtomicBool = AtomicBool::new(false);
 
@@ -1866,7 +1877,8 @@ impl Worker {
     fn run(self, body_rx: Option<Receiver<Body>>) {
         let started = Instant::now();
         let outcome = match &self.cfg.local {
-            Local::Http(t) => self.serve(t, body_rx),
+            Local::Http(t) => self.serve(t, body_rx, None),
+            Local::McpHttp(t, bodies) => self.serve_mcp_http(t, bodies, body_rx),
             Local::Mcp(b) => self.serve_mcp(b, body_rx),
         };
         if self.cfg.access_log {
@@ -1962,7 +1974,13 @@ impl Worker {
         Ok((read_half, write_half, closer))
     }
 
-    fn serve(&self, t: &Target, body_rx: Option<Receiver<Body>>) -> Served {
+    /// `message`: a body that was read before, instead of `body_rx`.
+    fn serve(
+        &self,
+        t: &Target,
+        body_rx: Option<Receiver<Body>>,
+        message: Option<(Vec<u8>, Option<mcp::LargeBody>)>,
+    ) -> Served {
         // 1. Connect.
         let (read_half, mut write_half, closer) = match self.connect(t) {
             Ok(c) => c,
@@ -1975,7 +1993,9 @@ impl Worker {
             .headers
             .iter()
             .any(|(k, _)| k.as_slice() == b"content-length");
-        let framing = if self.end {
+        let framing = if message.is_some() {
+            RequestFraming::Length
+        } else if self.end {
             if declared {
                 RequestFraming::Length
             } else {
@@ -1986,12 +2006,19 @@ impl Worker {
         } else {
             RequestFraming::Chunked
         };
-        let headers = local_request_headers(
+        let mut headers = local_request_headers(
             &self.head.headers,
             self.cfg.host_mode,
             t,
             &request_public(&self.head.headers, &self.public),
         );
+        if let Some((body, _)) = &message {
+            // The bytes we read, called what we read them as.
+            headers.retain(|(k, _)| !matches!(k.as_slice(), b"content-length" | b"content-type"));
+            let mut set = |k: &str, v: String| headers.push((k.into(), v.into_bytes()));
+            set("content-length", body.len().to_string());
+            set("content-type", "application/json".into());
+        }
         let raw = http1::request_head(&self.head.method, &self.head.target, &headers, framing);
         if write_half.write_all(&raw).is_err() {
             if self.budget.cancelled() {
@@ -2002,6 +2029,17 @@ impl Worker {
         }
 
         // 3. The request body, on its own thread (the app may answer before reading it all).
+        if let Some((body, large)) = message {
+            let _ = std::thread::Builder::new()
+                .name(format!("message-{}", self.stream))
+                .spawn(move || {
+                    let _ = write_half.write_all(&body);
+                    drop(large);
+                });
+            let result = self.respond(t, read_half, &closer);
+            closer.close();
+            return result;
+        }
         let uploader = body_rx.map(|rx| {
             let tx = self.tx.clone();
             let stream = self.stream;
@@ -2028,70 +2066,20 @@ impl Worker {
             headers: &self.head.headers,
             body,
         };
-        let mut body = Vec::new();
-        let mut large = None;
         // From its head alone, so that a stranger to the session can't fill the memory.
-        let (max, mut refused) = match bridge.admit(&request(&[])) {
+        let (max, refused) = match bridge.admit(&request(&[])) {
             Ok(max) => (max, None),
             Err(r) => (0, Some(r)),
         };
-        if let Some(rx) = &body_rx {
-            loop {
-                match rx.recv() {
-                    Ok(Body::Data(d)) => {
-                        let n = d.len() as u64;
-                        let size = body.len() + d.len();
-                        if refused.is_none() && size > max {
-                            refused = Some(mcp::too_large());
-                        } else if refused.is_none() && size > mcp::LARGE_BODY && large.is_none() {
-                            large = bridge.large_body(&request(&[]));
-                            if large.is_none() {
-                                refused = Some(mcp::too_many_large());
-                            }
-                        }
-                        if refused.is_some() {
-                            // Read to its end all the same: the credit goes back.
-                            body = Vec::new();
-                            large = None;
-                        } else {
-                            body.extend_from_slice(&d);
-                        }
-                        let stream = self.stream;
-                        if self.tx.send(Input::Consumed { stream, n }).is_err() {
-                            return Served::Cancelled(None);
-                        }
-                    }
-                    Ok(Body::End) => break,
-                    Err(_) => return Served::Cancelled(None),
-                }
-            }
-        }
+        let (body, large, refused) = match self.read_message(body_rx, max, refused, &bridge.large) {
+            Ok(read) => read,
+            Err(outcome) => return outcome,
+        };
         let reply = refused.unwrap_or_else(|| bridge.handle(&request(&body)));
         drop((body, large));
-        let bytes_of = |headers: mcp::Headers| -> Vec<Header> {
-            headers
-                .into_iter()
-                .map(|(k, v)| (k.as_bytes().to_vec(), v.into_bytes()))
-                .collect()
-        };
         match reply {
-            mcp::Reply::Full {
-                status,
-                headers,
-                body,
-            } => {
-                let headers = bytes_of(headers);
-                if !self.send_head(status, headers, body.is_empty()) {
-                    return Served::Cancelled(Some(status));
-                }
-                let n = body.len() as u64;
-                if n > 0 && !self.send_body(&body, true) {
-                    return Served::Cancelled(Some(status));
-                }
-                Served::Done { status, bytes: n }
-            }
             mcp::Reply::Events(events) => {
-                let headers = bytes_of(vec![
+                let headers = header_bytes(vec![
                     ("content-type", "text/event-stream".into()),
                     ("cache-control", "no-cache, no-transform".into()),
                     ("x-accel-buffering", "no".into()),
@@ -2102,7 +2090,103 @@ impl Worker {
                 }
                 self.stream_events(bridge, &events)
             }
+            full => self.send_reply(full),
         }
+    }
+
+    /// An answer of ours, whole.
+    fn send_reply(&self, reply: mcp::Reply) -> Served {
+        match reply {
+            mcp::Reply::Full {
+                status,
+                headers,
+                body,
+            } => {
+                let headers = header_bytes(headers);
+                if !self.send_head(status, headers, body.is_empty()) {
+                    return Served::Cancelled(Some(status));
+                }
+                let n = body.len() as u64;
+                if n > 0 && !self.send_body(&body, true) {
+                    return Served::Cancelled(Some(status));
+                }
+                Served::Done { status, bytes: n }
+            }
+            mcp::Reply::Events(_) => Served::Cancelled(None),
+        }
+    }
+
+    /// The whole body of a message, at most `max` bytes, or a refusal. It is read to its end all the same: the credit
+    /// goes back.
+    #[allow(clippy::type_complexity)]
+    fn read_message(
+        &self,
+        body_rx: Option<Receiver<Body>>,
+        max: usize,
+        mut refused: Option<mcp::Reply>,
+        bodies: &mcp::LargeBodies,
+    ) -> Result<(Vec<u8>, Option<mcp::LargeBody>, Option<mcp::Reply>), Served> {
+        let (mut body, mut large) = (Vec::new(), None);
+        while let Some(rx) = &body_rx {
+            let d = match rx.recv() {
+                Ok(Body::Data(d)) => d,
+                Ok(Body::End) => break,
+                Err(_) => return Err(Served::Cancelled(None)),
+            };
+            let n = d.len() as u64;
+            let size = body.len() + d.len();
+            if refused.is_none() && size > max {
+                refused = Some(mcp::too_large());
+            } else if refused.is_none() && size > mcp::LARGE_BODY && large.is_none() {
+                large = bodies.hold(&mcp::Request {
+                    method: &self.head.method,
+                    target: &self.head.target,
+                    headers: &self.head.headers,
+                    body: &[],
+                });
+                if large.is_none() {
+                    refused = Some(mcp::too_many_large());
+                }
+            }
+            if refused.is_some() {
+                body = Vec::new();
+                large = None;
+            } else {
+                body.extend_from_slice(&d);
+            }
+            let stream = self.stream;
+            if self.tx.send(Input::Consumed { stream, n }).is_err() {
+                return Err(Served::Cancelled(None));
+            }
+        }
+        Ok((body, large, refused))
+    }
+
+    /// `--to <url> --mcp`: as any app, once the message has been looked at.
+    fn serve_mcp_http(
+        &self,
+        t: &Target,
+        bodies: &mcp::LargeBodies,
+        body_rx: Option<Receiver<Body>>,
+    ) -> Served {
+        let refused = screen::head(&self.head.headers);
+        if refused.is_none() && body_rx.is_none() && self.head.method != "POST" {
+            return self.serve(t, body_rx, None);
+        }
+        let (body, large, refused) =
+            match self.read_message(body_rx, mcp::MAX_MESSAGE, refused, bodies) {
+                Ok(read) => read,
+                Err(outcome) => return outcome,
+            };
+        let body = match refused.map_or_else(
+            || screen::body(&self.head.method, &body),
+            Screened::Answered,
+        ) {
+            Screened::AsItIs => body,
+            Screened::Instead(b) => b,
+            Screened::Answered(reply) => return self.send_reply(reply),
+        };
+        self.serve(t, None, Some((body, large)))
     }
 
     fn stream_events(&self, bridge: &Bridge, events: &mcp::Events) -> Served {
@@ -2297,7 +2381,7 @@ impl Worker {
             ),
             ReadError::Io(err)
                 if err.kind() == std::io::ErrorKind::InvalidData
-                    && matches!(&self.cfg.local, Local::Http(t) if t.tls) =>
+                    && matches!(&self.cfg.local, Local::Http(t) | Local::McpHttp(t, _) if t.tls) =>
             {
                 (
                     reset_code::LOCAL_TLS,
@@ -2366,7 +2450,7 @@ impl Worker {
     ) -> Result<(), Served> {
         let t = match &self.cfg.local {
             Local::Http(t) => t,
-            Local::Mcp(_) => {
+            Local::Mcp(_) | Local::McpHttp(..) => {
                 // Refused as an app would: an ordinary answer to the handshake.
                 self.send_head(426, Vec::new(), true);
                 return Err(Served::Done {
