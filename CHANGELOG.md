@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/getauthproxy/connector/compare/v0.4.0...v0.5.0) - 2026-12-26
+
+### Added
+
+- give the app one address on the site's own requests ([#21](https://github.com/getauthproxy/connector/pull/21))
+- outbound HTTP proxies (HTTPS_PROXY, ALL_PROXY, NO_PROXY are now used when set) ([#19](https://github.com/getauthproxy/connector/pull/19))
+- --system-ca for networks that re-sign TLS, and errors that name the cause ([#16](https://github.com/getauthproxy/connector/pull/16))
+
+### Fixed
+
+- keep retrying when a proxy, not the relay, refuses the connection ([#17](https://github.com/getauthproxy/connector/pull/17))
+
 ## [0.4.0](https://github.com/getauthproxy/connector/compare/v0.3.0...v0.4.0) - 2026-12-19
 
 ### Added
