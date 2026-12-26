@@ -123,14 +123,20 @@ fn server_message(body: &Json) -> String {
 
 fn api_error(status: u16, body: &Json, what: &str) -> AppError {
     let msg = server_message(body);
+    // AuthProxy's refusals say why. One without a word is somebody else's (a company proxy's block page): not "refused".
+    let refused = if msg.is_empty() {
+        AppError::Generic
+    } else {
+        AppError::Refused
+    };
     match status {
         401 => AppError::Relogin(
             "Your login has expired. Run `authproxy-connector login` again.".into(),
         ),
-        403 => AppError::Generic(format!(
+        403 => refused(format!(
             "Permission denied {what}: your role needs `sites:edit` on this site. {msg}"
         )),
-        404 => AppError::Generic(format!("Not found {what}. {msg}")),
+        404 => refused(format!("Not found {what}. {msg}")),
         429 | 500..=599 => AppError::Transient(format!(
             "{what} failed: AuthProxy is temporarily unavailable (HTTP {status})."
         )),
@@ -371,11 +377,17 @@ mod tests {
 
     #[test]
     fn ticket_errors_are_actionable() {
-        for (status, want) in [(401, "login"), (403, "sites:edit"), (404, "Not found")] {
+        let said = r#"{"message":"x\u001b[31m"}"#;
+        for (status, body, want, code) in [
+            (401, said, "login", 4),
+            (403, said, "sites:edit", 3),
+            (404, said, "Not found", 3),
+            (403, "<h1>Blocked by your company</h1>", "sites:edit", 1),
+        ] {
             let transport = move |_: &HttpRequest| {
                 Ok(HttpResponse {
                     status,
-                    body: r#"{"message":"x\u001b[31m"}"#.into(),
+                    body: body.into(),
                     headers: Vec::new(),
                 })
             };
@@ -383,10 +395,9 @@ mod tests {
                 transport: &transport,
                 verbose: false,
             };
-            let e = mint_ticket(&http, &env(), "t", "o", "s")
-                .err()
-                .unwrap()
-                .to_string();
+            let e = mint_ticket(&http, &env(), "t", "o", "s").err().unwrap();
+            assert_eq!(e.exit_code(), code, "{status} {body}");
+            let e = e.to_string();
             assert!(e.contains(want), "{e}");
             assert!(!e.contains('\u{1b}'));
         }

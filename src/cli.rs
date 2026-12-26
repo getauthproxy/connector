@@ -217,12 +217,7 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
         Ok(code) => code,
         Err(e) => {
             log::error(&e.to_string());
-            match e {
-                AppError::Usage(_) => exit::USAGE,
-                AppError::Relogin(_) => exit::RELOGIN,
-                AppError::OAuth { .. } | AppError::Refused(_) => exit::REFUSED,
-                AppError::Generic(_) | AppError::Transient(_) => exit::ERROR,
-            }
+            e.exit_code()
         }
     }
 }

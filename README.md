@@ -433,7 +433,7 @@ export NO_PROXY=internal.example.com
 | 0 | Stopped (Ctrl-C, SIGTERM, or the relay ended the tunnel normally) |
 | 1 | Error. With `--mcp`: the program doesn't work, or can't start any more |
 | 2 | Usage error |
-| 3 | Credential refused, or AuthProxy disconnected the connector (a key revoked, the site disabled, deleted or switched to a public URL), or the site can't take a tunnel (plan limit) |
+| 3 | Credential refused, or AuthProxy disconnected the connector (a key revoked, the site disabled, deleted or switched to a public URL), or the site can't take a tunnel (plan limit). With a login, also: no such site, or your role can't edit it |
 | 4 | Log in again (`authproxy-connector login`) |
 | 5 | Another connector holds the site (`--takeover`), or a newer one replaced this one |
 | 6 | This version is no longer supported (the relay says so): upgrade |
