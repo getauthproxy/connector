@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Next.js server actions and n8n's live updates work without an option ([#21](https://github.com/getauthproxy/connector/pull/21)). Rails, SvelteKit, Sinatra, Open WebUI, and Django with
+- Next.js server actions, Auth.js in Next.js and n8n's live updates work without an option ([#21](https://github.com/getauthproxy/connector/pull/21), [#22](https://github.com/getauthproxy/connector/pull/22)). Rails, SvelteKit, Sinatra, Open WebUI, and Django with
   `SECURE_PROXY_SSL_HEADER` still need `--host-header preserve`.
 - A redirect from your app to its local address now leads to your site ([#21](https://github.com/getauthproxy/connector/pull/21)).
 - The connector keeps retrying when a proxy, not AuthProxy, refuses the connection ([#17](https://github.com/getauthproxy/connector/pull/17)).
