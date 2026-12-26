@@ -1,7 +1,8 @@
 //! The CLI's error taxonomy. Each variant maps to a distinct, stable exit code
-//! (see `cli::run`) so scripts can react: `2` usage, `3` oauth/permission,
+//! (`AppError::exit_code`) so scripts can react: `2` usage, `3` oauth/permission,
 //! `4` re-login required, `1` anything else.
 
+use crate::supervisor::exit;
 use std::fmt;
 
 #[derive(Debug)]
@@ -17,13 +18,22 @@ pub enum AppError {
     },
     /// A failure worth retrying: the network, a 429 or a 5xx (the supervisor backs off).
     Transient(String),
-    /// AuthProxy refused the credential or the request for this site or org (403; exit 3).
+    /// AuthProxy refused the credential or the request for this site or org (403), or knows no such site (404); exit 3.
     Refused(String),
     /// Anything else (exit 1).
     Generic(String),
 }
 
 impl AppError {
+    /// The process exit code (documented in the README), before and after the tunnel was up.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            AppError::Usage(_) => exit::USAGE,
+            AppError::Relogin(_) => exit::RELOGIN,
+            AppError::OAuth { .. } | AppError::Refused(_) => exit::REFUSED,
+            AppError::Generic(_) | AppError::Transient(_) => exit::ERROR,
+        }
+    }
     pub fn oauth(message: impl Into<String>, code: Option<String>) -> Self {
         AppError::OAuth {
             message: message.into(),

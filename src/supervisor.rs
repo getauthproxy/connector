@@ -332,7 +332,7 @@ impl Supervisor<'_> {
                 }
                 Err(e) => {
                     log::error(&e.to_string());
-                    return exit::ERROR;
+                    return e.exit_code();
                 }
             };
             let resume = site_id.as_ref().and_then(|s| {

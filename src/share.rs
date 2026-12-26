@@ -269,7 +269,7 @@ fn share_error(status: u16, body: &Json, org: &str) -> AppError {
         403 => AppError::Refused(format!(
             "Permission denied sharing in {org}: your role needs `sites:create` (owner, admin or member), and your sign-in the `dashboard:write` scope (run `authproxy-connector login` again if it lacks it). {msg}"
         )),
-        404 => AppError::Generic(format!(
+        404 => AppError::Refused(format!(
             "Organization {org} not found, or you're not a member. {msg}"
         )),
         429 | 500..=599 => AppError::Transient(format!(
@@ -929,7 +929,7 @@ mod tests {
         };
         let e = port_site(&http(&transport), &env(), "t", &req).unwrap_err();
         assert!(
-            matches!(&e, AppError::Generic(m) if m.contains("Organization nope not found, or you're not a member")),
+            matches!(&e, AppError::Refused(m) if m.contains("Organization nope not found, or you're not a member")),
             "{e:?}"
         );
         assert_eq!(

@@ -217,12 +217,7 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
         Ok(code) => code,
         Err(e) => {
             log::error(&e.to_string());
-            match e {
-                AppError::Usage(_) => exit::USAGE,
-                AppError::Relogin(_) => exit::RELOGIN,
-                AppError::OAuth { .. } | AppError::Refused(_) => exit::REFUSED,
-                AppError::Generic(_) | AppError::Transient(_) => exit::ERROR,
-            }
+            e.exit_code()
         }
     }
 }
@@ -785,6 +780,51 @@ mod tests {
         assert_eq!(run(&args("3000 --allow nodot"), &deps), exit::ERROR);
         assert_eq!(run(&args("login --allow a@b.com"), &deps), exit::USAGE);
         assert_eq!(run(&args("3000 --reset-allow=false"), &deps), exit::USAGE);
+    }
+
+    #[test]
+    fn a_refused_site_exits_3_whoever_asks() {
+        let _g = crate::testutil::env_lock();
+        crate::testutil::with_temp_config_dir(|_| {
+            let env = config::resolve_env(false).unwrap();
+            store::save_credentials(
+                &env.name,
+                &store::Credentials {
+                    client_id: "c".into(),
+                    access_token: "t".into(),
+                    refresh_token: None,
+                    scope: "dashboard:write".into(),
+                    expires_at: 3_600_000,
+                    resource: env.resource,
+                    as_base: env.as_base,
+                    api_base: env.api_base,
+                },
+            )
+            .unwrap();
+            for (status, body, code) in [
+                (403, r#"{"message":"Forbidden"}"#, exit::REFUSED),
+                (404, r#"{"message":"Site not found"}"#, exit::REFUSED),
+                (403, "<h1>Blocked</h1>", exit::ERROR),
+            ] {
+                let transport =
+                    move |_: &crate::httpcore::HttpRequest| -> std::io::Result<crate::httpcore::HttpResponse> {
+                        Ok(crate::httpcore::HttpResponse { status, body: body.into(), headers: Vec::new() })
+                    };
+                let deps = Deps {
+                    transport: &transport,
+                    sleep: &|_| {},
+                    now_ms: &|| 0,
+                    ctl: Control::new(),
+                    trust: &Trust::new(),
+                    outbound: &Outbound::direct(),
+                };
+                assert_eq!(
+                    run(&args("run acme/app --to http://localhost:1"), &deps),
+                    code,
+                    "{status} {body}"
+                );
+            }
+        });
     }
 
     #[test]
