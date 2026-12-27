@@ -284,8 +284,11 @@ impl Here {
     fn look(&mut self, now: Instant) -> Option<Instant> {
         let text = match self.source.text() {
             // An editor, or a full disk, that empties the file must not end every app.
-            Ok(t) if t.trim().is_empty() && !self.list.apps.is_empty() => {
-                self.trouble = Some("The list of apps is empty now. The apps go on as before; to end one, take it off on the connector's page or remove its line.".into());
+            Ok(t)
+                if t.trim_start_matches('\u{feff}').trim().is_empty()
+                    && !self.list.apps.is_empty() =>
+            {
+                self.trouble = Some("The list of apps is empty now. The apps go on as before; to end the last one, leave a comment line (#) in the file, or take it off on the connector's page.".into());
                 self.maybe = None;
                 return None;
             }
@@ -958,7 +961,7 @@ mod tests {
             write("grafana = http://localhost:3000\n");
             assert_eq!(here.look(t), None);
             assert_eq!(port(&here), Some(3000), "the first read counts at once");
-            write("  \n");
+            write("\u{feff}  \n");
             assert_eq!(here.look(t), None);
             assert_eq!(here.look(at(60)), None);
             assert!(
