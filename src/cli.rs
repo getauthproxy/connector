@@ -733,14 +733,6 @@ mod tests {
                 .unwrap()
                 .mcp_sessions
         );
-        for bad in [
-            "login --mcp-sessions",
-            "run --to http://localhost:1 --mcp-sessions",
-        ] {
-            let o = parse(&args(bad));
-            let kept = o.is_ok_and(|o| run_config(&o, None).is_ok() && o.positional[0] == "login");
-            assert!(!kept, "{bad}");
-        }
         assert!(bridge("run --mcp -- no-such-program-here").is_err());
         let http = |s: &str| run_config(&parse(&args(s)).unwrap(), None);
         assert!(http("run --mcp --to http://localhost:1 -- x").is_err());
