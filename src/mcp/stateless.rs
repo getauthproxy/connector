@@ -25,6 +25,18 @@ const MAX_HELD: usize = 16;
 /// Questions of one call at a time.
 const MAX_QUESTIONS: usize = 8;
 const MAX_LISTENS: usize = 32;
+/// States of a program that speaks this version, remembered for its callers.
+const MAX_STATES: usize = 64;
+
+const TOO_OLD: &str =
+    "This question was answered already, or it is too old. Nothing was done with the answer.";
+
+/// What such a program wants to see again, and the word the caller got for it.
+pub(super) struct State {
+    word: String,
+    same: [u8; 32],
+    theirs: String,
+}
 
 /// The caller's side of a request that runs.
 pub(super) struct Call {
@@ -54,6 +66,17 @@ struct Question {
     request: String,
 }
 
+impl Question {
+    /// Nobody will answer it.
+    fn give_up(&self, process: &Process) {
+        process.send(if self.sampling {
+            message::error(&self.id, -1, "Nobody answered.")
+        } else {
+            result(&self.id, "{\"action\":\"cancel\"}")
+        });
+    }
+}
+
 /// One `subscriptions/listen`.
 pub(super) struct Listening {
     /// The caller's id, as JSON.
@@ -73,6 +96,12 @@ impl Listening {
         let last = modern::unsubscribed(&self.id);
         self.outbox.finish(Some(message::event(&last)));
     }
+}
+
+/// A stranger's word in the owner's terminal: short, and in quotes that it can't close.
+pub(super) fn quoted(name: &str) -> String {
+    let name: String = name.chars().filter(|c| *c != '"').take(40).collect();
+    format!("\"{}\"", sanitize_terminal_text(&name))
 }
 
 fn json(status: u16, body: Vec<u8>) -> Reply {
@@ -95,30 +124,52 @@ fn result(id: &str, raw: &str) -> Vec<u8> {
 }
 
 impl Running {
+    /// Gives the caller a word of ours instead of the program's state, if there is one.
+    fn keep_state(&mut self, call: &Call, answer: &mut Vec<u8>) {
+        let Some(word) = new_id() else { return };
+        if let Some((theirs, ours)) = modern::exchange_state(answer, &word) {
+            *answer = ours;
+            if self.states.len() >= MAX_STATES {
+                self.states.pop_front();
+            }
+            self.states.push_back(State {
+                word,
+                same: call.same,
+                theirs,
+            });
+        }
+    }
+
+    fn runs(&self, p: &Arc<Process>) -> bool {
+        !self.ended && self.process.as_ref().is_some_and(|q| Arc::ptr_eq(p, q))
+    }
+
     fn next_id(&mut self) -> u64 {
         self.last_id += 1;
         self.last_id
     }
 
-    /// The program's subscriptions, for the listeners there are: after its start, or for one more.
-    fn subscribe(&mut self, p: &Process, client: &Client, speaks: bool, from: usize) {
+    /// The program's subscriptions, for the listeners there are: after its start, or for one more. In one piece, since
+    /// only so many messages can wait for the program. False when it doesn't take them.
+    fn subscribe(&mut self, p: &Process, client: &Client, speaks: bool, from: usize) -> bool {
+        let mut lines: Vec<Vec<u8>> = vec![];
         for i in from..self.listens.len() {
             if speaks {
                 let n = self.next_id();
                 let l = &mut self.listens[i];
                 l.ours = Some(n);
                 if l.honored != Filter::default() {
-                    p.send(modern::listen(n, client, &l.honored));
+                    lines.push(modern::listen(n, client, &l.honored));
                 }
                 continue;
             }
             for uri in self.listens[i].honored.uris.clone() {
                 if !self.wanted(&uri, i) {
-                    let n = self.next_id();
-                    p.send(modern::subscribe(n, true, &uri));
+                    lines.push(modern::subscribe(self.next_id(), true, &uri));
                 }
             }
         }
+        lines.is_empty() || p.send(lines.join(&b'\n'))
     }
 
     /// Whether one of the first `n` listeners wants news of `uri`.
@@ -220,13 +271,16 @@ impl Session {
                 if let Some(i) = r.pending.iter().position(|p| p.id == *id) {
                     let held = r.pending[i].call.as_mut().and_then(|c| c.held.as_mut());
                     if let Some(h) = held {
-                        h.questions.clear();
+                        // Its questions stay: they may be another call's, which still waits for their answers.
                         h.late = Some(msg);
                         return;
                     }
                     let p = r.pending.remove(i);
                     if let Some(call) = &p.call {
-                        let answer = call.answer(&msg, self.speaks);
+                        let mut answer = call.answer(&msg, self.speaks);
+                        if self.speaks {
+                            r.keep_state(call, &mut answer);
+                        }
                         p.outbox.finish(Some(message::event(&answer)));
                     }
                 } else if let Some(i) = r
@@ -321,11 +375,14 @@ impl Session {
                 process.send(modern::cancelled(n));
                 return;
             }
+            let mut lines: Vec<Vec<u8>> = vec![];
             for uri in &l.honored.uris {
                 if !r.wanted(uri, r.listens.len()) {
-                    let n = r.next_id();
-                    process.send(modern::subscribe(n, false, uri));
+                    lines.push(modern::subscribe(r.next_id(), false, uri));
                 }
+            }
+            if !lines.is_empty() {
+                process.send(lines.join(&b'\n'));
             }
         }
     }
@@ -340,13 +397,7 @@ impl Session {
                 return true;
             };
             if let Some(process) = &process {
-                for q in &h.questions {
-                    process.send(if q.sampling {
-                        message::error(&q.id, -1, "Nobody answered.")
-                    } else {
-                        result(&q.id, "{\"action\":\"cancel\"}")
-                    });
-                }
+                h.questions.iter().for_each(|q| q.give_up(process));
                 if let Ok(n) = p.id.parse() {
                     process.send(modern::cancelled(n));
                 }
@@ -392,8 +443,8 @@ impl Bridge {
             let waits = since.elapsed() < COMES_BACK;
             if !waits {
                 log::warn(&format!(
-                    "a client ({}) that speaks only MCP 2026-07-28 couldn't connect. --mcp-new lets it in; all conversations of one person in one app then share a program.",
-                    sanitize_terminal_text(app)
+                    "a client that calls itself {} speaks only MCP 2026-07-28 and couldn't connect. --mcp-new lets it in; all conversations of one person in one app then share a program.",
+                    quoted(app)
                 ));
             }
             waits
@@ -406,35 +457,48 @@ impl Bridge {
             Kind::Request { id, .. } => id,
             _ => return refuse(400, "null", -32600, "Only requests are sent this way."),
         };
-        let asked = match modern::read(msg, &|h| req.header(h)) {
+        // One that is there twice counts as missing: what stands in front of us may have read the other.
+        let once = |name: &str| {
+            let same = |(k, _): &&(Vec<u8>, Vec<u8>)| k.as_slice() == name.as_bytes();
+            let one = req.headers.iter().filter(same).count() == 1;
+            one.then(|| req.header(name)).flatten()
+        };
+        let asked = match modern::read(msg, &once) {
             Ok(a) => a,
             Err(r) => return refusal(id, r),
         };
         if !req.accepts_events() {
             return refuse(406, id, -32000, "Accept must include text/event-stream.");
         }
-        let Some(s) = self.modern_session(req.caller(), &asked.client) else {
-            return self.not_started(StartError::Busy);
-        };
-        let (process, described) = match self.ready(&s) {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
-        if let Err(r) = described.allows(asked.method) {
-            return refusal(id, r);
-        }
-        match asked.method.name {
-            modern::DISCOVER => json(200, described.discovered(id)),
-            modern::LISTEN => Self::listen(&s, &asked, &process, &described),
-            _ if !s.speaks && (asked.state.is_some() || !asked.answers.is_empty()) => {
-                Self::go_on(&s, &asked)
+        // Again when the program was stopped in between, to make room for another.
+        for _ in 0..3 {
+            let Some(s) = self.modern_session(req.caller(), &asked.client) else {
+                return self.not_started(StartError::Busy);
+            };
+            let (process, described) = match self.ready(&s) {
+                Ok(p) => p,
+                Err(r) => return r,
+            };
+            if let Err(r) = described.allows(asked.method) {
+                return refusal(id, r);
             }
-            _ => Self::ask(&s, &asked, &process),
+            let reply = match asked.method.name {
+                modern::DISCOVER => Some(json(200, described.discovered(id))),
+                modern::LISTEN => Self::listen(&s, &asked, &process, &described),
+                _ if !s.speaks && (asked.state.is_some() || !asked.answers.is_empty()) => {
+                    Some(Self::go_on(&s, &asked))
+                }
+                _ => Self::ask(&s, &asked, &process),
+            };
+            if let Some(reply) = reply {
+                return reply;
+            }
         }
+        refuse(503, id, -32603, "The program doesn't read its messages.")
     }
 
     /// The caller's session for this client, new or not.
-    fn modern_session(&self, caller: String, client: &Client) -> Option<Arc<Session>> {
+    pub(super) fn modern_session(&self, caller: String, client: &Client) -> Option<Arc<Session>> {
         // No `Mcp-Session-Id` holds a line break.
         let id = format!("\n{caller}\n{client:?}");
         let mut st = lock(&self.state);
@@ -459,7 +523,10 @@ impl Bridge {
 
     /// The program, started if it isn't running, and what it said about itself.
     #[allow(clippy::result_large_err)]
-    fn ready(self: &Arc<Self>, s: &Arc<Session>) -> Result<(Arc<Process>, Described), Reply> {
+    pub(super) fn ready(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+    ) -> Result<(Arc<Process>, Described), Reply> {
         let _one = lock(&s.starting);
         let mut before = false;
         {
@@ -482,6 +549,9 @@ impl Bridge {
             }
             let mut r = lock(&s.running);
             let process = r.process.clone().ok_or_else(|| failed("it stopped"))?;
+            if self.stopping() {
+                return Err(failed("the connector is stopping"));
+            }
             r.described = Some(described.clone());
             if !s.speaks {
                 process.send(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec());
@@ -499,7 +569,7 @@ impl Bridge {
                     "Started {}{} for {} ({} of {} running).",
                     self.name(),
                     if before { " again" } else { "" },
-                    sanitize_terminal_text(name),
+                    quoted(name),
                     lock(&self.state).taken(),
                     self.max_programs
                 ));
@@ -510,15 +580,29 @@ impl Bridge {
                 if let Some(p) = process {
                     p.stop();
                 }
+                if self.stopping() {
+                    return Err(super::stopping_now());
+                }
+                // One that never worked takes no place among those that are remembered.
+                if !before {
+                    self.forget(s);
+                }
                 Err(self.not_started(e))
             }
         }
     }
 
-    fn ask(s: &Arc<Session>, asked: &Asked, process: &Arc<Process>) -> Reply {
+    /// `None` when the program was stopped in between, or doesn't read what it is sent.
+    pub(super) fn ask(s: &Arc<Session>, asked: &Asked, process: &Arc<Process>) -> Option<Reply> {
         let outbox = Arc::new(Outbox::default());
         {
             let mut r = lock(&s.running);
+            let given =
+                |k: &&State| k.same == asked.same && Some(format!("\"{}\"", k.word)) == asked.state;
+            let state = r.states.iter().find(given).map(|k| k.theirs.clone());
+            if asked.state.is_some() && state.is_none() {
+                return Some(refuse(400, &asked.id, -32602, TOO_OLD));
+            }
             let n = r.next_id();
             r.pending.push(Pending {
                 id: n.to_string(),
@@ -527,14 +611,14 @@ impl Bridge {
                 call: Some(Call::new(asked)),
             });
             // Under the lock: the end of this program fails every request it finds here.
-            let same = r.process.as_ref().is_some_and(|p| Arc::ptr_eq(p, process));
-            if !same || !process.send(asked.for_the_program(n, s.speaks)) {
+            if !r.runs(process)
+                || !process.send(asked.for_the_program(n, s.speaks, state.as_deref()))
+            {
                 r.pending.pop();
-                let why = "The program doesn't read its messages.";
-                return refuse(503, &asked.id, -32603, why);
+                return None;
             }
         }
-        Reply::Events(Events::of(s, outbox, false))
+        Some(Reply::Events(Events::of(s, outbox, false)))
     }
 
     /// The caller comes back to a call that was held, with the answers.
@@ -549,8 +633,7 @@ impl Bridge {
         };
         let (Some(i), Some(process)) = (r.pending.iter().position(this), process) else {
             // Never the call again from its start: it may have done something already.
-            let why = "This question was answered already, or it is too old. Nothing was done with the answer.";
-            return refuse(400, &asked.id, -32602, why);
+            return refuse(400, &asked.id, -32602, TOO_OLD);
         };
         let p = &mut r.pending[i];
         let Some(call) = p.call.as_mut() else {
@@ -561,11 +644,7 @@ impl Bridge {
         let Some(mut held) = call.held.take() else {
             return refuse(400, &asked.id, -32602, "No question is open.");
         };
-        if let Some(late) = held.late {
-            let answer = call.answer(&late, s.speaks);
-            r.pending.remove(i);
-            return json(200, answer);
-        }
+        // Also when this call has its result by now: the questions may be another call's.
         held.questions.retain(|q| {
             let given = asked.answers.iter().find(|(k, _)| *k == q.key);
             let raw = given.and_then(|(_, a)| match a {
@@ -573,11 +652,14 @@ impl Bridge {
                 Answer::Elicited(raw) if !q.sampling => Some(raw),
                 _ => None,
             });
-            if let Some(raw) = raw {
-                process.send(result(&q.id, raw));
-            }
-            raw.is_none()
+            !raw.is_some_and(|raw| process.send(result(&q.id, raw)))
         });
+        if let Some(late) = &held.late {
+            let answer = call.answer(late, s.speaks);
+            held.questions.iter().for_each(|q| q.give_up(&process));
+            r.pending.remove(i);
+            return json(200, answer);
+        }
         if !held.questions.is_empty() {
             let Some(state) = new_id() else {
                 return refuse(500, &asked.id, -32603, "No random numbers.");
@@ -594,15 +676,25 @@ impl Bridge {
         Reply::Events(Events::of(s, outbox, false))
     }
 
-    fn listen(s: &Arc<Session>, asked: &Asked, p: &Arc<Process>, d: &Described) -> Reply {
+    /// `None` as for [`Bridge::ask`].
+    pub(super) fn listen(
+        s: &Arc<Session>,
+        asked: &Asked,
+        p: &Arc<Process>,
+        d: &Described,
+    ) -> Option<Reply> {
         let outbox = Arc::new(Outbox::default());
         let honored = d.honored(&asked.filter);
         outbox.push(message::event(&honored.acknowledged(&asked.id)));
         {
             let mut r = lock(&s.running);
             r.listens.retain(Listening::open);
+            if !r.runs(p) {
+                return None;
+            }
             if r.listens.len() >= MAX_LISTENS {
-                return refuse(503, &asked.id, -32000, "Too many subscriptions are open.");
+                let why = "Too many subscriptions are open.";
+                return Some(refuse(503, &asked.id, -32000, why));
             }
             r.listens.push(Listening {
                 id: asked.id.clone(),
@@ -611,8 +703,11 @@ impl Bridge {
                 outbox: outbox.clone(),
             });
             let last = r.listens.len() - 1;
-            r.subscribe(p, &asked.client, s.speaks, last);
+            if !r.subscribe(p, &asked.client, s.speaks, last) {
+                r.listens.pop();
+                return None;
+            }
         }
-        Reply::Events(Events::of(s, outbox, true))
+        Some(Reply::Events(Events::of(s, outbox, true)))
     }
 }

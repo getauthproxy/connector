@@ -333,8 +333,12 @@ fn header_value(v: &str) -> Option<String> {
     else {
         return Some(v.to_string());
     };
+    let digits = b64.trim_end_matches('=');
+    if b64.len() % 4 != 0 || b64.len() - digits.len() > 2 {
+        return None;
+    }
     let (mut out, mut bits, mut n) = (Vec::new(), 0u32, 0);
-    for b in b64.trim_end_matches('=').bytes() {
+    for b in digits.bytes() {
         let six = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
@@ -351,7 +355,7 @@ fn header_value(v: &str) -> Option<String> {
             bits &= (1 << n) - 1;
         }
     }
-    String::from_utf8(out).ok()
+    (bits == 0).then(|| String::from_utf8(out).ok()).flatten()
 }
 
 /// Reads a request that isn't one of the versions with sessions. `msg` comes from [`super::message::from_caller`].
@@ -554,7 +558,8 @@ fn read_filter(v: &Json) -> Filter {
 
 impl Asked {
     /// The request as the program gets it, under our own `id`: two conversations of one person may use the same.
-    pub fn for_the_program(&self, id: u64, modern: bool) -> Vec<u8> {
+    /// `state` is the program's own, when the caller brought back what we gave for it.
+    pub fn for_the_program(&self, id: u64, modern: bool, state: Option<&str>) -> Vec<u8> {
         let mut meta = if modern {
             self.client.meta()
         } else {
@@ -581,7 +586,7 @@ impl Asked {
             params.push(self.params.clone());
         }
         if modern {
-            if let Some(s) = &self.state {
+            if let Some(s) = state {
                 params.push(format!("\"requestState\":{s}"));
             }
             if !self.answers.is_empty() {
@@ -807,6 +812,23 @@ pub fn answer(msg: &Message, id: &str, method: &Method, modern: bool) -> Result<
         fields = format!("{CACHE}{comma}{fields}");
     }
     Ok(complete(id, &fields))
+}
+
+/// The program's `requestState` in an answer, as JSON, and the answer with `ours` in its place. A caller must not be able
+/// to make one up: a program may keep in it what it decided, or the folders it opens.
+pub fn exchange_state(answer: &[u8], ours: &str) -> Option<(String, Vec<u8>)> {
+    let text = std::str::from_utf8(answer).ok()?;
+    let top = json::members(text, &["id", "result"]).ok()?;
+    let get = |name: &str| top.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+    let result = get("result")?;
+    let theirs = json::members(result, &["requestState"]).ok()?.first()?.1;
+    let rest = without(result, &["requestState"]).ok()?;
+    let comma = if rest.is_empty() { "" } else { "," };
+    let answer = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{{rest}{comma}\"requestState\":\"{ours}\"}}}}",
+        get("id")?
+    );
+    Some((theirs.to_string(), answer.into_bytes()))
 }
 
 /// A question of the program: its method and its parameters, without what this version doesn't have.

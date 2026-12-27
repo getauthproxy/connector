@@ -36,7 +36,7 @@ fn fake_program() {
     }
     // `flag=<file>`: once the file exists, the program behaves otherwise.
     let flagged = arg("flag=").is_some_and(|f| std::path::Path::new(&f).exists());
-    if mode == "breaks" && flagged {
+    if matches!(mode.as_str(), "breaks" | "newer") && flagged {
         std::process::exit(3);
     }
     let version = if mode == "changes" && flagged {
@@ -47,6 +47,7 @@ fn fake_program() {
     let mut calls = 0;
     let mut first = String::new();
     let mut initialized = false;
+    let mut waits = String::new();
     let (mut listens, mut cancelled) = (Vec::<(String, String)>::new(), Vec::<String>::new());
     let mut lines = std::io::stdin().lock().lines();
     while let Some(line) = lines.next() {
@@ -116,10 +117,25 @@ fn fake_program() {
                 ));
                 answer("{}");
             }
+            // One call waits; another ends at once, after a question that is really the first one's.
+            (Some(_), "waits") => waits = id.clone(),
+            (Some(_), "ends") => {
+                say(r#"{"jsonrpc":"2.0","id":"q9","method":"elicitation/create","params":{}}"#);
+                answer(r#"{"ends":true}"#);
+            }
+            (None, _) if id == "\"q9\"" => say(&format!(
+                r#"{{"jsonrpc":"2.0","id":{waits},"result":{{"heard":{}}}}}"#,
+                m.get("result").unwrap().to_compact()
+            )),
+            (Some(_), "subscribed") => answer(&format!(r#"{{"n":{}}}"#, listens.len())),
             (Some(_), "cancelled") => {
                 answer(&format!(r#"{{"ids":[{}]}}"#, cancelled.join(",")));
             }
             (Some(_), "raw") => answer(&format!(
+                r#"{{"line":{}}}"#,
+                Json::Str(line.clone()).to_compact()
+            )),
+            (Some(_), "ask") if params.unwrap().get("requestState").is_some() => answer(&format!(
                 r#"{{"line":{}}}"#,
                 Json::Str(line.clone()).to_compact()
             )),
@@ -232,12 +248,12 @@ pub(super) fn quick() -> Timing {
 pub(super) struct Flag(PathBuf);
 
 impl Flag {
-    fn new(name: &str) -> Flag {
+    pub fn new(name: &str) -> Flag {
         let p = std::env::temp_dir().join(format!("ap-mcp-{name}-{}", std::process::id()));
         let _ = std::fs::remove_file(&p);
         Flag(p)
     }
-    fn set(&self) {
+    pub fn set(&self) {
         std::fs::write(&self.0, "").unwrap();
     }
 }

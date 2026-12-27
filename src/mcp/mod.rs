@@ -131,6 +131,12 @@ impl Request<'_> {
         })
     }
 
+    /// Its header names a version after those with sessions.
+    fn is_newer(&self) -> bool {
+        self.header("mcp-protocol-version")
+            .is_some_and(|v| v.as_str() > HTTP_VERSIONS[2])
+    }
+
     /// Who is calling: the person, or the service account.
     fn caller(&self) -> String {
         format!(
@@ -272,6 +278,7 @@ struct Running {
     /// For callers of the version without sessions: our last id, who listens, what the program is.
     last_id: u64,
     listens: Vec<stateless::Listening>,
+    states: VecDeque<stateless::State>,
     described: Option<modern::Described>,
 }
 
@@ -662,8 +669,12 @@ impl Bridge {
                 (answer, speaks) = (newer, true);
             }
         }
-        self.speaks.store(speaks, Ordering::SeqCst);
-        if speaks {
+        // Only what the program said, never that it didn't start this time: it may run for somebody.
+        let before = self.speaks.load(Ordering::SeqCst);
+        if speaks || (answer.is_ok() && !refused) {
+            self.speaks.store(speaks, Ordering::SeqCst);
+        }
+        if speaks && !before {
             log::warn(
                 "this MCP server only speaks version 2026-07-28. Older clients can't use it, and all conversations of one person in one app share a program.",
             );
@@ -977,7 +988,14 @@ impl Bridge {
     }
 
     fn forget(&self, s: &Session) {
-        lock(&self.state).sessions.remove(&s.id);
+        {
+            // Not another one that has its name by now.
+            let mut st = lock(&self.state);
+            let same = |k: &Arc<Session>| std::ptr::eq(Arc::as_ptr(k), s);
+            if st.sessions.get(&s.id).is_some_and(same) {
+                st.sessions.remove(&s.id);
+            }
+        }
         s.end();
     }
 
@@ -1019,10 +1037,7 @@ impl Bridge {
             return Err(stopping_now());
         }
         // The version without sessions: such a request says all it needs itself.
-        let newer = req
-            .header("mcp-protocol-version")
-            .is_some_and(|v| v.as_str() > HTTP_VERSIONS[2]);
-        if newer && req.method == "POST" && self.serves_newer() {
+        if req.is_newer() && req.method == "POST" && self.serves_newer() {
             return Ok(MAX_MESSAGE);
         }
         if req.header("mcp-session-id").is_none() {
@@ -1155,7 +1170,9 @@ impl Bridge {
         };
         let initialize =
             matches!(&msg.kind, Kind::Request { method, .. } if method == "initialize");
-        if msg.is_stateless() && !initialize {
+        // Its header alone says so too: then what is missing in the message is refused in that version's words.
+        let newer = msg.is_stateless() || self.serves_newer() && req.is_newer();
+        if newer && !initialize {
             return if self.serves_newer() {
                 self.stateless(req, &msg)
             } else {
@@ -1186,7 +1203,12 @@ impl Bridge {
                 // Only what the program that runs now asked for.
                 if r.asked.remove(id) {
                     if let Some(p) = &r.process {
-                        p.send(msg.raw.clone());
+                        // No question was about folders: those are answered by us.
+                        p.send(if msg.answers_with_roots() {
+                            message::no_roots(id)
+                        } else {
+                            msg.raw.clone()
+                        });
                     }
                 }
                 empty(202)
