@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/getauthproxy/connector/compare/v0.6.1...v0.7.0) - 2026-12-27
+
+### Added
+
+- --mcp-new serves clients that speak only MCP 2026-07-28 ([#35](https://github.com/getauthproxy/connector/pull/35))
+
 ## [0.6.1](https://github.com/getauthproxy/connector/compare/v0.6.0...v0.6.1) - 2026-12-26
 
 ### Fixed
