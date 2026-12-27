@@ -64,9 +64,9 @@ OPTIONS
   --to <url> --mcp        For an MCP server that speaks HTTP: a caller never tells it which folders
                           to open (MCP roots). Everything else passes as it is
   --mcp-max <n>           With --mcp: how many programs may run at once (default 8, at most 64)
-  --mcp-sessions          With --mcp and a program: serve only the MCP versions with sessions, so that
-                          each conversation has its own program. A client that speaks only 2026-07-28
-                          can't connect then (env AUTHPROXY_CONNECTOR_MCP_SESSIONS=1)
+  --mcp-new               With --mcp and a program: also serve clients of MCP 2026-07-28 in that version.
+                          It doesn't name the conversation, so all conversations of one person in one
+                          app then share a program, instead of one each (env AUTHPROXY_CONNECTOR_MCP_NEW=1)
   --takeover              Replace another connector that holds this site
   --local-insecure-tls    Don't verify the local target's certificate (local leg only)
   --system-ca             On a network whose proxy re-signs TLS: also accept this system's CA
@@ -115,7 +115,7 @@ pub struct Opts {
     pub reset_allow: bool,
     pub mcp: bool,
     pub mcp_max: Option<String>,
-    pub mcp_sessions: bool,
+    pub mcp_new: bool,
     /// What follows `--`: the program of `--mcp` and its arguments.
     pub command: Vec<String>,
     pub verbose: bool,
@@ -176,7 +176,7 @@ pub fn parse(argv: &[String]) -> Result<Opts, AppError> {
                 o.mcp = true
             }
             "--mcp-max" => o.mcp_max = Some(take(&mut i)?),
-            "--mcp-sessions" => o.mcp_sessions = true,
+            "--mcp-new" => o.mcp_new = true,
             "--takeover" => o.takeover = true,
             "--local-insecure-tls" => o.local_insecure_tls = true,
             "--system-ca" => {
@@ -243,7 +243,7 @@ fn dispatch(argv: &[String], deps: &Deps) -> Result<i32, AppError> {
             "--allow and --reset-allow go with `authproxy-connector <port>`.".into(),
         ));
     }
-    if (o.mcp || o.mcp_max.is_some() || o.mcp_sessions)
+    if (o.mcp || o.mcp_max.is_some() || o.mcp_new)
         && !matches!(cmd, Some("run" | "help" | "version"))
     {
         return Err(AppError::Usage(
@@ -369,12 +369,7 @@ fn mcp_bridge(o: &Opts, ctl: &Arc<Control>) -> Result<Arc<Bridge>, AppError> {
         spec,
         max,
         mcp::Timing::default(),
-        o.mcp_sessions
-            || opted_in(
-                std::env::var("AUTHPROXY_CONNECTOR_MCP_SESSIONS")
-                    .ok()
-                    .as_deref(),
-            ),
+        o.mcp_new || opted_in(std::env::var("AUTHPROXY_CONNECTOR_MCP_NEW").ok().as_deref()),
         ctl.clone(),
     ))
 }
@@ -401,9 +396,9 @@ fn cmd_run(
     // With `--to`, the server speaks HTTP itself.
     let bridge = if o.mcp && o.to.is_none() {
         Some(mcp_bridge(o, &deps.ctl)?)
-    } else if o.mcp_sessions {
+    } else if o.mcp_new {
         return Err(AppError::Usage(
-            "--mcp-sessions goes with --mcp and a program.".into(),
+            "--mcp-new goes with --mcp and a program.".into(),
         ));
     } else if o.mcp_max.is_some() {
         return Err(AppError::Usage(
@@ -728,11 +723,7 @@ mod tests {
             assert!(mcp_bridge(&ok, &Control::new()).is_err(), "{bad}");
         }
         assert!(bridge("run --mcp").is_err(), "no program");
-        assert!(
-            parse(&args("run --mcp --mcp-sessions -- x"))
-                .unwrap()
-                .mcp_sessions
-        );
+        assert!(parse(&args("run --mcp --mcp-new -- x")).unwrap().mcp_new);
         assert!(bridge("run --mcp -- no-such-program-here").is_err());
         let http = |s: &str| run_config(&parse(&args(s)).unwrap(), None);
         assert!(http("run --mcp --to http://localhost:1 -- x").is_err());

@@ -356,7 +356,50 @@ impl Session {
     }
 }
 
+/// A client that speaks both kinds of version comes back within this time.
+const COMES_BACK: Duration = Duration::from_secs(10);
+/// Callers remembered, at most.
+const MAX_TURNED_AWAY: usize = 64;
+
 impl Bridge {
+    pub(super) fn serves_newer(&self) -> bool {
+        self.newer || self.speaks.load(Ordering::SeqCst)
+    }
+
+    /// The plain 400 that makes a client use sessions if it can. It names the way for one that can't.
+    pub(super) fn turn_away(&self, req: &Request, msg: &Message) -> Reply {
+        let app = modern::read(msg, &|h| req.header(h)).map(|a| a.client.name().to_string());
+        let mut all = lock(&self.turned_away);
+        let caller = req.caller();
+        if all.len() < MAX_TURNED_AWAY && !all.iter().any(|(c, ..)| *c == caller) {
+            all.push((
+                caller,
+                app.unwrap_or_else(|_| "unknown".into()),
+                Instant::now(),
+            ));
+        }
+        refuse(
+            400,
+            "null",
+            -32600,
+            "This server speaks the MCP versions with sessions, up to 2025-11-25: send `initialize`. A client that speaks only 2026-07-28 can use it if its owner shares it with --mcp-new.",
+        )
+    }
+
+    /// Tells the owner of a client that never came back with a session: it speaks nothing else.
+    pub(super) fn tell_who_stayed_away(&self) {
+        lock(&self.turned_away).retain(|(_, app, since)| {
+            let waits = since.elapsed() < COMES_BACK;
+            if !waits {
+                log::warn(&format!(
+                    "a client ({}) that speaks only MCP 2026-07-28 couldn't connect. --mcp-new lets it in; all conversations of one person in one app then share a program.",
+                    sanitize_terminal_text(app)
+                ));
+            }
+            waits
+        });
+    }
+
     /// A request of the version without sessions.
     pub(super) fn stateless(self: &Arc<Self>, req: &Request, msg: &Message) -> Reply {
         let id = match &msg.kind {

@@ -539,8 +539,11 @@ pub struct Bridge {
     checking: AtomicBool,
     /// The program only speaks MCP 2026-07-28. Settled by [`Bridge::check`].
     speaks: AtomicBool,
-    /// Only the versions with sessions are served (`--mcp-sessions`).
-    sessions_only: bool,
+    /// Callers of the version without sessions are served by any program (`--mcp-new`). Off by default: that version
+    /// doesn't name the conversation, so all of one person's in one app share a program, and may move each other's state.
+    newer: bool,
+    /// Callers who used that version and were refused, with their app, and since when. Most come back with a session.
+    turned_away: Mutex<Vec<(String, String, Instant)>>,
     pub large: LargeBodies,
     fatal: Mutex<Option<String>>,
 }
@@ -590,7 +593,7 @@ impl Bridge {
         spec: CommandSpec,
         max_programs: usize,
         timing: Timing,
-        sessions_only: bool,
+        newer: bool,
         ctl: Arc<Control>,
     ) -> Arc<Bridge> {
         let b = Arc::new(Bridge {
@@ -603,7 +606,8 @@ impl Bridge {
             failed_starts: Mutex::new(0),
             checking: AtomicBool::new(false),
             speaks: AtomicBool::new(false),
-            sessions_only,
+            newer,
+            turned_away: Mutex::default(),
             large: LargeBodies::default(),
             fatal: Mutex::new(None),
         });
@@ -651,7 +655,7 @@ impl Bridge {
         let mut answer = start(&probe());
         let refused = answer.as_ref().is_ok_and(|a| a.json.get("error").is_some());
         let mut speaks = false;
-        if refused && !self.sessions_only {
+        if refused {
             let newer = start(&modern::ourselves().discover(HELLO));
             let described = newer.as_ref().ok().and_then(modern::Described::read);
             if described.is_some_and(|d| d.modern) {
@@ -661,7 +665,7 @@ impl Bridge {
         self.speaks.store(speaks, Ordering::SeqCst);
         if speaks {
             log::warn(
-                "this MCP server only speaks version 2026-07-28: older clients can't use it.",
+                "this MCP server only speaks version 2026-07-28. Older clients can't use it, and all conversations of one person in one app share a program.",
             );
         }
         let answer = match answer {
@@ -978,6 +982,7 @@ impl Bridge {
     }
 
     fn stop_idle(&self) {
+        self.tell_who_stayed_away();
         let sessions: Vec<_> = lock(&self.state).sessions.values().cloned().collect();
         for s in sessions {
             // A standing stream is a client that listens: keep its program.
@@ -1017,7 +1022,7 @@ impl Bridge {
         let newer = req
             .header("mcp-protocol-version")
             .is_some_and(|v| v.as_str() > HTTP_VERSIONS[2]);
-        if newer && req.method == "POST" && !self.sessions_only {
+        if newer && req.method == "POST" && self.serves_newer() {
             return Ok(MAX_MESSAGE);
         }
         if req.header("mcp-session-id").is_none() {
@@ -1151,17 +1156,14 @@ impl Bridge {
         let initialize =
             matches!(&msg.kind, Kind::Request { method, .. } if method == "initialize");
         if msg.is_stateless() && !initialize {
-            if !self.sessions_only {
-                return self.stateless(req, &msg);
-            }
-            return refuse(
-                400,
-                "null",
-                -32600,
-                "This server speaks the MCP versions with sessions, up to 2025-11-25: send `initialize`.",
-            );
+            return if self.serves_newer() {
+                self.stateless(req, &msg)
+            } else {
+                self.turn_away(req, &msg)
+            };
         }
         if initialize {
+            lock(&self.turned_away).retain(|(caller, ..)| *caller != req.caller());
             return self.initialize(req, msg);
         }
         let s = match self.session(req) {

@@ -1,8 +1,7 @@
 //! Callers of MCP 2026-07-28, against the same fake program as `bridge_test`.
 
 use super::bridge_test::{
-    answer, ask as ask_session, bridge, bridge_with, events, next, number, open, programs, quick,
-    until,
+    answer, ask as ask_session, bridge, events, next, number, open, programs, quick, until,
 };
 use super::*;
 use crate::json;
@@ -121,7 +120,13 @@ fn result(m: &Json) -> &Json {
 
 /// A bridge whose program was checked, as the connector does.
 fn checked(mode: &str) -> Arc<Bridge> {
-    let b = bridge(mode);
+    newer_with(mode, quick())
+}
+
+/// With `--mcp-new`, except for the program that doesn't need it.
+fn newer_with(mode: &str, timing: Timing) -> Arc<Bridge> {
+    let spec = bridge(mode).spec.clone();
+    let b = Bridge::new(spec, 8, timing, mode != "newer", Control::new());
     b.first_check().unwrap();
     b
 }
@@ -367,8 +372,7 @@ fn questions_nobody_answers_or_can_be_asked() {
         idle: Duration::from_millis(500),
         ..quick()
     };
-    let b = bridge_with("full", 8, timing, None);
-    b.first_check().unwrap();
+    let b = newer_with("full", timing);
     let (state, key) = asked(&last(tool("ask").send(&b)));
     let s = || lock(&b.state).sessions.values().next().unwrap().clone();
     until("it is given up", || !lock(&s().running).busy());
@@ -595,13 +599,45 @@ fn versions_of_programs() {
         .first_check()
         .unwrap_err()
         .contains("no thanks"));
-    // Sessions only, if its owner wants that: the plain 400 that makes other clients use them.
-    let b = bridge_with("full", 8, quick(), None);
-    let spec = b.spec.clone();
-    b.shutdown();
-    let b = Bridge::new(spec, 8, quick(), true, Control::new());
+}
+
+#[test]
+fn sessions_are_the_default_and_the_owner_hears_who_needs_more() {
+    let b = bridge("full");
     b.first_check().unwrap();
-    assert_eq!(refused(tool("count").send(&b)), (400, -32600));
+    let probe = Call {
+        method: "server/discover",
+        ..Call::default()
+    };
+    let r = answer(probe.send(&b));
+    let text = String::from_utf8(r.body).unwrap();
+    // As a server that never heard of the newer version, so that clients fall back.
+    assert_eq!(r.status, 400);
+    assert!(
+        text.contains("\"code\":-32600") && text.contains("--mcp-new"),
+        "{text}"
+    );
+    let _ = answer(
+        Call {
+            who: "bob",
+            ..tool("count")
+        }
+        .send(&b),
+    );
+    let away = || {
+        let all = lock(&b.turned_away);
+        all.iter()
+            .map(|(c, app, _)| format!("{} {app}", c.trim()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(away(), ["ada app", "bob app"]);
+    assert_eq!(programs(&b), 0, "nothing is started for them");
+    // Ada's comes back with a session. Bob's doesn't, and the owner is told, once.
     open(&b, "ada");
+    b.tell_who_stayed_away();
+    assert_eq!(away(), ["bob app"], "it may still come");
+    lock(&b.turned_away)[0].2 -= Duration::from_secs(11);
+    b.tell_who_stayed_away();
+    assert!(away().is_empty());
     b.shutdown();
 }
