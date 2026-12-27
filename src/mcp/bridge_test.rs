@@ -137,12 +137,23 @@ fn fake_program() {
                     .get("arguments")
                     .and_then(|a| a.get_str("q"))
                     .unwrap();
+                let x = params
+                    .unwrap()
+                    .get("arguments")
+                    .and_then(|a| a.get_str("x"))
+                    .unwrap_or("");
                 say(&format!(
-                    r#"{{"jsonrpc":"2.0","id":"{q}","method":"elicitation/create","params":{{"message":"{q}"}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":"{q}","method":"elicitation/create","params":{{"message":"{q}{x}"}}}}"#
                 ));
                 if q == "a1" {
                     asker = id.clone();
                 }
+            }
+            (Some(_), "ended") => {
+                answer("{}");
+                say(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{asker},"result":{{"a":"ended"}}}}"#
+                ));
             }
             // One more question, of no call that runs; then the call that asked a1 ends.
             (Some(_), "more") => {

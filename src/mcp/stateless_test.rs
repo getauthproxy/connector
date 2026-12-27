@@ -4,6 +4,7 @@ use super::bridge_test::{
     answer, ask as ask_session, bridge, bridge_with, events, next, number, open, programs, quick,
     until, Flag,
 };
+use super::stateless::Held;
 use super::*;
 use crate::json;
 
@@ -826,13 +827,7 @@ fn a_question_nobody_saw_is_not_answered_by_leaving_it_open() {
     last(tool("more").send(&b));
     let s = only_session(&b);
     until("the late result", || {
-        let r = lock(&s.running);
-        let held = |p: &Pending| {
-            p.call
-                .as_ref()
-                .is_some_and(|c| c.held.as_ref().is_some_and(|h| h.is_late()))
-        };
-        r.pending.iter().any(held)
+        lock(&s.running).held().any(Held::is_late)
     });
     let again = last(accepts("a1", &state, &key).send(&b));
     assert_eq!(heard(&b), "a1:accept");
@@ -936,5 +931,47 @@ fn a_session_may_have_a_version_with_a_later_name() {
     ];
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"count"}}"#;
     result(&last(post(&b, "ada", body, &h)));
+    b.shutdown();
+}
+
+#[test]
+fn a_question_that_moves_was_not_seen_either() {
+    let b = checked("full");
+    let (state, key) = asked(&last(asks("a1").send(&b)));
+    let e = events(asks("c2").send(&b));
+    let s = only_session(&b);
+    until("the question", || lock(&s.running).held().count() == 2);
+    drop(e);
+    last(tool("ended").send(&b));
+    until("the late result", || {
+        lock(&s.running).held().any(Held::is_late)
+    });
+    let again = last(accepts("a1", &state, &key).send(&b));
+    assert!(again.to_compact().contains("c2"), "{}", again.to_compact());
+    assert_eq!(heard(&b), "a1:accept");
+    b.shutdown();
+}
+
+#[test]
+fn questions_that_wait_are_bounded() {
+    let b = checked("full");
+    let long = |n: usize, k: usize| {
+        let x = "x".repeat(k << 10);
+        Call {
+            params: format!(r#""name":"asks","arguments":{{"q":"q{n}","x":"{x}"}}"#),
+            ..Call::default()
+        }
+    };
+    // Not asked: the program hears an error.
+    let e = events(long(0, 300).send(&b));
+    assert_eq!(e.next(Duration::from_millis(300)), Next::Idle);
+    drop(e);
+    for n in 0..5 {
+        asked(&last(long(n, 200).send(&b)));
+    }
+    let s = only_session(&b);
+    let e = events(long(5, 200).send(&b));
+    assert_eq!(e.next(Duration::from_millis(300)), Next::Idle);
+    assert_eq!(lock(&s.running).held().count(), 5);
     b.shutdown();
 }

@@ -30,6 +30,10 @@ const MAX_STATES: usize = 64;
 /// How long one may be, and all of them together. Programs put a request's arguments in there.
 const MAX_STATE: usize = 256 * 1024;
 const MAX_STATE_BYTES: usize = 2 * MAX_STATE;
+/// The same for questions that wait for a person, and for results that wait with them.
+const MAX_QUESTION: usize = 256 * 1024;
+const MAX_QUESTION_BYTES: usize = 4 * MAX_QUESTION;
+const MAX_LATE_BYTES: usize = 10 * 1024 * 1024;
 
 const TOO_OLD: &str =
     "This question was answered already, or it is too old. Nothing was done with the answer.";
@@ -161,6 +165,12 @@ impl Running {
         !self.ended && self.process.as_ref().is_some_and(|q| Arc::ptr_eq(p, q))
     }
 
+    /// What waits for a person.
+    pub(super) fn held(&self) -> impl Iterator<Item = &Held> {
+        let calls = self.pending.iter().filter_map(|p| p.call.as_ref());
+        calls.filter_map(|c| c.held.as_ref())
+    }
+
     fn next_id(&mut self) -> u64 {
         self.last_id += 1;
         self.last_id
@@ -216,7 +226,14 @@ impl Running {
     /// waits for an answer already. The program gets the answer by the id of its question, so another of this caller's
     /// calls does too. Gives it back when there is nobody to ask.
     #[allow(clippy::result_large_err)]
-    fn put(&mut self, question: Question) -> Result<(), Question> {
+    fn put(&mut self, mut question: Question) -> Result<(), Question> {
+        question.shown = false;
+        let waiting = self.held().flat_map(|h| &h.questions);
+        let bytes: usize = waiting.map(|q| q.request.len()).sum();
+        let len = question.request.len();
+        if len > MAX_QUESTION || bytes + len > MAX_QUESTION_BYTES {
+            return Err(question);
+        }
         let held = self.pending.iter().filter(|p| p.held()).count();
         let calls = || {
             let all = self.pending.iter().enumerate().rev();
@@ -318,10 +335,18 @@ impl Session {
         match &msg.kind {
             Kind::Response { id } => {
                 if let Some(i) = r.pending.iter().position(|p| p.id == *id) {
+                    let late = r.held().filter_map(|h| h.late.as_ref());
+                    let fits =
+                        late.map(|m| m.raw.len()).sum::<usize>() + msg.raw.len() <= MAX_LATE_BYTES;
                     let held = r.pending[i].call.as_mut().and_then(|c| c.held.as_mut());
                     if let Some(h) = held {
                         // Its questions stay: they may be another call's, which still waits for their answers.
-                        h.late = Some(msg);
+                        h.late = if fits {
+                            Some(msg)
+                        } else {
+                            let why = "The result was too large to wait for the answers.";
+                            message::parse(&message::error(id, -32603, why)).ok()
+                        };
                         return;
                     }
                     let p = r.pending.remove(i);

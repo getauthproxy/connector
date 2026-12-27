@@ -14,8 +14,8 @@ struct Queue {
     bytes: usize,
     finished: bool,
     abandoned: bool,
-    /// The client left before it read everything.
-    lost: bool,
+    /// The reader got everything there was. It asks for more only once the client has what came before.
+    read: bool,
 }
 
 #[derive(Default)]
@@ -52,9 +52,7 @@ impl Outbox {
     /// The last event (a request's answer: always kept), then the end.
     pub fn finish(&self, last: Option<Vec<u8>>) {
         let mut q = self.lock();
-        if q.abandoned {
-            q.lost |= last.is_some();
-        } else if !q.finished {
+        if !q.finished && !q.abandoned {
             q.items.extend(last);
         }
         q.finished = true;
@@ -70,6 +68,7 @@ impl Outbox {
                 return Next::Event(e);
             }
             if q.finished {
+                q.read = !q.abandoned;
                 return Next::End;
             }
             let now = Instant::now();
@@ -88,14 +87,14 @@ impl Outbox {
     pub fn abandon(&self) {
         let mut q = self.lock();
         q.abandoned = true;
-        q.lost |= !q.items.is_empty();
         q.items.clear();
         q.bytes = 0;
     }
 
-    /// The client left, and what came last never reached it.
+    /// The client left, and may not have got what came last.
     pub fn lost(&self) -> bool {
-        self.lock().lost
+        let q = self.lock();
+        q.abandoned && !q.read
     }
 
     /// Somebody still reads it.
@@ -131,10 +130,19 @@ mod tests {
         o.push(b"a".to_vec());
         o.abandon();
         assert!(!o.open() && !o.push(b"b".to_vec()) && o.lost());
-        let o = Outbox::default();
-        o.abandon();
-        assert!(!o.lost());
         o.finish(Some(b"c".to_vec()));
         assert!(o.next(Duration::ZERO) == Next::End && o.lost());
+
+        // Taken out of the box, but was it sent?
+        for whole in [false, true] {
+            let o = Outbox::default();
+            o.finish(Some(b"a".to_vec()));
+            o.next(Duration::ZERO);
+            if whole {
+                assert_eq!(o.next(Duration::ZERO), Next::End);
+            }
+            o.abandon();
+            assert_eq!(o.lost(), !whole);
+        }
     }
 }

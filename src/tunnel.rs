@@ -2213,11 +2213,12 @@ impl Worker {
         let mut bytes = 0u64;
         let mut quiet_since = Instant::now();
         loop {
-            if self.budget.cancelled() {
-                return Served::Cancelled(Some(200));
-            }
+            // Asked at once after each event that was sent: who has it all may leave, and lost nothing.
             let event = match events.next(MCP_POLL) {
                 mcp::Next::Event(e) => e,
+                mcp::Next::Idle if self.budget.cancelled() => {
+                    return Served::Cancelled(Some(200));
+                }
                 mcp::Next::Idle if events.standing && bridge.stopping() => Vec::new(),
                 mcp::Next::Idle if quiet_since.elapsed() >= MCP_KEEPALIVE => {
                     b": keepalive\n\n".to_vec()
