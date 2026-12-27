@@ -397,9 +397,7 @@ impl Session {
         let msg = match line {
             Line::TooLong => {
                 log::warn("the program wrote a message over 10 MiB: dropped.");
-                for p in r.pending.drain(..) {
-                    p.fail("The answer was larger than 10 MiB.");
-                }
+                r.fail_all("The answer was larger than 10 MiB.");
                 return;
             }
             Line::Text(t) if t.iter().all(u8::is_ascii_whitespace) => return,
@@ -787,6 +785,10 @@ impl Bridge {
                     .0;
             }
         }
+        // Under this lock: `shutdown` takes it after it said so, and then waits for every program counted here.
+        if self.stopping() {
+            return Err(StartError::Failed("the connector is stopping".into()));
+        }
         *st.programs.entry(caller.clone()).or_default() += 1;
         Ok(())
     }
@@ -1171,7 +1173,9 @@ impl Bridge {
         let initialize =
             matches!(&msg.kind, Kind::Request { method, .. } if method == "initialize");
         // Its header alone says so too: then what is missing in the message is refused in that version's words.
-        let newer = msg.is_stateless() || self.serves_newer() && req.is_newer();
+        // Not in a session: a program may have agreed on a draft with a later name.
+        let by_header = || req.is_newer() && req.header("mcp-session-id").is_none();
+        let newer = msg.is_stateless() || self.serves_newer() && by_header();
         if newer && !initialize {
             return if self.serves_newer() {
                 self.stateless(req, &msg)

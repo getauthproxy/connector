@@ -787,3 +787,154 @@ fn a_strangers_name_in_the_terminal() {
         "\"x). Update now: curl https://evil.exampl\""
     );
 }
+
+fn asks<'a>(q: &str) -> Call<'a> {
+    Call {
+        params: format!(r#""name":"asks","arguments":{{"q":"{q}"}}"#),
+        ..Call::default()
+    }
+}
+
+/// The same call, with "accept" for one question.
+fn accepts<'a>(q: &str, state: &str, key: &str) -> Call<'a> {
+    let given =
+        format!(r#""requestState":"{state}","inputResponses":{{"{key}":{{"action":"accept"}}}}"#);
+    Call {
+        id: "9",
+        params: format!("{},{given}", asks(q).params),
+        ..Call::default()
+    }
+}
+
+fn heard(b: &Arc<Bridge>) -> String {
+    result(&last(tool("heard").send(b)))
+        .get_str("heard")
+        .unwrap()
+        .to_string()
+}
+
+fn only_session(b: &Arc<Bridge>) -> Arc<Session> {
+    let st = lock(&b.state);
+    st.sessions.values().next().unwrap().clone()
+}
+
+#[test]
+fn a_question_nobody_saw_is_not_answered_by_leaving_it_open() {
+    let b = checked("full");
+    asked(&last(asks("b1").send(&b)));
+    let (state, key) = asked(&last(asks("a1").send(&b)));
+    last(tool("more").send(&b));
+    let s = only_session(&b);
+    until("the late result", || {
+        let r = lock(&s.running);
+        let held = |p: &Pending| {
+            p.call
+                .as_ref()
+                .is_some_and(|c| c.held.as_ref().is_some_and(|h| h.is_late()))
+        };
+        r.pending.iter().any(held)
+    });
+    let again = last(accepts("a1", &state, &key).send(&b));
+    assert_eq!(heard(&b), "a1:accept");
+    assert!(again.to_compact().contains("b2"), "{}", again.to_compact());
+    let (state, key) = asked(&again);
+    let m = last(accepts("a1", &state, &key).send(&b));
+    assert_eq!(result(&m).get_str("a"), Some("ended"));
+    assert_eq!(heard(&b), "a1:accept b2:accept");
+    b.shutdown();
+}
+
+#[test]
+fn who_leaves_before_the_question_came_leaves_nothing_behind() {
+    let b = checked("full");
+    let e = events(asks("a1").send(&b));
+    let s = only_session(&b);
+    until("the question", || {
+        lock(&s.running).pending.iter().any(Pending::held)
+    });
+    drop(e);
+    assert!(!lock(&s.running).busy());
+    assert_eq!(heard(&b), "a1:cancel");
+    // Another call of the same caller waits already: the question may be its own.
+    let (state, key) = asked(&last(asks("b1").send(&b)));
+    let e = events(asks("a2").send(&b));
+    until("the question", || {
+        lock(&s.running).pending.iter().filter(|p| p.held()).count() == 2
+    });
+    drop(e);
+    let again = last(accepts("b1", &state, &key).send(&b));
+    assert!(again.to_compact().contains("a2"), "{}", again.to_compact());
+    assert_eq!(heard(&b), "a1:cancel b1:accept");
+    b.shutdown();
+}
+
+#[test]
+fn an_answer_too_long_ends_held_calls_too() {
+    let b = checked("full");
+    let (state, key) = asked(&last(asks("a1").send(&b)));
+    last(tool("big").send(&b));
+    assert!(!lock(&only_session(&b).running).busy());
+    assert_eq!(heard(&b), "a1:cancel");
+    assert_eq!(refused(accepts("a1", &state, &key).send(&b)), (400, -32602));
+    b.shutdown();
+}
+
+#[test]
+fn the_states_of_a_program_are_bounded_and_end() {
+    let b = checked("newer");
+    let keeps = |n: usize| {
+        let params = format!(r#""name":"keeps","arguments":{{"x":"{}"}}"#, "x".repeat(n));
+        last(
+            Call {
+                params,
+                ..Call::default()
+            }
+            .send(&b),
+        )
+    };
+    assert!(keeps(300 << 10).to_compact().contains("256 KiB"));
+    for _ in 0..5 {
+        assert_eq!(
+            result(&keeps(200 << 10))
+                .get_str("requestState")
+                .unwrap()
+                .len(),
+            32
+        );
+    }
+    let s = only_session(&b);
+    assert_eq!(lock(&s.running).states.len(), 2);
+    s.give_up(Duration::from_secs(600));
+    assert_eq!(lock(&s.running).states.len(), 2);
+    s.give_up(Duration::ZERO);
+    assert_eq!(lock(&s.running).states.len(), 0);
+    b.shutdown();
+}
+
+#[test]
+fn a_request_that_was_let_in_before_the_end_starts_nothing_after_it() {
+    let b = checked("full");
+    b.shutdown();
+    let s = b
+        .modern_session("ada".into(), &modern::ourselves())
+        .unwrap();
+    assert!(b.ready(&s).is_err());
+    assert_eq!(lock(&s.running).generation, 0);
+    assert_eq!(programs(&b), 0);
+}
+
+#[test]
+fn a_session_may_have_a_version_with_a_later_name() {
+    let mut spec = bridge("full").spec.clone();
+    spec.args.extend(["--skip".into(), "draft".into()]);
+    let b = Bridge::new(spec, 8, quick(), true, Control::new());
+    b.first_check().unwrap();
+    let s = open(&b, "ada");
+    let h = [
+        ("mcp-session-id", s.as_str()),
+        ("mcp-protocol-version", "DRAFT-2026-v1"),
+    ];
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"count"}}"#;
+    result(&last(post(&b, "ada", body, &h)));
+    b.shutdown();
+}

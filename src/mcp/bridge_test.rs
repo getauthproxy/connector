@@ -39,7 +39,9 @@ fn fake_program() {
     if matches!(mode.as_str(), "breaks" | "newer") && flagged {
         std::process::exit(3);
     }
-    let version = if mode == "changes" && flagged {
+    let version = if std::env::args().any(|a| a == "draft") {
+        "DRAFT-2026-v1"
+    } else if mode == "changes" && flagged {
         "2025-03-26"
     } else {
         "2025-11-25"
@@ -48,6 +50,7 @@ fn fake_program() {
     let mut first = String::new();
     let mut initialized = false;
     let mut waits = String::new();
+    let (mut asker, mut heard) = (String::new(), String::new());
     let (mut listens, mut cancelled) = (Vec::<(String, String)>::new(), Vec::<String>::new());
     let mut lines = std::io::stdin().lock().lines();
     while let Some(line) = lines.next() {
@@ -127,6 +130,49 @@ fn fake_program() {
                 r#"{{"jsonrpc":"2.0","id":{waits},"result":{{"heard":{}}}}}"#,
                 m.get("result").unwrap().to_compact()
             )),
+            // Asks with the id it was given.
+            (Some(_), "asks") => {
+                let q = params
+                    .unwrap()
+                    .get("arguments")
+                    .and_then(|a| a.get_str("q"))
+                    .unwrap();
+                say(&format!(
+                    r#"{{"jsonrpc":"2.0","id":"{q}","method":"elicitation/create","params":{{"message":"{q}"}}}}"#
+                ));
+                if q == "a1" {
+                    asker = id.clone();
+                }
+            }
+            // One more question, of no call that runs; then the call that asked a1 ends.
+            (Some(_), "more") => {
+                answer("{}");
+                std::thread::sleep(Duration::from_millis(100));
+                say(
+                    r#"{"jsonrpc":"2.0","id":"b2","method":"elicitation/create","params":{"message":"b2"}}"#,
+                );
+                say(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{asker},"result":{{"a":"ended"}}}}"#
+                ));
+            }
+            (None, _) if mode == "full" && m.get("result").is_some() => {
+                let id = m.get_str("id").unwrap_or("?");
+                let action = m.get("result").unwrap().get_str("action").unwrap_or("?");
+                heard.push_str(&format!("{id}:{action} "));
+            }
+            (Some(_), "heard") => {
+                answer(&format!(r#"{{"heard":"{}"}}"#, heard.trim()));
+            }
+            (Some(_), "keeps") => {
+                let x = params
+                    .unwrap()
+                    .get("arguments")
+                    .and_then(|a| a.get_str("x"))
+                    .unwrap();
+                answer(&format!(
+                    r#"{{"resultType":"input_required","requestState":"{x}"}}"#
+                ));
+            }
             (Some(_), "subscribed") => answer(&format!(r#"{{"n":{}}}"#, listens.len())),
             (Some(_), "cancelled") => {
                 answer(&format!(r#"{{"ids":[{}]}}"#, cancelled.join(",")));

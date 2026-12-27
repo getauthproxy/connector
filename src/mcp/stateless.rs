@@ -27,6 +27,9 @@ const MAX_QUESTIONS: usize = 8;
 const MAX_LISTENS: usize = 32;
 /// States of a program that speaks this version, remembered for its callers.
 const MAX_STATES: usize = 64;
+/// How long one may be, and all of them together. Programs put a request's arguments in there.
+const MAX_STATE: usize = 256 * 1024;
+const MAX_STATE_BYTES: usize = 2 * MAX_STATE;
 
 const TOO_OLD: &str =
     "This question was answered already, or it is too old. Nothing was done with the answer.";
@@ -36,6 +39,7 @@ pub(super) struct State {
     word: String,
     same: [u8; 32],
     theirs: String,
+    since: Instant,
 }
 
 /// The caller's side of a request that runs.
@@ -64,6 +68,8 @@ struct Question {
     id: String,
     sampling: bool,
     request: String,
+    /// The caller got to see it.
+    shown: bool,
 }
 
 impl Question {
@@ -128,14 +134,25 @@ impl Running {
     fn keep_state(&mut self, call: &Call, answer: &mut Vec<u8>) {
         let Some(word) = new_id() else { return };
         if let Some((theirs, ours)) = modern::exchange_state(answer, &word) {
+            if theirs.len() > MAX_STATE {
+                let why = "The program's requestState is larger than 256 KiB.";
+                *answer = message::error(&call.id, -32603, why);
+                return;
+            }
             *answer = ours;
-            if self.states.len() >= MAX_STATES {
-                self.states.pop_front();
+            let mut bytes =
+                theirs.len() + self.states.iter().map(|s| s.theirs.len()).sum::<usize>();
+            while self.states.len() >= MAX_STATES || bytes > MAX_STATE_BYTES {
+                let Some(oldest) = self.states.pop_front() else {
+                    break;
+                };
+                bytes -= oldest.theirs.len();
             }
             self.states.push_back(State {
                 word,
                 same: call.same,
                 theirs,
+                since: Instant::now(),
             });
         }
     }
@@ -179,11 +196,27 @@ impl Running {
             .any(|l| l.honored.uris.iter().any(|u| u == uri))
     }
 
-    /// Puts a question of the program to the caller of the call it most likely belongs to. stdio doesn't say which one
-    /// that is: the newest that runs, because tools ask soon after they are called and an older caller may have left;
-    /// else one that waits for an answer already. The program gets the answer by the id of its question, so another of
-    /// this caller's calls does too. False when there is nobody to ask.
+    /// A question of the program. False when there is nobody to ask.
     fn ask(&mut self, id: &str, sampling: bool, msg: &Message) -> bool {
+        let Some(request) = modern::question(msg) else {
+            return false;
+        };
+        let question = Question {
+            key: format!("question-{}", self.next_id()),
+            id: id.to_string(),
+            sampling,
+            request,
+            shown: false,
+        };
+        self.put(question).is_ok()
+    }
+
+    /// Puts a question to the caller of the call it most likely belongs to. stdio doesn't say which one that is: the
+    /// newest that runs, because tools ask soon after they are called and an older caller may have left; else one that
+    /// waits for an answer already. The program gets the answer by the id of its question, so another of this caller's
+    /// calls does too. Gives it back when there is nobody to ask.
+    #[allow(clippy::result_large_err)]
+    fn put(&mut self, question: Question) -> Result<(), Question> {
         let held = self.pending.iter().filter(|p| p.held()).count();
         let calls = || {
             let all = self.pending.iter().enumerate().rev();
@@ -199,26 +232,16 @@ impl Running {
             })
         };
         let Some(i) = running.or_else(waiting).map(|(i, _, _)| i) else {
-            return false;
+            return Err(question);
         };
-        let (Some(request), Some(state)) = (modern::question(msg), new_id()) else {
-            return false;
-        };
-        let key = format!("question-{}", self.next_id());
         let p = &mut self.pending[i];
-        let Some(call) = p.call.as_mut() else {
-            return false;
-        };
-        let question = Question {
-            key,
-            id: id.to_string(),
-            sampling,
-            request,
+        let (Some(call), Some(state)) = (p.call.as_mut(), new_id()) else {
+            return Err(question);
         };
         match &mut call.held {
             Some(h) => h.questions.push(question),
             None => {
-                let h = Held {
+                let mut h = Held {
                     state,
                     questions: vec![question],
                     since: Instant::now(),
@@ -228,12 +251,38 @@ impl Running {
                 call.held = Some(h);
             }
         }
-        true
+        Ok(())
+    }
+
+    /// The program is told to stop a held call, and that nobody will answer its questions.
+    fn drop_held(process: &Process, p: &Pending) {
+        let held = p.call.as_ref().and_then(|c| c.held.as_ref());
+        let questions = held.iter().flat_map(|h| &h.questions);
+        questions.for_each(|q| q.give_up(process));
+        if let Ok(n) = p.id.parse() {
+            process.send(modern::cancelled(n));
+        }
+    }
+
+    /// Every call fails: the program wrote something that can't be passed on, and nobody knows whose answer it was.
+    pub(super) fn fail_all(&mut self, why: &str) {
+        for p in std::mem::take(&mut self.pending) {
+            match &self.process {
+                Some(process) if p.held() => Self::drop_held(process, &p),
+                _ => p.fail(why),
+            }
+        }
     }
 }
 
 impl Held {
-    fn ask(&self, id: &str) -> Vec<u8> {
+    #[cfg(test)]
+    pub fn is_late(&self) -> bool {
+        self.late.is_some()
+    }
+
+    fn ask(&mut self, id: &str) -> Vec<u8> {
+        self.questions.iter_mut().for_each(|q| q.shown = true);
         let all: Vec<_> = self
             .questions
             .iter()
@@ -358,11 +407,19 @@ impl Session {
     /// The caller closed the stream of a request: in this version, that cancels it.
     pub(super) fn left(&self, outbox: &Arc<Outbox>) {
         let mut r = lock(&self.running);
-        let running = |p: &Pending| Arc::ptr_eq(&p.outbox, outbox) && !p.held();
-        if let Some(i) = r.pending.iter().position(running) {
-            let p = r.pending.remove(i);
-            if let (Some(process), Ok(n)) = (&r.process, p.id.parse()) {
+        // Not when it was asked something, and comes back with the answer: if it got the question.
+        let gone = |p: &Pending| Arc::ptr_eq(&p.outbox, outbox) && (!p.held() || outbox.lost());
+        if let Some(i) = r.pending.iter().position(gone) {
+            let mut p = r.pending.remove(i);
+            if let (Some(process), Ok(n)) = (r.process.clone(), p.id.parse()) {
                 process.send(modern::cancelled(n));
+                let held = p.call.as_mut().and_then(|c| c.held.take());
+                // They may be another call's.
+                for q in held.into_iter().flat_map(|h| h.questions) {
+                    if let Err(q) = r.put(q) {
+                        q.give_up(&process);
+                    }
+                }
             }
         }
         let this = |l: &Listening| Arc::ptr_eq(&l.outbox, outbox);
@@ -390,17 +447,15 @@ impl Session {
     /// Gives up calls whose questions nobody answered.
     pub(super) fn give_up(&self, after: Duration) {
         let mut r = lock(&self.running);
+        r.states.retain(|s| s.since.elapsed() < after);
         let process = r.process.clone();
         r.pending.retain(|p| {
             let held = p.call.as_ref().and_then(|c| c.held.as_ref());
-            let Some(h) = held.filter(|h| h.since.elapsed() >= after) else {
+            if held.is_none_or(|h| h.since.elapsed() < after) {
                 return true;
-            };
+            }
             if let Some(process) = &process {
-                h.questions.iter().for_each(|q| q.give_up(process));
-                if let Ok(n) = p.id.parse() {
-                    process.send(modern::cancelled(n));
-                }
+                Running::drop_held(process, p);
             }
             false
         });
@@ -654,7 +709,9 @@ impl Bridge {
             });
             !raw.is_some_and(|raw| process.send(result(&q.id, raw)))
         });
-        if let Some(late) = &held.late {
+        // One that this caller hasn't seen, asked in the meantime, is not theirs to leave open.
+        let unseen = held.questions.iter().any(|q| !q.shown);
+        if let Some(late) = held.late.as_ref().filter(|_| !unseen) {
             let answer = call.answer(late, s.speaks);
             held.questions.iter().for_each(|q| q.give_up(&process));
             r.pending.remove(i);

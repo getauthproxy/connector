@@ -14,6 +14,8 @@ struct Queue {
     bytes: usize,
     finished: bool,
     abandoned: bool,
+    /// The client left before it read everything.
+    lost: bool,
 }
 
 #[derive(Default)]
@@ -50,7 +52,9 @@ impl Outbox {
     /// The last event (a request's answer: always kept), then the end.
     pub fn finish(&self, last: Option<Vec<u8>>) {
         let mut q = self.lock();
-        if !q.finished && !q.abandoned {
+        if q.abandoned {
+            q.lost |= last.is_some();
+        } else if !q.finished {
             q.items.extend(last);
         }
         q.finished = true;
@@ -84,8 +88,14 @@ impl Outbox {
     pub fn abandon(&self) {
         let mut q = self.lock();
         q.abandoned = true;
+        q.lost |= !q.items.is_empty();
         q.items.clear();
         q.bytes = 0;
+    }
+
+    /// The client left, and what came last never reached it.
+    pub fn lost(&self) -> bool {
+        self.lock().lost
     }
 
     /// Somebody still reads it.
@@ -120,8 +130,11 @@ mod tests {
         let o = Outbox::default();
         o.push(b"a".to_vec());
         o.abandon();
-        assert!(!o.open() && !o.push(b"b".to_vec()));
+        assert!(!o.open() && !o.push(b"b".to_vec()) && o.lost());
+        let o = Outbox::default();
+        o.abandon();
+        assert!(!o.lost());
         o.finish(Some(b"c".to_vec()));
-        assert_eq!(o.next(Duration::ZERO), Next::End);
+        assert!(o.next(Duration::ZERO) == Next::End && o.lost());
     }
 }
