@@ -935,6 +935,7 @@ mod tests {
 
     #[test]
     fn a_file_in_the_middle_of_being_saved_changes_nothing() {
+        let _lock = crate::testutil::env_lock();
         crate::testutil::with_temp_config_dir(|dir| {
             let path = dir.join("apps");
             let write = |t: &str| std::fs::write(&path, t).unwrap();

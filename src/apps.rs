@@ -276,6 +276,7 @@ mod tests {
 
     #[test]
     fn a_missing_or_huge_file_is_an_error() {
+        let _lock = crate::testutil::env_lock();
         crate::testutil::with_temp_config_dir(|dir| {
             let path = dir.join("apps").to_string_lossy().into_owned();
             assert!(Source::File(path.clone()).read().is_err());
