@@ -241,6 +241,7 @@ authproxy-connector version | help
 | `--system-ca` | `AUTHPROXY_CONNECTOR_SYSTEM_CA=1` | On a [network that re-signs TLS](#networks-that-re-sign-tls): also accept this system's CA roots for AuthProxy. Whoever runs that network's proxy can then read and change the tunnel's traffic |
 | `--mcp -- <program> …` | | Instead of `--to`: [an MCP server that speaks stdio](#--mcp-an-mcp-server-that-speaks-stdio) |
 | `--mcp-max <n>` | | With `--mcp`: how many programs may run at once (default 8, at most 64) |
+| `--mcp-new` | `AUTHPROXY_CONNECTOR_MCP_NEW=1` | With `--mcp --`: also serve clients of MCP 2026-07-28 in that version. All conversations of one person in one app then share a program, instead of one each |
 | `--quiet` | | No access log. With `--mcp`, nor what the program writes on stderr |
 | `--org <org>`, `--name <name>` | | For `<port>`: the organization (if you belong to several) and the project name (default: the current directory's) |
 | `--allow <list>` | | For `<port>`: emails and `@domain` entries to **add** to who may sign in. Comma-separated, repeatable. `*` and public mail domains (`@gmail.com`, …) are refused |
@@ -341,9 +342,13 @@ authproxy-connector run acme/notes --mcp -- npx -y @modelcontextprotocol/server-
 - **No orphans:** the connector stops the program and everything it started. If the connector itself is
   killed, the program's stdin closes, which ends any MCP server that follows the specification. On Windows, the same goes
   for what `npx` started, if `npx` itself crashes.
-- **Protocol:** MCP Streamable HTTP with sessions (2025-03-26 to 2025-11-25). A client that also speaks 2026-07-28
-  falls back to them; one that speaks only 2026-07-28 can't connect. Messages up to 10 MiB. No batches, and no
-  resumption of a broken stream.
+- **Protocol:** MCP Streamable HTTP with sessions (2025-03-26 to 2025-11-25). A client that also speaks 2026-07-28 falls back to them.
+  Messages up to 10 MiB. No batches, no protocol extensions such as tasks, and no resumption of a broken stream.
+- **Clients that speak only 2026-07-28** need `--mcp-new`; the connector tells you when one was refused. Your program doesn't have to know that
+  version: the connector keeps a session with it and translates, its questions to the person included (they have 10 minutes to answer). It is
+  off by default because that version doesn't say which conversation a request belongs to: all conversations of one person in one app then
+  share a program, and what it remembers, such as an open browser page. Two people still never share one. Clients that speak both use it too.
+- **A program that speaks only 2026-07-28** is served in that version without the option. Clients of older versions can't use it.
 - The container image holds no other program, so `--mcp` needs an image of your own with the connector in it.
 
 ### Credentials

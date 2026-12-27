@@ -14,6 +14,8 @@ struct Queue {
     bytes: usize,
     finished: bool,
     abandoned: bool,
+    /// The reader got everything there was. It asks for more only once the client has what came before.
+    read: bool,
 }
 
 #[derive(Default)]
@@ -66,6 +68,7 @@ impl Outbox {
                 return Next::Event(e);
             }
             if q.finished {
+                q.read = !q.abandoned;
                 return Next::End;
             }
             let now = Instant::now();
@@ -86,6 +89,12 @@ impl Outbox {
         q.abandoned = true;
         q.items.clear();
         q.bytes = 0;
+    }
+
+    /// The client left, and may not have got what came last.
+    pub fn lost(&self) -> bool {
+        let q = self.lock();
+        q.abandoned && !q.read
     }
 
     /// Somebody still reads it.
@@ -120,8 +129,20 @@ mod tests {
         let o = Outbox::default();
         o.push(b"a".to_vec());
         o.abandon();
-        assert!(!o.open() && !o.push(b"b".to_vec()));
+        assert!(!o.open() && !o.push(b"b".to_vec()) && o.lost());
         o.finish(Some(b"c".to_vec()));
-        assert_eq!(o.next(Duration::ZERO), Next::End);
+        assert!(o.next(Duration::ZERO) == Next::End && o.lost());
+
+        // Taken out of the box, but was it sent?
+        for whole in [false, true] {
+            let o = Outbox::default();
+            o.finish(Some(b"a".to_vec()));
+            o.next(Duration::ZERO);
+            if whole {
+                assert_eq!(o.next(Duration::ZERO), Next::End);
+            }
+            o.abandon();
+            assert_eq!(o.lost(), !whole);
+        }
     }
 }

@@ -596,6 +596,9 @@ impl<'a> Parser<'a> {
         if self.i + 4 > self.b.len() {
             return Err(());
         }
+        if !self.b[self.i..self.i + 4].iter().all(u8::is_ascii_hexdigit) {
+            return Err(()); // `from_str_radix` would take a sign.
+        }
         let slice = std::str::from_utf8(&self.b[self.i..self.i + 4]).map_err(|_| ())?;
         let v = u32::from_str_radix(slice, 16).map_err(|_| ())?;
         self.i += 4;
@@ -763,6 +766,7 @@ mod tests {
             "{\"x\":\"\0\"}",
             "{\u{a0}}",
             "\u{feff}{}",
+            r#"{"x":"\u+061"}"#,
             "{} {}",
             "{",
             "[]",

@@ -14,15 +14,16 @@
 //! - **The program lives shorter than its session.** After a crash, a long idle time or an eviction,
 //!   the next request starts it again and replays the client's own handshake. If it then describes
 //!   itself differently, the session ends: the client must not go on with what it learnt before.
-//! - MCP versions with sessions (2025-03-26 to 2025-11-25). A client that also speaks the later,
-//!   stateless version falls back on the plain 400 it gets without a session.
+//! - MCP versions with sessions (2025-03-26 to 2025-11-25) here, and the one without (2026-07-28) in [`stateless`].
 //!
 //! Nothing a caller sends chooses the program or its arguments, and message contents are never logged.
 
 mod message;
+mod modern;
 mod outbox;
 mod process;
 pub mod screen;
+mod stateless;
 
 pub use message::MAX_MESSAGE;
 pub use outbox::Next;
@@ -61,6 +62,9 @@ const MAX_FAILED_STARTS: u32 = 3;
 /// The versions this transport exists in, for `MCP-Protocol-Version`.
 const HTTP_VERSIONS: [&str; 3] = ["2025-03-26", "2025-06-18", "2025-11-25"];
 
+/// The id of our own first message to a program that serves callers of the version without sessions.
+const HELLO: &str = "\"authproxy-hello\"";
+
 /// The connector's own handshake, to check the program before the tunnel opens.
 fn probe() -> Vec<u8> {
     format!(
@@ -82,6 +86,8 @@ pub struct Timing {
     pub evictable: Duration,
     /// Crashes further apart than this don't add up.
     pub crash_window: Duration,
+    /// A question to a caller of the version without sessions is given up after this long.
+    pub question: Duration,
 }
 
 /// A site changed to another type can have public paths, and a gateway can be told to send no identity.
@@ -97,6 +103,7 @@ impl Default for Timing {
             idle: Duration::from_secs(3600),
             evictable: Duration::from_secs(300),
             crash_window: Duration::from_secs(60),
+            question: Duration::from_secs(600),
         }
     }
 }
@@ -122,6 +129,12 @@ impl Request<'_> {
             let a = a.to_ascii_lowercase();
             a.contains("text/event-stream") || a.contains("*/*")
         })
+    }
+
+    /// Its header names a version after those with sessions.
+    fn is_newer(&self) -> bool {
+        self.header("mcp-protocol-version")
+            .is_some_and(|v| v.as_str() > HTTP_VERSIONS[2])
     }
 
     /// Who is calling: the person, or the service account.
@@ -156,11 +169,22 @@ pub enum Reply {
 /// The reading side of a response stream. Dropped = the client left.
 pub struct Events {
     outbox: Arc<Outbox>,
-    /// A GET stream: it answers nothing, so nobody waits for it when the connector stops.
+    /// A stream that only listens: it answers nothing, so nobody waits for it when the connector stops.
     pub standing: bool,
+    /// Whose request ends with the stream.
+    cancels: Option<Weak<Session>>,
 }
 
 impl Events {
+    /// Of a session for callers of the version without sessions.
+    fn of(s: &Arc<Session>, outbox: Arc<Outbox>, standing: bool) -> Events {
+        Events {
+            outbox,
+            standing,
+            cancels: Some(Arc::downgrade(s)),
+        }
+    }
+
     pub fn next(&self, wait: Duration) -> Next {
         self.outbox.next(wait)
     }
@@ -169,6 +193,9 @@ impl Events {
 impl Drop for Events {
     fn drop(&mut self) {
         self.outbox.abandon();
+        if let Some(s) = self.cancels.as_ref().and_then(Weak::upgrade) {
+            s.left(&self.outbox);
+        }
     }
 }
 
@@ -209,6 +236,21 @@ struct Pending {
     id: String,
     progress: Option<String>,
     outbox: Arc<Outbox>,
+    /// For a caller of the version without sessions; `id` is ours then.
+    call: Option<stateless::Call>,
+}
+
+impl Pending {
+    /// A question was put to the caller, who isn't back yet.
+    fn held(&self) -> bool {
+        self.call.as_ref().is_some_and(|c| c.held.is_some())
+    }
+
+    fn fail(&self, why: &str) {
+        let id = self.call.as_ref().map_or(&self.id, |c| &c.id);
+        let e = message::error(id, -32603, why);
+        self.outbox.finish(Some(message::event(&e)));
+    }
 }
 
 struct Handshake {
@@ -233,19 +275,34 @@ struct Running {
     crashes: VecDeque<Instant>,
     ended: bool,
     warned: bool,
+    /// For callers of the version without sessions: our last id, who listens, what the program is.
+    last_id: u64,
+    listens: Vec<stateless::Listening>,
+    states: VecDeque<stateless::State>,
+    described: Option<modern::Described>,
 }
 
 impl Running {
-    /// Somebody still waits for an answer.
+    /// Somebody still waits for an answer, or was asked something.
     fn busy(&self) -> bool {
-        self.pending.iter().any(|p| p.outbox.open())
+        self.pending.iter().any(|p| p.outbox.open() || p.held())
+    }
+
+    fn listening(&self) -> bool {
+        self.standing.as_ref().is_some_and(|o| o.open())
+            || self.listens.iter().any(stateless::Listening::open)
     }
 }
 
 struct Session {
     id: String,
     caller: String,
-    initialize: Message,
+    /// The first message to the program: the client's `initialize`, or ours.
+    hello: Message,
+    /// For callers of the version without sessions.
+    client: Option<modern::Client>,
+    /// The program gets that version, not a session.
+    speaks: bool,
     /// What the program answered the first time: its version and its capabilities.
     described: Mutex<Option<(Option<Json>, Option<Json>)>>,
     /// Held while the program starts, so that two requests don't start two.
@@ -260,10 +317,37 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Session {
     fn new(id: String, caller: String, initialize: Message) -> Arc<Session> {
+        Session::with(id, caller, initialize, None, false)
+    }
+
+    fn modern(
+        id: String,
+        caller: String,
+        client: modern::Client,
+        speaks: bool,
+    ) -> Option<Arc<Session>> {
+        let hello = if speaks {
+            client.discover(HELLO)
+        } else {
+            client.initialize(HELLO)
+        };
+        let hello = message::parse(&hello).ok()?;
+        Some(Session::with(id, caller, hello, Some(client), speaks))
+    }
+
+    fn with(
+        id: String,
+        caller: String,
+        hello: Message,
+        client: Option<modern::Client>,
+        speaks: bool,
+    ) -> Arc<Session> {
         Arc::new(Session {
             id,
             caller,
-            initialize,
+            hello,
+            client,
+            speaks,
             described: Mutex::new(None),
             starting: Mutex::new(()),
             running: Mutex::new(Running::default()),
@@ -281,7 +365,7 @@ impl Session {
             return true;
         }
         let r = lock(&self.running);
-        r.busy() || r.standing.as_ref().is_some_and(|o| o.open())
+        r.busy() || r.listening()
     }
 
     /// Since when nobody has needed the program, if it runs and nobody waits for it.
@@ -313,10 +397,7 @@ impl Session {
         let msg = match line {
             Line::TooLong => {
                 log::warn("the program wrote a message over 10 MiB: dropped.");
-                for p in r.pending.drain(..) {
-                    let e = message::error(&p.id, -32603, "The answer was larger than 10 MiB.");
-                    p.outbox.finish(Some(message::event(&e)));
-                }
+                r.fail_all("The answer was larger than 10 MiB.");
                 return;
             }
             Line::Text(t) if t.iter().all(u8::is_ascii_whitespace) => return,
@@ -333,13 +414,20 @@ impl Session {
                 }
             },
         };
+        if let Kind::Response { id } = &msg.kind {
+            if r.handshake.as_ref().is_some_and(|h| h.id == *id) {
+                if let Some(h) = r.handshake.take() {
+                    let _ = h.answer.send(msg);
+                }
+                return;
+            }
+        }
+        if let Some(client) = &self.client {
+            return self.on_modern(&mut r, client, msg);
+        }
         match &msg.kind {
             Kind::Response { id } => {
-                if r.handshake.as_ref().is_some_and(|h| h.id == *id) {
-                    if let Some(h) = r.handshake.take() {
-                        let _ = h.answer.send(msg);
-                    }
-                } else if let Some(i) = r.pending.iter().position(|p| p.id == *id) {
+                if let Some(i) = r.pending.iter().position(|p| p.id == *id) {
                     let p = r.pending.remove(i);
                     p.outbox.finish(Some(msg.event()));
                 }
@@ -384,6 +472,7 @@ impl Session {
             if let Some(o) = r.standing.take() {
                 o.finish(None);
             }
+            r.listens.drain(..).for_each(|l| l.end());
             r.process.take()
         };
         if let Some(p) = process {
@@ -453,6 +542,13 @@ pub struct Bridge {
     failed_starts: Mutex<u32>,
     /// We are asking the program ourselves whether it still works.
     checking: AtomicBool,
+    /// The program only speaks MCP 2026-07-28. Settled by [`Bridge::check`].
+    speaks: AtomicBool,
+    /// Callers of the version without sessions are served by any program (`--mcp-new`). Off by default: that version
+    /// doesn't name the conversation, so all of one person's in one app share a program, and may move each other's state.
+    newer: bool,
+    /// Callers who used that version and were refused, with their app, and since when. Most come back with a session.
+    turned_away: Mutex<Vec<(String, String, Instant)>>,
     pub large: LargeBodies,
     fatal: Mutex<Option<String>>,
 }
@@ -502,6 +598,7 @@ impl Bridge {
         spec: CommandSpec,
         max_programs: usize,
         timing: Timing,
+        newer: bool,
         ctl: Arc<Control>,
     ) -> Arc<Bridge> {
         let b = Arc::new(Bridge {
@@ -513,6 +610,9 @@ impl Bridge {
             room: Condvar::new(),
             failed_starts: Mutex::new(0),
             checking: AtomicBool::new(false),
+            speaks: AtomicBool::new(false),
+            newer,
+            turned_away: Mutex::default(),
             large: LargeBodies::default(),
             fatal: Mutex::new(None),
         });
@@ -545,11 +645,38 @@ impl Bridge {
 
     /// Starts the program once, asks it who it is, and stops it. Before the tunnel opens, so that a
     /// typo never shows an address as working.
+    ///
+    /// This also settles how we speak with it. One that knows sessions gets them, whether it also knows the version
+    /// without or not: some of those (on the Python SDK) can put questions to the caller with a session only. The other
+    /// version is for programs that refuse `initialize`.
     pub fn check(self: &Arc<Self>, wait: Duration) -> Result<String, String> {
-        let initialize = message::parse(&probe()).map_err(|e| e.text().to_string())?;
-        let s = Session::new(String::new(), String::new(), initialize);
-        let answer = self.start(&s, wait);
-        s.end();
+        let start = |hello: &[u8]| {
+            let hello = message::parse(hello).map_err(|e| StartError::Failed(e.text().into()))?;
+            let s = Session::new(String::new(), String::new(), hello);
+            let answer = self.start(&s, wait);
+            s.end();
+            answer
+        };
+        let mut answer = start(&probe());
+        let refused = answer.as_ref().is_ok_and(|a| a.json.get("error").is_some());
+        let mut speaks = false;
+        if refused {
+            let newer = start(&modern::ourselves().discover(HELLO));
+            let described = newer.as_ref().ok().and_then(modern::Described::read);
+            if described.is_some_and(|d| d.modern) {
+                (answer, speaks) = (newer, true);
+            }
+        }
+        // Only what the program said, never that it didn't start this time: it may run for somebody.
+        let before = self.speaks.load(Ordering::SeqCst);
+        if speaks || (answer.is_ok() && !refused) {
+            self.speaks.store(speaks, Ordering::SeqCst);
+        }
+        if speaks && !before {
+            log::warn(
+                "this MCP server only speaks version 2026-07-28. Older clients can't use it, and all conversations of one person in one app share a program.",
+            );
+        }
         let answer = match answer {
             Ok(a) => a,
             Err(StartError::Failed(why)) => return Err(why),
@@ -567,10 +694,12 @@ impl Bridge {
                 sanitize_terminal_text(why)
             ));
         };
-        let info = result.get("serverInfo");
-        Ok(sanitize_terminal_text(
-            info.and_then(|i| i.get_str("name")).unwrap_or("unnamed"),
-        ))
+        let described = modern::Described::read(&answer);
+        let name = result
+            .get("serverInfo")
+            .and_then(|i| i.get_str("name"))
+            .or(described.as_ref().and_then(modern::Described::name));
+        Ok(sanitize_terminal_text(name.unwrap_or("unnamed")))
     }
 
     pub fn first_check(self: &Arc<Self>) -> Result<String, String> {
@@ -656,6 +785,10 @@ impl Bridge {
                     .0;
             }
         }
+        // Under this lock: `shutdown` takes it after it said so, and then waits for every program counted here.
+        if self.stopping() {
+            return Err(StartError::Failed("the connector is stopping".into()));
+        }
         *st.programs.entry(caller.clone()).or_default() += 1;
         Ok(())
     }
@@ -673,7 +806,7 @@ impl Bridge {
 
     /// Starts the session's program and replays the client's `initialize`.
     fn start(self: &Arc<Self>, s: &Arc<Session>, wait: Duration) -> Result<Message, StartError> {
-        let Kind::Request { id, .. } = &s.initialize.kind else {
+        let Kind::Request { id, .. } = &s.hello.kind else {
             return Err(StartError::Failed("not a request".into()));
         };
         self.reserve(s)?;
@@ -723,7 +856,7 @@ impl Bridge {
             }
             r.process = Some(process.clone());
         }
-        process.send(s.initialize.raw.clone());
+        process.send(s.hello.raw.clone());
         // In short waits: Ctrl-C must not wait for a program that is still downloading.
         let deadline = Instant::now() + wait;
         let answer = loop {
@@ -857,15 +990,24 @@ impl Bridge {
     }
 
     fn forget(&self, s: &Session) {
-        lock(&self.state).sessions.remove(&s.id);
+        {
+            // Not another one that has its name by now.
+            let mut st = lock(&self.state);
+            let same = |k: &Arc<Session>| std::ptr::eq(Arc::as_ptr(k), s);
+            if st.sessions.get(&s.id).is_some_and(same) {
+                st.sessions.remove(&s.id);
+            }
+        }
         s.end();
     }
 
     fn stop_idle(&self) {
+        self.tell_who_stayed_away();
         let sessions: Vec<_> = lock(&self.state).sessions.values().cloned().collect();
         for s in sessions {
             // A standing stream is a client that listens: keep its program.
-            let listening = lock(&s.running).standing.as_ref().is_some_and(|o| o.open());
+            let listening = lock(&s.running).listening();
+            s.give_up(self.timing.question);
             let unused = s
                 .idle_since()
                 .is_some_and(|since| since.elapsed() >= self.timing.idle);
@@ -895,6 +1037,10 @@ impl Bridge {
         }
         if self.stopping() {
             return Err(stopping_now());
+        }
+        // The version without sessions: such a request says all it needs itself.
+        if req.is_newer() && req.method == "POST" && self.serves_newer() {
+            return Ok(MAX_MESSAGE);
         }
         if req.header("mcp-session-id").is_none() {
             // Only an `initialize` gets anywhere without a session.
@@ -942,7 +1088,7 @@ impl Bridge {
         let s = lock(&self.state)
             .sessions
             .get(&id)
-            .filter(|s| s.caller == req.caller())
+            .filter(|s| s.caller == req.caller() && s.client.is_none())
             .cloned()
             .ok_or_else(no_session)?;
         if let Some(v) = req.header("mcp-protocol-version") {
@@ -990,6 +1136,7 @@ impl Bridge {
         Reply::Events(Events {
             outbox,
             standing: true,
+            cancels: None,
         })
     }
 
@@ -1023,18 +1170,22 @@ impl Bridge {
                 );
             }
         };
-        if msg.is_stateless() {
-            return refuse(
-                400,
-                "null",
-                -32600,
-                "This server speaks the MCP versions with sessions, up to 2025-11-25: send `initialize`.",
-            );
+        let initialize =
+            matches!(&msg.kind, Kind::Request { method, .. } if method == "initialize");
+        // Its header alone says so too: then what is missing in the message is refused in that version's words.
+        // Not in a session: a program may have agreed on a draft with a later name.
+        let by_header = || req.is_newer() && req.header("mcp-session-id").is_none();
+        let newer = msg.is_stateless() || self.serves_newer() && by_header();
+        if newer && !initialize {
+            return if self.serves_newer() {
+                self.stateless(req, &msg)
+            } else {
+                self.turn_away(req, &msg)
+            };
         }
-        if let Kind::Request { method, .. } = &msg.kind {
-            if method == "initialize" {
-                return self.initialize(req, msg);
-            }
+        if initialize {
+            lock(&self.turned_away).retain(|(caller, ..)| *caller != req.caller());
+            return self.initialize(req, msg);
         }
         let s = match self.session(req) {
             Ok(s) => s,
@@ -1056,7 +1207,12 @@ impl Bridge {
                 // Only what the program that runs now asked for.
                 if r.asked.remove(id) {
                     if let Some(p) = &r.process {
-                        p.send(msg.raw.clone());
+                        // No question was about folders: those are answered by us.
+                        p.send(if msg.answers_with_roots() {
+                            message::no_roots(id)
+                        } else {
+                            msg.raw.clone()
+                        });
                     }
                 }
                 empty(202)
@@ -1153,6 +1309,7 @@ impl Bridge {
                 id: id.to_string(),
                 progress: msg.asked_progress_token(),
                 outbox: outbox.clone(),
+                call: None,
             });
             // Under the lock: the end of this program fails every request it finds here.
             let same = r.process.as_ref().is_some_and(|p| Arc::ptr_eq(p, &process));
@@ -1164,6 +1321,7 @@ impl Bridge {
         Reply::Events(Events {
             outbox,
             standing: false,
+            cancels: None,
         })
     }
 
@@ -1213,12 +1371,7 @@ fn ended(
                 r.process = None;
                 r.handshake = None;
                 for p in r.pending.drain(..) {
-                    let e = message::error(
-                        &p.id,
-                        -32603,
-                        "The program stopped before it answered. It starts again with the next request, without what it had in memory.",
-                    );
-                    p.outbox.finish(Some(message::event(&e)));
+                    p.fail("The program stopped before it answered. It starts again with the next request, without what it had in memory.");
                 }
                 if !stopped {
                     log::error(&format!("the program stopped by itself ({how})."));
@@ -1282,3 +1435,6 @@ fn new_id() -> Option<String> {
 #[cfg(test)]
 #[path = "bridge_test.rs"]
 mod bridge_test;
+#[cfg(test)]
+#[path = "stateless_test.rs"]
+mod stateless_test;
