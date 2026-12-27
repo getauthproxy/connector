@@ -241,6 +241,7 @@ authproxy-connector version | help
 | `--system-ca` | `AUTHPROXY_CONNECTOR_SYSTEM_CA=1` | On a [network that re-signs TLS](#networks-that-re-sign-tls): also accept this system's CA roots for AuthProxy. Whoever runs that network's proxy can then read and change the tunnel's traffic |
 | `--mcp -- <program> …` | | Instead of `--to`: [an MCP server that speaks stdio](#--mcp-an-mcp-server-that-speaks-stdio) |
 | `--mcp-max <n>` | | With `--mcp`: how many programs may run at once (default 8, at most 64) |
+| `--mcp-sessions` | `AUTHPROXY_CONNECTOR_MCP_SESSIONS=1` | With `--mcp --`: only the MCP versions with sessions, so that each conversation has its own program. A client that speaks only 2026-07-28 can't connect then |
 | `--quiet` | | No access log. With `--mcp`, nor what the program writes on stderr |
 | `--org <org>`, `--name <name>` | | For `<port>`: the organization (if you belong to several) and the project name (default: the current directory's) |
 | `--allow <list>` | | For `<port>`: emails and `@domain` entries to **add** to who may sign in. Comma-separated, repeatable. `*` and public mail domains (`@gmail.com`, …) are refused |
@@ -317,8 +318,10 @@ authproxy-connector run acme/notes --mcp -- npx -y @modelcontextprotocol/server-
 > limit who gets in with the site's access rules. Give a file server one folder, never your home directory: that
 > one also holds saved sign-ins, the connector's and other tools'.
 
-- **One program per MCP session.** Two people, or two conversations, never share one. A session belongs to
-  the person who opened it.
+- **Two people never share a program.** Neither do two conversations, with a client of the MCP versions that have sessions
+  (up to 2025-11-25): each session gets its own program and belongs to the person who opened it. A client that speaks 2026-07-28 doesn't
+  say which conversation a request belongs to, so all conversations of one person in one app share a program. If yours keeps something
+  per conversation, such as a browser, `--mcp-sessions` serves only the versions with sessions.
 - **Signed-in callers only.** A request in which AuthProxy names no one gets a 401 and starts nothing: a public
   path, if the site is changed to another type, or an MCP server whose identity headers are turned off.
 - **A caller can't choose your folders.** MCP clients can announce folders of their own computer (roots), and some
@@ -341,9 +344,10 @@ authproxy-connector run acme/notes --mcp -- npx -y @modelcontextprotocol/server-
 - **No orphans:** the connector stops the program and everything it started. If the connector itself is
   killed, the program's stdin closes, which ends any MCP server that follows the specification. On Windows, the same goes
   for what `npx` started, if `npx` itself crashes.
-- **Protocol:** MCP Streamable HTTP with sessions (2025-03-26 to 2025-11-25). A client that also speaks 2026-07-28
-  falls back to them; one that speaks only 2026-07-28 can't connect. Messages up to 10 MiB. No batches, and no
-  resumption of a broken stream.
+- **Protocol:** MCP Streamable HTTP, 2025-03-26 to 2025-11-25 and 2026-07-28. Your program doesn't have to know the newest one: the connector
+  keeps a session with it and translates, its questions to the person included (they have 10 minutes to answer). A program that knows only
+  2026-07-28 works too, for clients that speak it. With `--to <url> --mcp`, the versions are your server's own matter. Extensions of the
+  protocol, such as tasks, don't pass. Messages up to 10 MiB. No batches, and no resumption of a broken stream.
 - The container image holds no other program, so `--mcp` needs an image of your own with the connector in it.
 
 ### Credentials
