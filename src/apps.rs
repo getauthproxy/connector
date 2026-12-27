@@ -206,6 +206,15 @@ mod tests {
     }
 
     #[test]
+    fn two_apps_may_run_at_one_address() {
+        let l = parse(
+            "people = http://grafana:3000\nagents = http://grafana:3000 --host-header preserve\n",
+        );
+        assert_eq!((l.apps.len(), l.problems.len()), (2, 0));
+        assert_eq!(l.apps[0].target, l.apps[1].target);
+    }
+
+    #[test]
     fn a_comment_goes_to_the_end_of_the_line() {
         let l = parse(
             "# old: grafana = http://a:1; wiki = http://b:2\nn8n = 5678 # was; nas = 3000\nx = 1;# y = 2; z = 3\n",
