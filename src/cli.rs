@@ -18,6 +18,7 @@ use crate::session;
 use crate::share;
 use crate::store::{self, Credentials};
 use crate::supervisor::{exit, Credential, Supervisor};
+use crate::trust::opted_in;
 use crate::trust::Trust;
 use crate::tunnel::{Control, HostMode, Local, RunConfig};
 use std::sync::Arc;
@@ -63,6 +64,9 @@ OPTIONS
   --to <url> --mcp        For an MCP server that speaks HTTP: a caller never tells it which folders
                           to open (MCP roots). Everything else passes as it is
   --mcp-max <n>           With --mcp: how many programs may run at once (default 8, at most 64)
+  --mcp-sessions          With --mcp and a program: serve only the MCP versions with sessions, so that
+                          each conversation has its own program. A client that speaks only 2026-07-28
+                          can't connect then (env AUTHPROXY_CONNECTOR_MCP_SESSIONS=1)
   --takeover              Replace another connector that holds this site
   --local-insecure-tls    Don't verify the local target's certificate (local leg only)
   --system-ca             On a network whose proxy re-signs TLS: also accept this system's CA
@@ -111,6 +115,7 @@ pub struct Opts {
     pub reset_allow: bool,
     pub mcp: bool,
     pub mcp_max: Option<String>,
+    pub mcp_sessions: bool,
     /// What follows `--`: the program of `--mcp` and its arguments.
     pub command: Vec<String>,
     pub verbose: bool,
@@ -171,6 +176,7 @@ pub fn parse(argv: &[String]) -> Result<Opts, AppError> {
                 o.mcp = true
             }
             "--mcp-max" => o.mcp_max = Some(take(&mut i)?),
+            "--mcp-sessions" => o.mcp_sessions = true,
             "--takeover" => o.takeover = true,
             "--local-insecure-tls" => o.local_insecure_tls = true,
             "--system-ca" => {
@@ -237,7 +243,9 @@ fn dispatch(argv: &[String], deps: &Deps) -> Result<i32, AppError> {
             "--allow and --reset-allow go with `authproxy-connector <port>`.".into(),
         ));
     }
-    if (o.mcp || o.mcp_max.is_some()) && !matches!(cmd, Some("run" | "help" | "version")) {
+    if (o.mcp || o.mcp_max.is_some() || o.mcp_sessions)
+        && !matches!(cmd, Some("run" | "help" | "version"))
+    {
         return Err(AppError::Usage(
             "--mcp goes with `authproxy-connector run`.".into(),
         ));
@@ -357,7 +365,18 @@ fn mcp_bridge(o: &Opts, ctl: &Arc<Control>) -> Result<Arc<Bridge>, AppError> {
     let mut spec = CommandSpec::resolve(&o.command, std::env::var_os("PATH").as_deref())
         .map_err(AppError::Usage)?;
     spec.secret_env.extend(o.key_env.clone());
-    Ok(Bridge::new(spec, max, mcp::Timing::default(), ctl.clone()))
+    Ok(Bridge::new(
+        spec,
+        max,
+        mcp::Timing::default(),
+        o.mcp_sessions
+            || opted_in(
+                std::env::var("AUTHPROXY_CONNECTOR_MCP_SESSIONS")
+                    .ok()
+                    .as_deref(),
+            ),
+        ctl.clone(),
+    ))
 }
 
 fn split_site(s: &str) -> Result<(String, String), AppError> {
@@ -382,6 +401,10 @@ fn cmd_run(
     // With `--to`, the server speaks HTTP itself.
     let bridge = if o.mcp && o.to.is_none() {
         Some(mcp_bridge(o, &deps.ctl)?)
+    } else if o.mcp_sessions {
+        return Err(AppError::Usage(
+            "--mcp-sessions goes with --mcp and a program.".into(),
+        ));
     } else if o.mcp_max.is_some() {
         return Err(AppError::Usage(
             "--mcp-max goes with --mcp and a program.".into(),

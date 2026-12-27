@@ -104,6 +104,11 @@ const FIELDS: &[&[&str]] = &[
     &["result", "protocolVersion"],
     &["result", "capabilities"],
     &["result", "serverInfo"],
+    &["result", "supportedVersions"],
+    &["result", "instructions"],
+    &["result", "_meta", "io.modelcontextprotocol/serverInfo"],
+    &["params", "_meta", "io.modelcontextprotocol/subscriptionId"],
+    &["params", "uri"],
     &["result", "roots"],
     &["error", "message"],
 ];
@@ -111,7 +116,7 @@ const FIELDS: &[&[&str]] = &[
 /// An id or a progress token as a key: its JSON text, so `1` and `"1"` stay different. Only one that every program
 /// writes back the same: `1.5`, `1e3`, very large numbers and control characters are refused, since the answer
 /// would never be recognised.
-fn key(v: Option<&Json>) -> Option<String> {
+pub fn key(v: Option<&Json>) -> Option<String> {
     let same = match v? {
         Json::Num(n) => {
             // Written the way every program writes it, and exact in a double.

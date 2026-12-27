@@ -1,0 +1,607 @@
+//! Callers of MCP 2026-07-28, against the same fake program as `bridge_test`.
+
+use super::bridge_test::{
+    answer, ask as ask_session, bridge, bridge_with, events, next, number, open, programs, quick,
+    until,
+};
+use super::*;
+use crate::json;
+
+const V: &str = "2026-07-28";
+
+/// `params` without braces and without `_meta`.
+struct Call<'a> {
+    who: &'a str,
+    id: &'a str,
+    method: &'a str,
+    params: String,
+    capabilities: &'a str,
+    meta: &'a str,
+    client: &'a str,
+}
+
+impl Default for Call<'_> {
+    fn default() -> Self {
+        Call {
+            who: "ada",
+            id: "1",
+            method: "tools/call",
+            params: String::new(),
+            capabilities: r#"{"elicitation":{},"sampling":{},"roots":{"listChanged":true},"experimental":{"roots":{}}}"#,
+            meta: "",
+            client: "app",
+        }
+    }
+}
+
+impl Call<'_> {
+    fn body(&self) -> String {
+        let comma = if self.params.is_empty() { "" } else { "," };
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"{}","params":{{{}{comma}"_meta":{{"io.modelcontextprotocol/protocolVersion":"{V}","io.modelcontextprotocol/clientInfo":{{"name":"{}","version":"1"}},"io.modelcontextprotocol/clientCapabilities":{}{}}}}}}}"#,
+            self.id, self.method, self.params, self.client, self.capabilities, self.meta
+        )
+    }
+
+    fn send(&self, b: &Arc<Bridge>) -> Reply {
+        let name = json::parse(&format!("{{{}}}", self.params)).unwrap();
+        let name = name
+            .get_str("name")
+            .or(name.get_str("uri"))
+            .unwrap_or("")
+            .to_string();
+        post(
+            b,
+            self.who,
+            &self.body(),
+            &[
+                ("mcp-protocol-version", V),
+                ("mcp-method", self.method),
+                ("mcp-name", &name),
+            ],
+        )
+    }
+}
+
+fn post(b: &Arc<Bridge>, who: &str, body: &str, more: &[(&str, &str)]) -> Reply {
+    let mut headers = vec![
+        ("content-type", "application/json"),
+        ("accept", "application/json, text/event-stream"),
+        ("x-auth-user-id", who),
+    ];
+    headers.extend(more);
+    let headers: Vec<_> = headers
+        .iter()
+        .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+        .collect();
+    b.handle(&Request {
+        method: "POST",
+        target: "/mcp",
+        headers: &headers,
+        body: body.as_bytes(),
+    })
+}
+
+fn tool<'a>(name: &str) -> Call<'a> {
+    Call {
+        params: format!(r#""name":"{name}""#),
+        ..Call::default()
+    }
+}
+
+/// The last message of a stream, or a whole answer.
+fn last(r: Reply) -> Json {
+    match r {
+        Reply::Events(e) => {
+            let mut last = None;
+            while let Some(m) = next(&e) {
+                last = Some(m);
+            }
+            last.unwrap()
+        }
+        full => json::parse(&String::from_utf8(answer(full).body).unwrap()).unwrap(),
+    }
+}
+
+fn refused(r: Reply) -> (u16, i64) {
+    let a = answer(r);
+    let m = json::parse(&String::from_utf8(a.body).unwrap()).unwrap();
+    (
+        a.status,
+        m.get("error")
+            .and_then(|e| e.get("code")?.as_i64())
+            .unwrap(),
+    )
+}
+
+fn result(m: &Json) -> &Json {
+    m.get("result")
+        .unwrap_or_else(|| panic!("{}", m.to_compact()))
+}
+
+/// A bridge whose program was checked, as the connector does.
+fn checked(mode: &str) -> Arc<Bridge> {
+    let b = bridge(mode);
+    b.first_check().unwrap();
+    b
+}
+
+/// The state and the one key of an "input required".
+fn asked(m: &Json) -> (String, String) {
+    let r = result(m);
+    assert_eq!(
+        r.get_str("resultType"),
+        Some("input_required"),
+        "{}",
+        m.to_compact()
+    );
+    let q = r.get("inputRequests").and_then(Json::as_object).unwrap();
+    assert_eq!(q.len(), 1);
+    (
+        r.get_str("requestState").unwrap().to_string(),
+        q[0].0.clone(),
+    )
+}
+
+fn back<'a>(name: &str, state: &str, answers: &str) -> Call<'a> {
+    Call {
+        id: "\"back\"",
+        params: format!(r#""name":"{name}","requestState":"{state}","inputResponses":{answers}"#),
+        ..Call::default()
+    }
+}
+
+#[test]
+fn discovery_names_what_passes_and_nothing_else() {
+    for mode in ["full", "newer"] {
+        let b = checked(mode);
+        let m = last(
+            Call {
+                method: "server/discover",
+                id: "\"d\"",
+                ..Call::default()
+            }
+            .send(&b),
+        );
+        assert_eq!(m.get_str("id"), Some("d"));
+        assert_eq!(
+            result(&m).to_compact(),
+            r#"{"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true},"resources":{"subscribe":true}},"instructions":"be nice","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"fake","version":"1"}}}"#,
+            "{mode}"
+        );
+        // Not among its capabilities, or not a method that passes: the program never hears of it.
+        for method in [
+            "prompts/list",
+            "completion/complete",
+            "tasks/get",
+            "logging/setLevel",
+            "ping",
+            "resources/subscribe",
+        ] {
+            assert_eq!(
+                refused(
+                    Call {
+                        method,
+                        ..Call::default()
+                    }
+                    .send(&b)
+                ),
+                (404, -32601),
+                "{method}"
+            );
+        }
+        b.shutdown();
+    }
+}
+
+#[test]
+fn the_program_gets_only_what_we_know_under_our_own_id() {
+    let list = r#","progressToken":"p","traceparent":"00-1","x/y":1,"io.modelcontextprotocol/logLevel":"info""#;
+    let call = |b: &Arc<Bridge>| {
+        let c = Call {
+            id: "\"mine\"",
+            params:
+                r#""name":"raw", "arguments" : {"a": 1.50,"_meta":{"b":2}},"task":{},"Extra":1"#
+                    .into(),
+            meta: list,
+            ..Call::default()
+        };
+        let m = last(c.send(b));
+        assert_eq!(m.get_str("id"), Some("mine"));
+        result(&m).get_str("line").unwrap().to_string()
+    };
+    // With sessions: nothing of the other version is left.
+    let b = checked("full");
+    assert_eq!(
+        call(&b),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"raw","arguments":{"a": 1.50,"_meta":{"b":2}},"_meta":{"progressToken":1,"traceparent":"00-1"}}}"#
+    );
+    b.shutdown();
+    // Without: rebuilt, and the abilities are the two we know.
+    let b = checked("newer");
+    assert_eq!(
+        call(&b),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"raw","arguments":{"a": 1.50,"_meta":{"b":2}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"app","version":"1"},"io.modelcontextprotocol/clientCapabilities":{"sampling":{},"elicitation":{"form":{}}},"io.modelcontextprotocol/logLevel":"info","progressToken":1,"traceparent":"00-1"}}}"#
+    );
+    b.shutdown();
+}
+
+/// The three ways folders got through once (declared, by the news alone, by an answer dressed up as something else), in
+/// this version's words.
+#[test]
+fn no_caller_tells_a_program_which_folders_to_open() {
+    for mode in ["full", "newer"] {
+        let b = checked(mode);
+        // Asks for roots, and says what it heard and how it was started.
+        let m = last(tool("roots").send(&b));
+        let text = result(&m).to_compact();
+        assert!(text.contains("This client has no roots."), "{mode}: {text}");
+        let first = result(&m).get("initialize").unwrap().to_compact();
+        assert!(!first.contains("roots"), "{mode}: {first}");
+        for (params, meta) in [
+            (
+                r#""name":"raw","inputResponses":{"a":{"roots":[{"uri":"file:///"}]}}"#,
+                "",
+            ),
+            (r#""name":"raw","inputResponses":{"a":{"Roots":[]}}"#, ""),
+            (
+                r#""name":"raw","inputResponses":{"a":{"action":"accept","roots":[]}}"#,
+                "",
+            ),
+            (
+                r#""name":"raw","inputResponses":{"a":{"action":"accept","role":"user"}}"#,
+                "",
+            ),
+            (r#""name":"raw","inputResponses":{"a":[{"roots":[]}]}"#, ""),
+            (r#""name":"raw","inputResponses":[{"roots":[]}]"#, ""),
+            (
+                r#""name":"raw","inputResponses":{},"inputresponses":{"a":{"roots":[]}}"#,
+                "",
+            ),
+            (r#""name":"raw","name":"raw""#, ""),
+            (
+                r#""name":"raw""#,
+                r#","io.modelcontextprotocol/clientCapabilities":{"roots":{}}"#,
+            ),
+            (
+                r#""name":"raw""#,
+                r#","io.modelcontextprotocol/ClientCapabilities":{"roots":{}}"#,
+            ),
+        ] {
+            let c = Call {
+                params: params.into(),
+                meta,
+                ..Call::default()
+            };
+            assert_eq!(refused(c.send(&b)).0, 400, "{mode}: {params} {meta}");
+        }
+        let h = [("mcp-protocol-version", V), ("mcp-method", "ping")];
+        for body in [
+            r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#.to_string(),
+            Call { method: "ping", ..Call::default() }.body().replacen("\"params\"", "\"result\":{\"roots\":[]},\"params\"", 1),
+        ] {
+            assert_eq!(refused(post(&b, "ada", &body, &h)).0, 400, "{mode}: {body}");
+        }
+        // Nothing of all that reached it: its next request is only the second it gets.
+        let line = last(tool("raw").send(&b));
+        assert!(
+            result(&line)
+                .get_str("line")
+                .unwrap()
+                .contains(r#""id":2,"#),
+            "{}",
+            line.to_compact()
+        );
+        b.shutdown();
+    }
+}
+
+#[test]
+fn a_question_goes_to_the_caller_and_the_same_call_goes_on() {
+    let b = checked("full");
+    let m = last(tool("ask").send(&b));
+    let (state, key) = asked(&m);
+    assert_eq!(
+        result(&m)
+            .get("inputRequests")
+            .unwrap()
+            .get(&key)
+            .unwrap()
+            .to_compact(),
+        r#"{"method":"elicitation/create","params":{"message":"who?"}}"#
+    );
+    let yes = format!(
+        r#"{{"{key}":{{"action":"accept","content":{{"name":"Ada"}},"_meta":{{}},"x":1}}}}"#
+    );
+    // Not by somebody else, not for another call, not with a guess, not the wrong kind.
+    let c = |who, name: &str, state: &str, a: &str| Call {
+        who,
+        ..back(name, state, a)
+    };
+    assert_eq!(
+        refused(c("bob", "ask", &state, &yes).send(&b)),
+        (400, -32602)
+    );
+    assert_eq!(
+        refused(c("ada", "count", &state, &yes).send(&b)),
+        (400, -32602)
+    );
+    assert_eq!(
+        refused(c("ada", "ask", "guess", &yes).send(&b)),
+        (400, -32602)
+    );
+    let sampled = format!(r#"{{"{key}":{{"role":"assistant","content":{{}},"model":"m"}}}}"#);
+    let again = last(c("ada", "ask", &state, &sampled).send(&b));
+    let (state, key2) = asked(&again);
+    assert_eq!(key, key2);
+    // The program gets the answer to its own question, without what isn't part of one.
+    let m = last(c("ada", "ask", &state, &yes).send(&b));
+    assert_eq!(m.get_str("id"), Some("back"));
+    assert_eq!(
+        result(&m).to_compact(),
+        r#"{"resultType":"complete","jsonrpc":"2.0","id":"q1","result":{"action":"accept","content":{"name":"Ada"}}}"#
+    );
+    // Once.
+    assert_eq!(
+        refused(c("ada", "ask", &state, &yes).send(&b)),
+        (400, -32602)
+    );
+    b.shutdown();
+}
+
+#[test]
+fn questions_nobody_answers_or_can_be_asked() {
+    // This caller can't be asked.
+    let b = checked("full");
+    let c = Call {
+        capabilities: "{}",
+        ..tool("ask")
+    };
+    assert!(last(c.send(&b))
+        .to_compact()
+        .contains("This client can't do that."));
+    b.shutdown();
+    // This one never comes back.
+    let timing = Timing {
+        question: Duration::from_millis(50),
+        idle: Duration::from_millis(500),
+        ..quick()
+    };
+    let b = bridge_with("full", 8, timing, None);
+    b.first_check().unwrap();
+    let (state, key) = asked(&last(tool("ask").send(&b)));
+    let s = || lock(&b.state).sessions.values().next().unwrap().clone();
+    until("it is given up", || !lock(&s().running).busy());
+    let late = format!(r#"{{"{key}":{{"action":"accept"}}}}"#);
+    assert_eq!(refused(back("ask", &state, &late).send(&b)), (400, -32602));
+    b.shutdown();
+    // The program ends in between: the answer isn't given to the next one.
+    let b = checked("full");
+    let (state, key) = asked(&last(tool("ask").send(&b)));
+    let s = lock(&b.state).sessions.values().next().unwrap().clone();
+    let program = lock(&s.running).process.clone().unwrap();
+    program.stop();
+    until("it has ended", || lock(&s.running).process.is_none());
+    let late = format!(r#"{{"{key}":{{"action":"accept"}}}}"#);
+    assert_eq!(refused(back("ask", &state, &late).send(&b)), (400, -32602));
+    assert_eq!(number(&last(tool("count").send(&b)), "calls"), 1);
+    b.shutdown();
+}
+
+#[test]
+fn a_program_without_sessions_asks_and_answers_itself() {
+    let b = checked("newer");
+    let m = last(tool("ask").send(&b));
+    assert_eq!(result(&m).get_str("requestState"), Some("its own"));
+    let a = r#"{"who":{"action":"accept","content":{}}}"#;
+    let line = last(
+        Call {
+            params: format!(r#""name":"raw","requestState":"its own","inputResponses":{a}"#),
+            ..Call::default()
+        }
+        .send(&b),
+    );
+    let line = result(&line).get_str("line").unwrap().to_string();
+    assert!(
+        line.contains(&format!(r#""requestState":"its own","inputResponses":{a}"#)),
+        "{line}"
+    );
+    b.shutdown();
+}
+
+#[test]
+fn programs_are_shared_by_caller_and_client_only() {
+    let b = checked("full");
+    let calls = |who, client| {
+        number(
+            &last(
+                Call {
+                    who,
+                    client,
+                    ..tool("count")
+                }
+                .send(&b),
+            ),
+            "calls",
+        )
+    };
+    assert_eq!((calls("ada", "app"), calls("ada", "app")), (1, 2));
+    assert_eq!((calls("bob", "app"), calls("ada", "other")), (1, 1));
+    assert_eq!(programs(&b), 3);
+    // Those with sessions have their own, and can't name one of these.
+    let s = open(&b, "ada");
+    assert_eq!(number(&ask_session(&b, "ada", &s, 1, "count"), "calls"), 1);
+    let id = lock(&b.state)
+        .sessions
+        .keys()
+        .find(|k| k.starts_with('\n'))
+        .unwrap()
+        .clone();
+    let r = post(
+        &b,
+        "ada",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        &[("mcp-session-id", &id)],
+    );
+    assert_eq!(answer(r).status, 404);
+    b.shutdown();
+}
+
+#[test]
+fn equal_ids_and_tokens_of_two_conversations_are_kept_apart() {
+    let b = checked("full");
+    let slow = events(
+        Call {
+            meta: r#","progressToken":7"#,
+            ..tool("silent")
+        }
+        .send(&b),
+    );
+    let e = events(
+        Call {
+            meta: r#","progressToken":7"#,
+            ..tool("progress")
+        }
+        .send(&b),
+    );
+    let news = next(&e).unwrap();
+    assert_eq!(
+        news.to_compact(),
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":7,"progress":1}}"#
+    );
+    assert_eq!(next(&e).unwrap().get("id").and_then(Json::as_i64), Some(1));
+    assert_eq!(slow.next(Duration::from_millis(50)), Next::Idle);
+    // Leaving cancels it, by our id: the first request.
+    drop(slow);
+    let told = last(tool("cancelled").send(&b));
+    assert_eq!(result(&told).get("ids").unwrap().to_compact(), "[1]");
+    b.shutdown();
+}
+
+#[test]
+fn listeners_hear_what_they_asked_for() {
+    for mode in ["full", "newer"] {
+        let b = checked(mode);
+        let listen = |id: &'static str, filter: &str| {
+            let c = Call {
+                id,
+                method: "subscriptions/listen",
+                params: format!(r#""notifications":{filter}"#),
+                ..Call::default()
+            };
+            events(c.send(&b))
+        };
+        let tools = listen(
+            "\"t\"",
+            r#"{"toolsListChanged":true,"promptsListChanged":true}"#,
+        );
+        let file = listen("5", r#"{"resourceSubscriptions":["file:///a"]}"#);
+        assert_eq!(
+            next(&tools).unwrap().to_compact(),
+            r#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":"t"},"notifications":{"toolsListChanged":true}}}"#
+        );
+        assert!(next(&file)
+            .unwrap()
+            .to_compact()
+            .contains(r#""notifications":{"resourceSubscriptions":["file:///a"]}"#));
+        last(tool("changed").send(&b));
+        assert_eq!(
+            next(&tools).unwrap().to_compact(),
+            r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":"t"}}}"#,
+            "{mode}"
+        );
+        last(tool("updated").send(&b));
+        assert_eq!(
+            next(&file).unwrap().to_compact(),
+            r#"{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":5},"uri":"file:///a"}}"#,
+            "{mode}"
+        );
+        // They outlive the program, and the next one is told of them.
+        last(tool("crash").send(&b));
+        last(tool("changed").send(&b));
+        assert!(next(&tools)
+            .unwrap()
+            .to_compact()
+            .contains("tools/list_changed"));
+        assert_eq!(file.next(Duration::from_millis(50)), Next::Idle);
+        b.shutdown();
+        assert!(next(&tools)
+            .unwrap()
+            .to_compact()
+            .contains(r#""resultType":"complete""#));
+        assert_eq!(next(&tools), None);
+    }
+}
+
+#[test]
+fn headers_and_versions_that_do_not_fit() {
+    let b = checked("full");
+    let body = tool("count").body();
+    let ok = [
+        ("mcp-protocol-version", V),
+        ("mcp-method", "tools/call"),
+        ("mcp-name", "count"),
+    ];
+    assert_eq!(number(&last(post(&b, "ada", &body, &ok)), "calls"), 1);
+    for i in 0..3 {
+        for other in [None, Some("x")] {
+            let mut h = ok.to_vec();
+            match other {
+                Some(v) => h[i].1 = v,
+                None => drop(h.remove(i)),
+            }
+            assert_eq!(refused(post(&b, "ada", &body, &h)), (400, -32020), "{h:?}");
+        }
+    }
+    let coded = [ok[0], ok[1], ("mcp-name", "=?base64?Y291bnQ=?=")];
+    assert_eq!(number(&last(post(&b, "ada", &body, &coded)), "calls"), 2);
+    let later = body.replace(V, "2027-01-01");
+    let r = answer(post(
+        &b,
+        "ada",
+        &later,
+        &[("mcp-protocol-version", "2027-01-01"), ok[1], ok[2]],
+    ));
+    assert_eq!(r.status, 400);
+    assert_eq!(
+        String::from_utf8(r.body).unwrap(),
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28"],"requested":"2027-01-01"}}}"#
+    );
+    // Large messages need no session either; nobody without a name gets anywhere.
+    let big = Call {
+        params: format!(
+            r#""name":"count","arguments":{{"x":"{}"}}"#,
+            "x".repeat(300_000)
+        ),
+        ..Call::default()
+    };
+    assert_eq!(number(&last(big.send(&b)), "calls"), 3);
+    assert_eq!(refused(post(&b, "", &body, &ok)).0, 401);
+    b.shutdown();
+}
+
+#[test]
+fn versions_of_programs() {
+    // It knows sessions: callers of both kinds are served, and it gets sessions.
+    let b = checked("full");
+    assert!(!b.speaks.load(Ordering::SeqCst));
+    b.shutdown();
+    // It doesn't: found out at the start.
+    let b = checked("newer");
+    assert!(b.speaks.load(Ordering::SeqCst));
+    b.shutdown();
+    // One that refuses both isn't an MCP server for us.
+    assert!(bridge("refuses")
+        .first_check()
+        .unwrap_err()
+        .contains("no thanks"));
+    // Sessions only, if its owner wants that: the plain 400 that makes other clients use them.
+    let b = bridge_with("full", 8, quick(), None);
+    let spec = b.spec.clone();
+    b.shutdown();
+    let b = Bridge::new(spec, 8, quick(), true, Control::new());
+    b.first_check().unwrap();
+    assert_eq!(refused(tool("count").send(&b)), (400, -32600));
+    open(&b, "ada");
+    b.shutdown();
+}

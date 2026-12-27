@@ -43,7 +43,7 @@ pub struct Trust {
 }
 
 /// The opt-in counts only when it is unmistakable.
-fn opted_in(value: Option<&str>) -> bool {
+pub fn opted_in(value: Option<&str>) -> bool {
     value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 

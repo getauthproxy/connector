@@ -5,7 +5,7 @@ use crate::json;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
-const WAIT: Duration = Duration::from_secs(10);
+pub(super) const WAIT: Duration = Duration::from_secs(10);
 
 // --- The program -----------------------------------------------------------------------------
 
@@ -13,6 +13,9 @@ fn say(line: &str) {
     let mut o = std::io::stdout().lock();
     let _ = writeln!(o, "{line}").and_then(|()| o.flush());
 }
+
+const FULL: &str =
+    r#"{"tools":{"listChanged":true},"resources":{"subscribe":true},"extensions":{"x":{}}}"#;
 
 /// Not a test: an MCP server over stdio when the arguments say so. libtest's own output on stdout
 /// is the rubbish that a real program may print.
@@ -44,6 +47,7 @@ fn fake_program() {
     let mut calls = 0;
     let mut first = String::new();
     let mut initialized = false;
+    let (mut listens, mut cancelled) = (Vec::<(String, String)>::new(), Vec::<String>::new());
     let mut lines = std::io::stdin().lock().lines();
     while let Some(line) = lines.next() {
         let line = line.unwrap();
@@ -63,10 +67,34 @@ fn fake_program() {
             (Some("initialize"), _) if mode == "refuses" => say(&format!(
                 r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32602,"message":"no thanks"}}}}"#
             )),
+            // Speaks MCP 2026-07-28 only.
+            (Some("initialize"), _) if mode == "newer" => say(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32022,"message":"no sessions"}}}}"#
+            )),
+            (Some("server/discover"), _) if mode == "newer" => answer(&format!(
+                r#"{{"resultType":"complete","supportedVersions":["2026-07-28","2027-01-01"],"capabilities":{FULL},"instructions":"be nice","_meta":{{"io.modelcontextprotocol/serverInfo":{{"name":"fake","version":"1"}}}}}}"#
+            )),
+            (Some("subscriptions/listen"), _) => {
+                let n = params.unwrap().get("notifications").unwrap().to_compact();
+                say(&format!(
+                    r#"{{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{{"_meta":{{"io.modelcontextprotocol/subscriptionId":{id}}},"notifications":{n}}}}}"#
+                ));
+                listens.push((id.clone(), n));
+            }
+            (Some("resources/subscribe"), _) => {
+                listens.push((String::new(), params.unwrap().to_compact()));
+                answer("{}");
+            }
+            (Some("initialize"), _) if mode == "full" => answer(&format!(
+                r#"{{"protocolVersion":"{version}","capabilities":{FULL},"instructions":"be nice","serverInfo":{{"name":"fake","version":"1"}}}}"#
+            )),
             (Some("initialize"), _) => answer(&format!(
                 r#"{{"protocolVersion":"{version}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"fake","version":"1"}}}}"#
             )),
             (Some("notifications/initialized"), _) => initialized = true,
+            (Some("notifications/cancelled"), _) if mode == "full" => {
+                cancelled.push(params.unwrap().get("requestId").unwrap().to_compact())
+            }
             (Some("notifications/cancelled"), _) => say(
                 r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"cancelled"}}"#,
             ),
@@ -86,6 +114,48 @@ fn fake_program() {
                 say(&format!(
                     r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":1}}}}"#
                 ));
+                answer("{}");
+            }
+            (Some(_), "cancelled") => {
+                answer(&format!(r#"{{"ids":[{}]}}"#, cancelled.join(",")));
+            }
+            (Some(_), "raw") => answer(&format!(
+                r#"{{"line":{}}}"#,
+                Json::Str(line.clone()).to_compact()
+            )),
+            (Some(_), "ask") if mode == "newer" => answer(
+                r#"{"resultType":"input_required","inputRequests":{"who":{"method":"elicitation/create","params":{}}},"requestState":"its own"}"#,
+            ),
+            (Some(_), "ask") if mode == "full" => {
+                say(
+                    r#"{"jsonrpc":"2.0","id":"q1","method":"elicitation/create","params":{"message":"who?","elicitationId":"e","_meta":{}}}"#,
+                );
+                let reply = lines.next().unwrap().unwrap();
+                answer(reply.trim());
+            }
+            // News, in the way of each version.
+            (Some(_), "changed" | "updated") if matches!(mode.as_str(), "full" | "newer") => {
+                let (method, wants, uri) = if what == "changed" {
+                    ("tools/list_changed", "toolsListChanged", "")
+                } else {
+                    ("resources/updated", "file:///a", r#""uri":"file:///a""#)
+                };
+                if mode == "full"
+                    && (what == "changed" || listens.iter().any(|l| l.1.contains(wants)))
+                {
+                    say(&format!(
+                        r#"{{"jsonrpc":"2.0","method":"notifications/{method}","params":{{{uri}}}}}"#
+                    ));
+                }
+                let theirs = listens
+                    .iter()
+                    .filter(|l| mode == "newer" && l.1.contains(wants));
+                for (id, _) in theirs {
+                    let comma = if uri.is_empty() { "" } else { "," };
+                    say(&format!(
+                        r#"{{"jsonrpc":"2.0","method":"notifications/{method}","params":{{"_meta":{{"io.modelcontextprotocol/subscriptionId":{id}}}{comma}{uri}}}}}"#
+                    ));
+                }
                 answer("{}");
             }
             // Asks the client something, and answers with what it said.
@@ -151,7 +221,7 @@ fn fake_args(mode: &str) -> Vec<String> {
 
 // --- Helpers ---------------------------------------------------------------------------------
 
-fn quick() -> Timing {
+pub(super) fn quick() -> Timing {
     Timing {
         handshake: WAIT,
         first_handshake: WAIT,
@@ -159,7 +229,7 @@ fn quick() -> Timing {
     }
 }
 
-struct Flag(PathBuf);
+pub(super) struct Flag(PathBuf);
 
 impl Flag {
     fn new(name: &str) -> Flag {
@@ -178,7 +248,12 @@ impl Drop for Flag {
     }
 }
 
-fn bridge_with(mode: &str, max: usize, timing: Timing, flag: Option<&Flag>) -> Arc<Bridge> {
+pub(super) fn bridge_with(
+    mode: &str,
+    max: usize,
+    timing: Timing,
+    flag: Option<&Flag>,
+) -> Arc<Bridge> {
     let mut args = fake_args(mode);
     if let Some(f) = flag {
         args.extend(["--skip".to_string(), format!("flag={}", f.0.display())]);
@@ -188,17 +263,17 @@ fn bridge_with(mode: &str, max: usize, timing: Timing, flag: Option<&Flag>) -> A
         args,
         secret_env: vec!["MY_KEY_VAR".into()],
     };
-    Bridge::new(spec, max, timing, Control::new())
+    Bridge::new(spec, max, timing, false, Control::new())
 }
 
-fn bridge(mode: &str) -> Arc<Bridge> {
+pub(super) fn bridge(mode: &str) -> Arc<Bridge> {
     bridge_with(mode, 8, quick(), None)
 }
 
-struct Answer {
-    status: u16,
-    headers: Headers,
-    body: Vec<u8>,
+pub(super) struct Answer {
+    pub status: u16,
+    pub headers: Headers,
+    pub body: Vec<u8>,
 }
 
 impl Answer {
@@ -229,7 +304,7 @@ fn send(b: &Arc<Bridge>, method: &str, who: &str, session: Option<&str>, body: &
     })
 }
 
-fn answer(r: Reply) -> Answer {
+pub(super) fn answer(r: Reply) -> Answer {
     match r {
         Reply::Full {
             status,
@@ -244,7 +319,7 @@ fn answer(r: Reply) -> Answer {
     }
 }
 
-fn events(r: Reply) -> Events {
+pub(super) fn events(r: Reply) -> Events {
     match r {
         Reply::Events(e) => e,
         Reply::Full { status, body, .. } => {
@@ -254,7 +329,7 @@ fn events(r: Reply) -> Events {
 }
 
 /// The next message of a stream; `None` at its end.
-fn next(e: &Events) -> Option<Json> {
+pub(super) fn next(e: &Events) -> Option<Json> {
     match e.next(WAIT) {
         Next::Event(raw) => {
             let text = String::from_utf8(raw).unwrap();
@@ -271,7 +346,7 @@ fn next(e: &Events) -> Option<Json> {
 
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#;
 
-fn open(b: &Arc<Bridge>, who: &str) -> String {
+pub(super) fn open(b: &Arc<Bridge>, who: &str) -> String {
     let a = answer(send(b, "POST", who, None, INITIALIZE));
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
     let id = a.header("mcp-session-id").unwrap().to_string();
@@ -291,20 +366,20 @@ fn call(b: &Arc<Bridge>, who: &str, s: &str, id: u32, name: &str) -> Reply {
 }
 
 /// Calls a tool and returns the whole last message.
-fn ask(b: &Arc<Bridge>, who: &str, s: &str, id: u32, name: &str) -> Json {
+pub(super) fn ask(b: &Arc<Bridge>, who: &str, s: &str, id: u32, name: &str) -> Json {
     let e = events(call(b, who, s, id, name));
     let m = next(&e).unwrap();
     assert_eq!(next(&e), None);
     m
 }
 
-fn number(m: &Json, field: &str) -> i64 {
+pub(super) fn number(m: &Json, field: &str) -> i64 {
     let v = m.get("result").and_then(|r| r.get(field));
     v.and_then(Json::as_i64)
         .unwrap_or_else(|| panic!("no {field} in {}", m.to_compact()))
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) fn until(what: &str, mut done: impl FnMut() -> bool) {
     let end = Instant::now() + WAIT;
     while !done() {
         assert!(Instant::now() < end, "{what}");
@@ -312,7 +387,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn programs(b: &Bridge) -> usize {
+pub(super) fn programs(b: &Bridge) -> usize {
     lock(&b.state).programs.values().sum()
 }
 
