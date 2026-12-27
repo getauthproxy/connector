@@ -283,6 +283,12 @@ impl Here {
     /// Reads it. The answer: when to read it again, because it may be in the middle of being saved.
     fn look(&mut self, now: Instant) -> Option<Instant> {
         let text = match self.source.text() {
+            // An editor, or a full disk, that empties the file must not end every app.
+            Ok(t) if t.trim().is_empty() && !self.list.apps.is_empty() => {
+                self.trouble = Some("The list of apps is empty now. The apps go on as before; to end one, take it off on the connector's page or remove its line.".into());
+                self.maybe = None;
+                return None;
+            }
             Ok(t) => t,
             // The last good list goes on: a file that is being saved can be missing for a moment.
             Err(e) => {
@@ -952,19 +958,34 @@ mod tests {
             write("grafana = http://localhost:3000\n");
             assert_eq!(here.look(t), None);
             assert_eq!(port(&here), Some(3000), "the first read counts at once");
-            for half in ["", "grafana = http://localhost:40"] {
+            write("  \n");
+            assert_eq!(here.look(t), None);
+            assert_eq!(here.look(at(60)), None);
+            assert!(
+                here.trouble.is_some() && port(&here) == Some(3000),
+                "an empty file ends nothing"
+            );
+            for half in ["grafana", "grafana = http://localhost:40"] {
                 write(half);
                 assert_eq!(here.look(t), Some(at(2)));
                 assert_eq!(here.look(at(1)), Some(at(2)), "too soon after the first");
                 assert_eq!(port(&here), Some(3000));
             }
+            // The last line taken out on purpose: the rest of the file is still there.
+            write("# none now\n");
+            here.look(at(2));
+            here.look(at(4));
+            assert!(here.trouble.is_none() && port(&here).is_none());
+            write("grafana = http://localhost:3000\n");
+            here.look(at(6));
+            here.look(at(8));
             write("grafana = http://localhost:4000\n");
-            assert_eq!(here.look(at(2)), Some(at(4)));
+            assert_eq!(here.look(at(12)), Some(at(14)));
             assert_eq!(port(&here), Some(3000));
-            assert_eq!(here.look(at(4)), None);
+            assert_eq!(here.look(at(14)), None);
             assert_eq!(port(&here), Some(4000));
             std::fs::remove_file(&path).unwrap();
-            assert_eq!(here.look(at(5)), None);
+            assert_eq!(here.look(at(15)), None);
             assert!(here.trouble.is_some() && port(&here) == Some(4000));
         });
     }

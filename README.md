@@ -296,7 +296,7 @@ AUTHPROXY_CONNECTOR_KEY=aptk2_… authproxy-connector run --apps ./apps
 - Started twice with the same key, the newer program serves; the older one waits, says so, and takes over within about
   five minutes if the newer one is gone.
 - **Only two things end the program:** a refused key (code 3) and a version that is too old. A disabled site or somebody
-  else's connector ends nothing: that app waits.
+  else's connector ends nothing: that app waits. A list of apps that is suddenly empty ends nothing either.
 
 In a container, mount the **folder** of the file, not the file alone: `-v ./connector:/etc/connector:ro … run --apps
 /etc/connector/apps`. Many editors save a file by replacing it, and a container that mounts one file keeps the old one.

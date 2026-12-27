@@ -289,6 +289,10 @@ pub fn after_refusal(
         400 => Next::Exit(exit::ERROR, format!("The relay refused the connect request as malformed ({reason}).")),
         401 if ticket && reason.starts_with("ticket_") && !reminted => Next::Remint,
         401 => Next::Exit(exit::REFUSED, reason_message(&reason, ticket)),
+        403 if reason == "has_connector" => Next::Exit(
+            exit::REFUSED,
+            "A connector of your organization serves this app now (Connectors page in the dashboard), so its own key or sign-in is refused. Stop this program, or take the app off that connector.".into(),
+        ),
         403 => Next::Exit(
             exit::REFUSED,
             format!("This site can't accept a tunnel connection ({}). Check that it is a tunnel site, enabled, and within your plan.", if reason.is_empty() { "forbidden" } else { &reason }),
