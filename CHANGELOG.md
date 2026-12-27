@@ -11,7 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- --mcp-new serves clients that speak only MCP 2026-07-28 ([#35](https://github.com/getauthproxy/connector/pull/35))
+- `--mcp-new` (or `AUTHPROXY_CONNECTOR_MCP_NEW=1`), with `--mcp -- <program>`, serves apps that speak only MCP 2026-07-28 ([#35](https://github.com/getauthproxy/connector/pull/35)).
+  Your program doesn't have to know that version. It is off by default, because that version doesn't say which conversation a request belongs to: **all conversations of one
+  person in one app then share a program**, and what it remembers. Two people never share one. Without the option nothing changes, and the connector tells you when such an app
+  was refused.
+- An MCP server that speaks only 2026-07-28 can be served, without the option. Apps that speak only older versions can't use it.
 
 ## [0.6.1](https://github.com/getauthproxy/connector/compare/v0.6.0...v0.6.1) - 2026-12-26
 
