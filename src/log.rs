@@ -10,6 +10,23 @@ use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+thread_local! {
+    /// The app this thread works for, with several apps on one connector (`[grafana] …`).
+    static LABEL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Every line this thread prints from now on names the app. A thread it starts sets its own.
+pub fn set_label(label: Option<&str>) {
+    LABEL.with(|l| *l.borrow_mut() = label.map(str::to_string));
+}
+
+fn labelled(line: &str) -> String {
+    LABEL.with(|l| match l.borrow().as_deref() {
+        Some(app) => format!("[{app}] {line}"),
+        None => line.to_string(),
+    })
+}
+
 static QUIET: AtomicBool = AtomicBool::new(false);
 static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -68,13 +85,13 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 fn out(line: &str) {
     let mut o = std::io::stdout().lock();
     let tty = o.is_terminal();
-    let _ = writeln!(o, "{} {line}", stamp(tty));
+    let _ = writeln!(o, "{} {}", stamp(tty), labelled(line));
 }
 
 fn err(line: &str) {
     let mut e = std::io::stderr().lock();
     let tty = e.is_terminal();
-    let _ = writeln!(e, "{} {line}", stamp(tty));
+    let _ = writeln!(e, "{} {}", stamp(tty), labelled(line));
 }
 
 /// Connection status lines (`✓ connected`, `↻ reconnecting`).
@@ -117,6 +134,15 @@ mod tests {
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
         assert_eq!(civil_from_days(20_787), (2026, 11, 30));
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn a_label_belongs_to_its_thread() {
+        set_label(Some("grafana"));
+        assert_eq!(labelled("x"), "[grafana] x");
+        assert_eq!(std::thread::spawn(|| labelled("x")).join().unwrap(), "x");
+        set_label(None);
+        assert_eq!(labelled("x"), "x");
     }
 
     #[test]

@@ -10,7 +10,7 @@ organization-wide policy (what it covers, what to include in a report, how we ha
 
 These are bugs if they don't hold; reports are welcome.
 
-- **It only connects out.** One WebSocket to the AuthProxy relay, over TLS that is always
+- **It only connects out.** One WebSocket to the AuthProxy relay (with `--apps`, one per app, and one HTTPS question about once a minute), over TLS that is always
   verified, plus HTTPS calls to the AuthProxy API when you sign in, and to GitHub when you run
   `update`. With `HTTPS_PROXY` set, these go through that proxy, which carries the TLS without
   opening it; its user name and password are sent to it alone. It listens on no port.
@@ -20,6 +20,8 @@ These are bugs if they don't hold; reports are welcome.
   before the certificate is verified.
 - **It only reaches its target.** Each request, and each WebSocket, goes to the `--to` origin,
   whatever the request says. The relay can't use it to reach other hosts on your network.
+  With `--apps`, each app's requests go to the address on that app's line, and only there. AuthProxy can say which
+  of your lines to use, by name; it never sends an address, and none of yours is sent to it.
 - **With `--mcp`, it only runs your program.** The program and its arguments come from the command line alone:
   nothing a caller sends chooses them, adds to them or reaches a shell (on Windows, a `.cmd` file such as `npx`
   runs through `cmd.exe`, as Windows requires, with escaped arguments). No port is opened: only requests from the relay

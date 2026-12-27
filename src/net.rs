@@ -24,7 +24,7 @@ use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureSch
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, Once, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn ensure_crypto_provider() {
     static ONCE: Once = Once::new();
@@ -227,7 +227,39 @@ fn is_unknown_issuer(e: &io::Error) -> bool {
     )
 }
 
-/// Performs the TLS handshake with `host` on `tcp`, bounded by its timeouts.
+/// A whole handshake: one that comes byte by byte passes every timeout of the socket.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A socket that gives up at a fixed moment, however busy it is.
+struct Until(TcpStream, Instant);
+
+impl Until {
+    fn check(&self) -> io::Result<()> {
+        if Instant::now() < self.1 {
+            return Ok(());
+        }
+        Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"))
+    }
+}
+
+impl Read for Until {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        self.0.read(buf)
+    }
+}
+
+impl Write for Until {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Performs the TLS handshake with `host` on `tcp`, bounded by its timeouts and [`HANDSHAKE_TIMEOUT`].
 pub fn handshake(
     tcp: &TcpStream,
     host: &str,
@@ -237,7 +269,10 @@ pub fn handshake(
         .map_err(|_| ConnectError::Tls(format!("invalid TLS server name {host:?}")))?;
     let mut conn =
         ClientConnection::new(config, name).map_err(|e| ConnectError::Tls(e.to_string()))?;
-    let mut hs = tcp.try_clone().map_err(ConnectError::Connect)?;
+    let mut hs = Until(
+        tcp.try_clone().map_err(ConnectError::Connect)?,
+        Instant::now() + HANDSHAKE_TIMEOUT,
+    );
     while conn.is_handshaking() {
         match conn.complete_io(&mut hs) {
             Ok(_) => {}

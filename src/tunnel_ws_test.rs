@@ -298,6 +298,8 @@ fn start_connector(app_port: u16) -> (Relay, std::thread::JoinHandle<Outcome>) {
         local_insecure_tls: false,
         access_log: false,
         max_streams: 64,
+        label: None,
+        shown: Default::default(),
     });
     let ctl = Control::new();
     let runner = std::thread::spawn(move || run(conn, &cfg, &ctl, &mut |_| {}).outcome);

@@ -20,9 +20,12 @@
 //! | [`share`] | `<port>`'s site through `sites_share` (ADR-063), `--allow` |
 //! | [`cli_store`] | shared sign-in: the `authproxy` CLI's session, read-only |
 //! | [`mcp`] | `--mcp`: a stdio MCP server served over the tunnel |
+//! | [`apps`] | several apps: the list on this machine that says where each one runs |
+//! | [`several`] | several apps: which ones, asked once a minute, and one connection for each |
 //! | [`cli`] | the command line |
 
 pub mod api;
+pub mod apps;
 pub mod cli;
 pub mod cli_store;
 pub mod config;
@@ -38,6 +41,7 @@ pub mod oauth;
 pub mod protocol;
 pub mod proxy;
 pub mod session;
+pub mod several;
 pub mod share;
 pub mod store;
 pub mod supervisor;
@@ -60,4 +64,17 @@ pub fn clock_now_ms() -> i128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i128)
         .unwrap_or(0)
+}
+
+/// Ends the process when the thread that holds it panics: for the few threads whose silent end would leave the program half alive.
+pub(crate) struct EndOnFault;
+
+impl Drop for EndOnFault {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            log::error("An internal fault ended the connector. Please report it.");
+            mcp::kill_all();
+            std::process::exit(supervisor::exit::ERROR);
+        }
+    }
 }
