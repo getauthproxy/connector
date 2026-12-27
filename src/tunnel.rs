@@ -1909,13 +1909,16 @@ impl<F: Fn() -> Input> Drop for OnFault<F> {
     }
 }
 
+fn stream_fault(tx: Sender<Input>, stream: u32) -> OnFault<impl Fn() -> Input> {
+    OnFault(tx, move || Input::Failed {
+        stream,
+        code: reset_code::INTERNAL,
+    })
+}
+
 impl Worker {
     fn on_fault(&self) -> OnFault<impl Fn() -> Input> {
-        let stream = self.stream;
-        OnFault(self.tx.clone(), move || Input::Failed {
-            stream,
-            code: reset_code::INTERNAL,
-        })
+        stream_fault(self.tx.clone(), self.stream)
     }
 
     fn fail(&self, code: u16) {
@@ -2098,7 +2101,10 @@ impl Worker {
             let stream = self.stream;
             std::thread::Builder::new()
                 .name(format!("upload-{stream}"))
-                .spawn(move || upload(stream, rx, write_half, framing, tx))
+                .spawn(move || {
+                    let _fault = stream_fault(tx.clone(), stream);
+                    upload(stream, rx, write_half, framing, tx)
+                })
         });
 
         // 4. The response.
@@ -2630,6 +2636,7 @@ impl Worker {
         let reader_thread = std::thread::Builder::new()
             .name(format!("ws-up-{stream}"))
             .spawn(move || {
+                let _fault = stream_fault(tx.clone(), stream);
                 let up_tx = tx.clone();
                 wsleg::pump_up(
                     &mut reader,

@@ -258,6 +258,8 @@ impl Process {
         let watcher = std::thread::Builder::new()
             .name("mcp-watch".into())
             .spawn(move || {
+                // Nobody else would ever hear of the program's end: then rather none of us than half.
+                let _fault = crate::EndOnFault;
                 let how = watched.watch(&mut child);
                 // The lines written before the end. Bounded: a process that left the group can
                 // hold the pipe open.

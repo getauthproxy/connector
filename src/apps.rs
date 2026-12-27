@@ -50,18 +50,27 @@ pub enum Source {
 
 impl Source {
     pub fn read(&self) -> Result<List, String> {
+        self.text().map(|t| parse(&t))
+    }
+
+    /// The list as it is written. See [`crate::several`] for a file that is being saved while we read it.
+    pub fn text(&self) -> Result<String, String> {
         let path = match self {
-            Source::Fixed(text) => return Ok(parse(text)),
+            Source::Fixed(text) => return Ok(text.clone()),
             Source::File(path) => path,
         };
-        let size = std::fs::metadata(path)
-            .map_err(|e| format!("Can't read the list of apps {path}: {e}"))?;
-        if size.len() > MAX_FILE_BYTES {
+        let cant = |e: std::io::Error| format!("Can't read the list of apps {path}: {e}");
+        let about = std::fs::metadata(path).map_err(cant)?;
+        if !about.is_file() {
+            // A pipe gives its text once; the list is read again and again.
+            return Err(format!("{path} isn't a file. Without a file, use --app once per app, or AUTHPROXY_CONNECTOR_APPS."));
+        }
+        if about.len() > MAX_FILE_BYTES {
             return Err(format!("{path} is too large to be a list of apps."));
         }
-        std::fs::read_to_string(path)
-            .map(|t| parse(&t))
-            .map_err(|e| format!("Can't read the list of apps {path}: {e}"))
+        String::from_utf8(std::fs::read(path).map_err(cant)?).map_err(|_| {
+            format!("{path} isn't UTF-8 text. Save it as UTF-8 (in Windows PowerShell: Set-Content -Encoding utf8).")
+        })
     }
 
     /// Where a person adds a line.
@@ -85,15 +94,15 @@ pub fn is_name(name: &str) -> bool {
 /// One app per line, or several on a line separated by `;` (for an environment variable).
 pub fn parse(text: &str) -> List {
     let mut list = List::default();
+    // Some Windows programs begin a file with this mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (n, raw) in text.lines().enumerate() {
-        for part in raw.split(';') {
-            // `#` starts a comment at the start of a line or after a space.
-            let part = match part.find('#') {
-                Some(i) if part[..i].is_empty() || part[..i].ends_with(char::is_whitespace) => {
-                    &part[..i]
-                }
-                _ => part,
-            };
+        // `#` starts a comment, at the start of a line or after a space, up to the end of the line: also over a `;`.
+        let comment = raw
+            .match_indices('#')
+            .map(|(i, _)| i)
+            .find(|&i| raw[..i].is_empty() || raw[..i].ends_with([' ', '\t', ';']));
+        for part in raw[..comment.unwrap_or(raw.len())].split(';') {
             if part.trim().is_empty() {
                 continue;
             }
@@ -134,6 +143,11 @@ fn parse_line(line: &str) -> Result<App, String> {
     let raw = words
         .next()
         .ok_or_else(|| format!("{name} has no address"))?;
+    if raw.contains('@') {
+        return Err(format!(
+            "{name}'s address has a user name or password, which it can't have"
+        ));
+    }
     let target = Target::parse(raw).map_err(|e| sanitize_terminal_text(&e))?;
     if !target.host.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(format!(
@@ -192,6 +206,32 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_goes_to_the_end_of_the_line() {
+        let l = parse(
+            "# old: grafana = http://a:1; wiki = http://b:2\nn8n = 5678 # was; nas = 3000\nx = 1;# y = 2; z = 3\n",
+        );
+        let names: Vec<_> = l.apps.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!((names, l.problems), (vec!["n8n", "x"], vec![]));
+    }
+
+    #[test]
+    fn a_mark_at_the_start_of_the_file_costs_nothing() {
+        let l = parse("\u{feff}grafana = 3000\r\nwiki = 8080\r\n");
+        assert_eq!((l.apps.len(), l.problems.len()), (2, 0));
+    }
+
+    #[test]
+    fn a_password_is_not_repeated() {
+        let l = parse("x = http://u:hunter2@h:1\n");
+        assert!(l.apps.is_empty() && !l.problems[0].contains("hunter2"));
+    }
+
+    #[test]
+    fn the_line_to_copy_is_refused_until_the_port_is_filled_in() {
+        assert_eq!(parse("wiki = http://localhost:PORT\n").apps.len(), 0);
+    }
+
+    #[test]
     fn a_bad_line_costs_only_itself() {
         let l = parse(
             "grafana\nWiki = 8080\na/b = 1\nnas =\nx = http://h/path\ny = http://u:p@h\nz = 3000 --to 1\nq = 3000 --host-header x\ngood = 3000\ngood = 4000\n",
@@ -233,7 +273,12 @@ mod tests {
             std::fs::write(&path, "wiki = 8080\n").unwrap();
             assert_eq!(Source::File(path.clone()).read().unwrap().apps.len(), 1);
             std::fs::write(&path, vec![b'\n'; 300 * 1024]).unwrap();
-            assert!(Source::File(path).read().is_err());
+            assert!(Source::File(path.clone()).read().is_err());
+            std::fs::write(&path, b"\xff\xfew\0").unwrap();
+            assert!(Source::File(path).read().unwrap_err().contains("UTF-8"));
+            assert!(Source::File(dir.to_string_lossy().into_owned())
+                .read()
+                .is_err());
         });
     }
 }

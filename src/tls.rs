@@ -16,10 +16,12 @@ use crate::trust::Trust;
 use crate::urlenc;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
+/// A whole answer of [`transport`]: one that comes byte by byte must not hold its caller for ever.
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn ioerr(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
@@ -31,7 +33,13 @@ pub fn transport(
     trust: &Trust,
     outbound: &Outbound,
 ) -> io::Result<HttpResponse> {
-    let bytes = roundtrip(req, usize::MAX, trust, outbound)?;
+    let bytes = roundtrip(
+        req,
+        usize::MAX,
+        Some(Instant::now() + TOTAL_TIMEOUT),
+        trust,
+        outbound,
+    )?;
     let raw = parse_raw(&bytes)?;
     Ok(HttpResponse {
         status: raw.status,
@@ -57,7 +65,13 @@ pub fn fetch_bytes(
     outbound: &Outbound,
 ) -> io::Result<BytesResponse> {
     // Headers fit in far less than 64 KiB; the cap bounds what a hostile or broken server can make us buffer.
-    let bytes = roundtrip(req, max_body.saturating_add(64 * 1024), trust, outbound)?;
+    let bytes = roundtrip(
+        req,
+        max_body.saturating_add(64 * 1024),
+        None,
+        trust,
+        outbound,
+    )?;
     let raw = parse_raw(&bytes)?;
     if raw.truncated {
         return Err(ioerr("truncated response body"));
@@ -76,6 +90,7 @@ pub fn fetch_bytes(
 fn roundtrip(
     req: &HttpRequest,
     max: usize,
+    until: Option<Instant>,
     trust: &Trust,
     outbound: &Outbound,
 ) -> io::Result<Vec<u8>> {
@@ -109,14 +124,29 @@ fn roundtrip(
     }
 
     if is_https {
-        https_roundtrip(&host, port, &raw, max, trust, outbound)
+        https_roundtrip(&host, port, &raw, (max, until), trust, outbound)
     } else {
-        http_roundtrip(&host, port, &raw, max)
+        http_roundtrip(&host, port, &raw, (max, until))
+    }
+}
+
+/// The most bytes of an answer, and when it must have ended.
+type Bounds = (usize, Option<Instant>);
+
+struct Until<'a>(&'a mut dyn Read, Option<Instant>);
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.1.is_some_and(|t| Instant::now() > t) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        }
+        self.0.read(buf)
     }
 }
 
 /// Read to EOF, refusing more than `max` bytes.
-fn read_bounded(r: &mut dyn Read, max: usize) -> io::Result<Vec<u8>> {
+fn read_bounded(r: &mut dyn Read, (max, until): Bounds) -> io::Result<Vec<u8>> {
+    let r = Until(r, until);
     let mut buf = Vec::new();
     let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
     r.take(limit).read_to_end(&mut buf)?;
@@ -142,7 +172,7 @@ fn connect_error(e: ConnectError) -> io::Error {
     }
 }
 
-fn http_roundtrip(host: &str, port: u16, raw: &[u8], max: usize) -> io::Result<Vec<u8>> {
+fn http_roundtrip(host: &str, port: u16, raw: &[u8], max: Bounds) -> io::Result<Vec<u8>> {
     // Loopback only (see `config`), so never through a proxy.
     let mut sock = connect(host, port, &Outbound::direct()).map_err(connect_error)?;
     sock.write_all(raw)?;
@@ -154,7 +184,7 @@ fn https_roundtrip(
     host: &str,
     port: u16,
     raw: &[u8],
-    max: usize,
+    (max, until): Bounds,
     trust: &Trust,
     outbound: &Outbound,
 ) -> io::Result<Vec<u8>> {
@@ -177,7 +207,7 @@ fn https_roundtrip(
 
     let mut buf = Vec::new();
     let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
-    let read = (&mut tls).take(limit).read_to_end(&mut buf);
+    let read = Until(&mut tls, until).take(limit).read_to_end(&mut buf);
     if buf.len() > max {
         return Err(ioerr(format!("response larger than {max} bytes")));
     }
@@ -313,9 +343,16 @@ mod tests {
     #[test]
     fn read_bounded_refuses_more_than_max() {
         let mut r: &[u8] = b"0123456789";
-        assert!(read_bounded(&mut r, 9).is_err());
+        assert!(read_bounded(&mut r, (9, None)).is_err());
         let mut r: &[u8] = b"0123456789";
-        assert_eq!(read_bounded(&mut r, 10).unwrap().len(), 10);
+        assert_eq!(read_bounded(&mut r, (10, None)).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn an_answer_that_never_ends_is_given_up() {
+        let mut endless = io::repeat(b'x');
+        let e = read_bounded(&mut endless, (usize::MAX, Some(Instant::now()))).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

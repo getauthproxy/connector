@@ -65,3 +65,16 @@ pub fn clock_now_ms() -> i128 {
         .map(|d| d.as_millis() as i128)
         .unwrap_or(0)
 }
+
+/// Ends the process when the thread that holds it panics: for the few threads whose silent end would leave the program half alive.
+pub(crate) struct EndOnFault;
+
+impl Drop for EndOnFault {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            log::error("An internal fault ended the connector. Please report it.");
+            mcp::kill_all();
+            std::process::exit(supervisor::exit::ERROR);
+        }
+    }
+}

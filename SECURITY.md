@@ -10,7 +10,7 @@ organization-wide policy (what it covers, what to include in a report, how we ha
 
 These are bugs if they don't hold; reports are welcome.
 
-- **It only connects out.** One WebSocket to the AuthProxy relay (with `--apps`, one per app, and one HTTPS question a minute), over TLS that is always
+- **It only connects out.** One WebSocket to the AuthProxy relay (with `--apps`, one per app, and one HTTPS question about once a minute), over TLS that is always
   verified, plus HTTPS calls to the AuthProxy API when you sign in, and to GitHub when you run
   `update`. With `HTTPS_PROXY` set, these go through that proxy, which carries the TLS without
   opening it; its user name and password are sent to it alone. It listens on no port.

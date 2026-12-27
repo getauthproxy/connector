@@ -34,6 +34,10 @@ const ASK_AGAIN: Duration = Duration::from_secs(5);
 const REFUSED_WAIT: Duration = Duration::from_secs(60);
 /// Between two starts, so that many apps don't connect in the same moment.
 const SPREAD: Duration = Duration::from_millis(100);
+/// The file is read once more after this long before a change counts: programs empty a file before they write it again.
+const SETTLE: Duration = Duration::from_secs(2);
+/// A connection that ended sooner after its start counts as a fault, whoever ended it.
+const SHORT_LIVED: Duration = Duration::from_secs(60);
 /// Streams in flight get 10 s at a shutdown ([`crate::tunnel`]).
 const STOP_WAIT: Duration = Duration::from_secs(12);
 
@@ -227,31 +231,32 @@ enum Follow {
     Again { after: Duration, ask: bool },
 }
 
+/// `faults`: how many times in a row it ended soon after its start, this one included. Every connect counts against a limit that all apps share.
 fn follow(end: &End, faults: u32) -> Follow {
     let again = |after, ask| Follow::Again { after, ask };
+    let longer_each_time = ASK_AGAIN * faults.clamp(1, 12);
     match &end.cause {
         _ if end.exit == exit::UPGRADE => Follow::Exit(exit::UPGRADE),
         Cause::Stopped => again(Duration::ZERO, false),
         // Closed from the dashboard: revoked, switched off, moved, or only disconnected. The list tells which.
-        Cause::Closed(4004 | 4006) | Cause::Refused(401, _) => again(ASK_AGAIN, true),
+        Cause::Closed(4004 | 4006) | Cause::Refused(401, _) => again(longer_each_time, true),
         // Another start of this connector took it, or somebody holds it.
         Cause::Closed(4003) | Cause::Refused(409, _) => again(REFUSED_WAIT, true),
         Cause::Refused(..) => again(REFUSED_WAIT, false),
-        Cause::Closed(_) | Cause::Other => again(
-            Duration::from_secs((5 * u64::from(faults.min(12))).max(5)),
-            false,
-        ),
+        Cause::Closed(_) | Cause::Other => again(longer_each_time, false),
     }
 }
 
 struct Running {
     ctl: Arc<Control>,
     line: App,
+    since: Instant,
     stopping: bool,
 }
 
 enum Event {
     Ended(String, End),
+    Asked(Asked),
     Stop,
 }
 
@@ -260,6 +265,45 @@ enum Event {
 struct Memory {
     not_before: Option<Instant>,
     faults: u32,
+    /// The last thing said about its end: the same refusal every minute is said once.
+    said: Option<String>,
+}
+
+/// The list on this machine as far as we believe it.
+struct Here {
+    source: Source,
+    text: Option<String>,
+    /// Read once and different: it counts when the next read says the same.
+    maybe: Option<String>,
+    list: List,
+    trouble: Option<String>,
+}
+
+impl Here {
+    /// Reads it. True: read it again soon, it may be in the middle of being saved.
+    fn look(&mut self) -> bool {
+        let text = match self.source.text() {
+            Ok(t) => t,
+            // The last good list goes on: a file that is being saved can be missing for a moment.
+            Err(e) => {
+                self.trouble = Some(e);
+                self.maybe = None;
+                return false;
+            }
+        };
+        self.trouble = None;
+        if self.text.as_ref() == Some(&text) {
+            self.maybe = None;
+        } else if self.text.is_none() || self.maybe.as_ref() == Some(&text) {
+            self.list = crate::apps::parse(&text);
+            self.text = Some(text);
+            self.maybe = None;
+        } else {
+            self.maybe = Some(text);
+            return true;
+        }
+        false
+    }
 }
 
 /// What every app's thread uses.
@@ -275,7 +319,6 @@ pub struct Several<'a> {
     pub shared: Shared<'a>,
     pub source: Source,
     pub ctl: Arc<Control>,
-    pub http: &'a Http<'a>,
 }
 
 /// Says a thing when it becomes true, not every minute while it stays true.
@@ -292,8 +335,9 @@ impl Said {
 }
 
 impl Several<'_> {
-    /// Runs until it is stopped, the key is refused, or this version is too old. Returns the exit code.
-    pub fn run(&self) -> i32 {
+    /// Runs until it is stopped, the key is refused, or this version is too old. Then the process ends: nothing here waits for a thread that
+    /// is still connecting or asking.
+    pub fn run(&self) -> ! {
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|scope| {
             // Turns Ctrl-C into an event, so the loop below waits for one thing only.
@@ -302,15 +346,55 @@ impl Several<'_> {
                 while !main_ctl.sleep(Duration::from_secs(3600)) {}
                 let _ = stop_tx.send(Event::Stop);
             });
-            let code = self.serve(scope, &self.shared, &tx, &rx);
-            // Ends the thread above too, when it wasn't Ctrl-C.
-            self.ctl.request_stop();
-            code
+            let code = catch_unwind(AssertUnwindSafe(|| {
+                self.serve(scope, &self.shared, &tx, &rx)
+            }))
+            .unwrap_or_else(|_| {
+                // Half alive would be worse: nobody would ask for the list, and whatever starts this program again wouldn't.
+                log::error("An internal fault ended the connector. Please report it.");
+                exit::ERROR
+            });
+            std::process::exit(code)
         })
     }
 }
 
 impl Shared<'_> {
+    /// Asks on a thread of its own: an answer that takes long holds up neither a stop nor the other apps.
+    fn ask<'scope, 'env: 'scope>(
+        &'env self,
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        tx: &Sender<Event>,
+        start: &str,
+        first: bool,
+        lines: BTreeMap<String, bool>,
+    ) {
+        let (answer_to, start) = (tx.clone(), start.to_string());
+        let spawned = std::thread::Builder::new()
+            .name("list".into())
+            .spawn_scoped(scope, move || {
+                let asked = catch_unwind(AssertUnwindSafe(|| {
+                    let transport =
+                        |req: &HttpRequest| tls::transport(req, self.trust, self.outbound);
+                    let url = apps_url(&self.env.tunnel_url);
+                    ask(&transport, &url, &self.key, &start, first, &lines)
+                }))
+                .unwrap_or_else(|_| {
+                    Asked::Later(
+                        REFUSED_WAIT,
+                        "An internal fault ended the question which apps to serve. Please report it.".into(),
+                    )
+                });
+                let _ = answer_to.send(Event::Asked(asked));
+            });
+        if spawned.is_err() {
+            let _ = tx.send(Event::Asked(Asked::Later(
+                REFUSED_WAIT,
+                "No more threads on this machine.".into(),
+            )));
+        }
+    }
+
     fn start<'scope, 'env: 'scope>(
         &'env self,
         scope: &'scope std::thread::Scope<'scope, 'env>,
@@ -371,6 +455,7 @@ impl Shared<'_> {
         Some(Running {
             ctl,
             line: line.clone(),
+            since: Instant::now(),
             stopping: false,
         })
     }
@@ -385,90 +470,72 @@ impl Several<'_> {
         rx: &Receiver<Event>,
     ) -> i32 {
         let start = new_start_id();
-        let url = apps_url(&shared.env.tunnel_url);
         let mut running: BTreeMap<String, Running> = BTreeMap::new();
         let mut memory: BTreeMap<String, Memory> = BTreeMap::new();
-        let mut list = List::default();
+        let mut here = Here {
+            source: self.source.clone(),
+            text: None,
+            maybe: None,
+            list: List::default(),
+            trouble: None,
+        };
         let mut answer: Option<Answer> = None;
         let mut first = true;
+        // What we last said about which apps have a line.
         let mut told: BTreeMap<String, bool> = BTreeMap::new();
         let mut said = Said::default();
         let mut trouble: Option<String> = None;
+        let mut asking = false;
         let mut next_ask = Instant::now();
+        let mut read_again: Option<Instant> = None;
         let mut last_ask: Option<Instant> = None;
+        // Asked again at once, to tell which of the apps we just heard of have a line. Not twice in a row.
+        let mut again = false;
 
         loop {
-            if Instant::now() >= next_ask {
-                let mut news = BTreeSet::new();
-                match self.source.read() {
-                    Ok(l) => {
-                        news.extend(l.problems.iter().cloned());
-                        list = l;
+            let now = Instant::now();
+            let ask_now = !asking && now >= next_ask;
+            if ask_now || read_again.is_some_and(|t| now >= t) {
+                read_again = here.look().then(|| now + SETTLE);
+            }
+            if let Some(a) = &answer {
+                if !ask_now && lines_of(a, &here.list) != told {
+                    // A line came or went: AuthProxy's page should say so now, not in a minute.
+                    let soon = last_ask.map_or(now, |t| t + ASK_AGAIN).max(now);
+                    if !again {
+                        next_ask = next_ask.min(soon);
                     }
-                    // The last good list goes on: a file that is being saved is missing for a moment.
-                    Err(e) => {
-                        news.insert(e);
-                    }
-                }
-                // Twice at most: the second time to tell which of the apps we just heard of have a line.
-                for _ in 0..2 {
-                    last_ask = Some(Instant::now());
-                    match ask(self.http.transport, &url, &shared.key, &start, first, &told) {
-                        Asked::Refused(why) => {
-                            log::error(&why);
-                            stop_all(&mut running, rx);
-                            return exit::REFUSED;
-                        }
-                        Asked::Later(wait, why) => {
-                            next_ask = Instant::now() + wait;
-                            if trouble.as_ref() != Some(&why) {
-                                log::warn(&why);
-                                trouble = Some(why);
-                            }
-                            break;
-                        }
-                        Asked::Answer(a) => {
-                            if trouble.take().is_some() {
-                                log::info("AuthProxy answers again.");
-                            }
-                            if answer.is_none() {
-                                log::info(&format!(
-                                    "✓ Connector {}: {}",
-                                    a.connector,
-                                    count(a.apps.len())
-                                ));
-                            }
-                            first = !a.noted;
-                            next_ask = Instant::now() + a.poll;
-                            let lines: BTreeMap<String, bool> = a
-                                .apps
-                                .iter()
-                                .map(|x| (x.id.clone(), list.get(&x.name).is_some()))
-                                .collect();
-                            answer = Some(a);
-                            if lines == told {
-                                break;
-                            }
-                            told = lines;
-                        }
-                    }
-                }
-                if let Some(a) = &answer {
-                    news.extend(self.remarks(a, &list));
-                }
-                for line in said.news(news) {
-                    log::warn(&line);
                 }
             }
+            if ask_now {
+                if let Some(a) = &answer {
+                    told = lines_of(a, &here.list);
+                }
+                asking = true;
+                last_ask = Some(now);
+                shared.ask(scope, tx, &start, first, told.clone());
+            }
 
-            let mut soonest = next_ask;
+            let mut news: BTreeSet<String> = here.list.problems.iter().cloned().collect();
+            news.extend(here.trouble.clone());
+            if let Some(a) = &answer {
+                news.extend(self.remarks(a, &here.list));
+            }
+            for line in said.news(news) {
+                log::warn(&line);
+            }
+
+            let mut soonest = read_again.unwrap_or(now + REFUSED_WAIT);
+            if !asking {
+                soonest = soonest.min(next_ask);
+            }
             if let Some(a) = &answer {
                 settle(
                     scope,
                     shared,
                     tx,
                     a,
-                    &list,
+                    &here.list,
                     &start,
                     &mut running,
                     &memory,
@@ -483,13 +550,51 @@ impl Several<'_> {
                     stop_all(&mut running, rx);
                     return exit::OK;
                 }
+                Ok(Event::Asked(asked)) => {
+                    asking = false;
+                    match asked {
+                        Asked::Refused(why) => {
+                            log::error(&why);
+                            stop_all(&mut running, rx);
+                            return exit::REFUSED;
+                        }
+                        Asked::Later(wait, why) => {
+                            next_ask = Instant::now() + wait;
+                            if trouble.as_ref() != Some(&why) {
+                                log::warn(&why);
+                                trouble = Some(why);
+                            }
+                        }
+                        Asked::Answer(a) => {
+                            if trouble.take().is_some() {
+                                log::info("AuthProxy answers again.");
+                            }
+                            if answer.is_none() {
+                                log::info(&format!(
+                                    "✓ Connector {}: {}",
+                                    a.connector,
+                                    count(a.apps.len())
+                                ));
+                            }
+                            first = !a.noted;
+                            again = !again && lines_of(&a, &here.list) != told;
+                            next_ask = Instant::now() + if again { Duration::ZERO } else { a.poll };
+                            answer = Some(a);
+                        }
+                    }
+                }
                 Ok(Event::Ended(id, end)) => {
-                    let wanted = running.remove(&id).is_some_and(|r| r.stopping);
+                    let ended = running.remove(&id);
+                    let wanted = ended.as_ref().is_some_and(|r| r.stopping);
                     let m = memory.entry(id.clone()).or_default();
-                    m.faults = if end.cause == Cause::Other {
-                        m.faults + 1
-                    } else {
-                        0
+                    let short = ended.is_some_and(|r| r.since.elapsed() < SHORT_LIVED);
+                    if !short {
+                        m.said = None;
+                    }
+                    m.faults = match end.cause {
+                        Cause::Stopped => 0,
+                        _ if short => m.faults + 1,
+                        _ => 1,
                     };
                     match follow(&end, m.faults) {
                         Follow::Exit(code) => {
@@ -499,12 +604,14 @@ impl Several<'_> {
                         }
                         Follow::Again { after, ask } => {
                             m.not_before = Some(Instant::now() + after);
-                            if !wanted {
+                            let why = why(&end.cause);
+                            if !wanted && m.said.as_ref() != Some(&why) {
                                 let name = answer
                                     .as_ref()
                                     .and_then(|a| a.apps.iter().find(|x| x.id == id))
                                     .map_or("An app", |x| x.name.as_str());
-                                log::warn(&format!("{name}: {}", why(&end.cause)));
+                                log::warn(&format!("{name}: {why}"));
+                                m.said = Some(why);
                             }
                             if ask {
                                 let earliest =
@@ -522,7 +629,7 @@ impl Several<'_> {
     fn remarks(&self, a: &Answer, list: &List) -> Vec<String> {
         let mut out = Vec::new();
         if !a.serving {
-            out.push("Another program started later with this connector's key and serves its apps. This one waits, and takes over if the other one stops. If you didn't start it, revoke the key on the connector's page in the dashboard.".to_string());
+            out.push("Another program started later with this connector's key and serves its apps. This one waits, and takes over within about five minutes if the other one stops. If you didn't start it, revoke the key on the connector's page in the dashboard.".to_string());
         }
         for app in &a.apps {
             if app.state == AppState::Off {
@@ -545,6 +652,14 @@ impl Several<'_> {
         }
         out
     }
+}
+
+/// Which of the apps AuthProxy named have a line here. The only thing about this machine that is sent.
+fn lines_of(a: &Answer, list: &List) -> BTreeMap<String, bool> {
+    a.apps
+        .iter()
+        .map(|x| (x.id.clone(), list.get(&x.name).is_some()))
+        .collect()
 }
 
 /// Starts and stops connections until they are what the two lists say. `soonest`: when an app that has to wait may start.
@@ -644,7 +759,7 @@ fn stop_all(running: &mut BTreeMap<String, Running>, rx: &Receiver<Event>) {
             Ok(Event::Ended(id, _)) => {
                 running.remove(&id);
             }
-            Ok(Event::Stop) => {}
+            Ok(Event::Stop | Event::Asked(_)) => {}
             Err(_) => return,
         }
     }
@@ -791,6 +906,12 @@ mod tests {
         );
         assert_eq!(follow(&end(Cause::Other), 1), again(5, false));
         assert_eq!(follow(&end(Cause::Other), 99), again(60, false));
+        // Whoever ends it: an app that never stays may not use up the connects of the others.
+        assert_eq!(follow(&end(Cause::Closed(4000)), 6), again(30, false));
+        assert_eq!(
+            follow(&end(Cause::Refused(401, "x".into())), 99),
+            again(60, true)
+        );
         for cause in [Cause::Closed(4010), Cause::Refused(426, String::new())] {
             assert_eq!(
                 follow(
@@ -803,6 +924,38 @@ mod tests {
                 Follow::Exit(exit::UPGRADE)
             );
         }
+    }
+
+    #[test]
+    fn a_file_in_the_middle_of_being_saved_changes_nothing() {
+        crate::testutil::with_temp_config_dir(|dir| {
+            let path = dir.join("apps");
+            let write = |t: &str| std::fs::write(&path, t).unwrap();
+            let mut here = Here {
+                source: Source::File(path.to_string_lossy().into_owned()),
+                text: None,
+                maybe: None,
+                list: List::default(),
+                trouble: None,
+            };
+            let port = |h: &Here| h.list.get("grafana").map(|a| a.target.port);
+            write("grafana = http://localhost:3000\n");
+            assert!(!here.look());
+            assert_eq!(port(&here), Some(3000), "the first read counts at once");
+            for half in ["", "grafana = http://localhost:40"] {
+                write(half);
+                assert!(here.look(), "look again soon");
+                assert_eq!(port(&here), Some(3000));
+            }
+            write("grafana = http://localhost:4000\n");
+            assert!(here.look());
+            assert_eq!(port(&here), Some(3000));
+            assert!(!here.look());
+            assert_eq!(port(&here), Some(4000));
+            std::fs::remove_file(&path).unwrap();
+            assert!(!here.look());
+            assert!(here.trouble.is_some() && port(&here) == Some(4000));
+        });
     }
 
     #[test]

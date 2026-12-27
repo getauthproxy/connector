@@ -283,7 +283,9 @@ fn dispatch(argv: &[String], deps: &Deps) -> Result<i32, AppError> {
         ));
     }
     match cmd {
-        None if has_key(&o).unwrap_or(false) => cmd_run(&o, None, &env, &http, deps),
+        None if has_key(&o).unwrap_or(false) || o.apps.is_some() || !o.app.is_empty() => {
+            cmd_run(&o, None, &env, &http, deps)
+        }
         None | Some("help") => {
             print!("{HELP}");
             Ok(exit::OK)
@@ -421,7 +423,7 @@ fn cmd_run(
     http: &Http,
     deps: &Deps,
 ) -> Result<i32, AppError> {
-    if let Some(code) = run_several(o, site, env, http, deps)? {
+    if let Some(code) = run_several(o, site, env, deps)? {
         return Ok(code);
     }
     // With `--to`, the server speaks HTTP itself.
@@ -527,15 +529,13 @@ fn run_several(
     o: &Opts,
     site: Option<&str>,
     env: &EnvConfig,
-    http: &Http,
     deps: &Deps,
 ) -> Result<Option<i32>, AppError> {
-    let source = apps_source(o)?;
     let key_env = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
     let key = match api::load_key(o.key_file.as_deref(), key_env)? {
         Some(k) if api::is_connector_key(&k) => k,
         other => {
-            // A list left in the environment changes nothing for a key, or a sign-in, of one site.
+            // A list left in the environment, even a wrong one, changes nothing for a key, or a sign-in, of one site.
             if o.apps.is_none() && o.app.is_empty() {
                 return Ok(None);
             }
@@ -546,7 +546,7 @@ fn run_several(
             }));
         }
     };
-    let Some(source) = source else {
+    let Some(source) = apps_source(o)? else {
         return Err(AppError::Usage(
             "This is the key of a connector that serves several apps. Say where each one runs: --apps <file> with lines such as `grafana = http://localhost:3000`, or --app grafana=http://localhost:3000. The dashboard's Connectors page shows the lines."
                 .into(),
@@ -555,6 +555,8 @@ fn run_several(
     if site.is_some()
         || o.to.is_some()
         || o.mcp
+        || o.mcp_max.is_some()
+        || o.mcp_new
         || o.host_header.is_some()
         || o.local_insecure_tls
         || o.takeover
@@ -567,21 +569,18 @@ fn run_several(
     // A path that is wrong from the start is a mistake; one that disappears later is not (see `several`).
     source.read().map_err(AppError::Usage)?;
     deps.trust.check()?;
-    Ok(Some(
-        Several {
-            shared: Shared {
-                env: env.clone(),
-                key,
-                access_log: !o.quiet,
-                trust: deps.trust,
-                outbound: deps.outbound,
-            },
-            source,
-            ctl: deps.ctl.clone(),
-            http,
-        }
-        .run(),
-    ))
+    Several {
+        shared: Shared {
+            env: env.clone(),
+            key,
+            access_log: !o.quiet,
+            trust: deps.trust,
+            outbound: deps.outbound,
+        },
+        source,
+        ctl: deps.ctl.clone(),
+    }
+    .run()
 }
 
 fn supervise(
@@ -642,6 +641,11 @@ fn cmd_port(
         }
         let key_env = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
         let key = api::load_key(o.key_file.as_deref(), key_env)?.unwrap_or_default();
+        if api::is_connector_key(&key) {
+            return Err(AppError::Usage(format!(
+                "This is the key of a connector that serves several apps, so a port alone doesn't say which one: authproxy-connector run --app <app>=http://localhost:{port}"
+            )));
+        }
         return Ok(supervise(
             env,
             Credential::Key(key),

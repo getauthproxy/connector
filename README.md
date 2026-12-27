@@ -285,17 +285,22 @@ AUTHPROXY_CONNECTOR_KEY=aptk2_… authproxy-connector run --apps ./apps
 
 - The name is the app's short name in AuthProxy, with `server/` in front of an MCP server or API. The dashboard shows
   each line to copy. `--host-header` and `--local-insecure-tls` go after the address.
-- **No restart** for a new app: the connector reads the file and asks AuthProxy once a minute. An app that is
-  switched off ends alone, and comes back by itself.
+- **No restart** for a new app: the connector reads the file and asks AuthProxy once a minute. A `#` starts a comment, to
+  the end of its line. An app that is switched off ends alone, and comes back by itself.
 - Without a file: `--app grafana=http://localhost:3000`, once per app, or `AUTHPROXY_CONNECTOR_APPS` with the lines separated
   by `;`. Then a new line needs a restart.
 - Each app has its own connection; an error in one doesn't touch the others. They share this process, its memory and
   the machine's network.
 - **The key opens all of this connector's apps.** Whoever has it can answer in their place and read the requests made to
   them. It gives nobody an address on your network: those are in your file only, and never sent to AuthProxy.
-- Started twice with the same key, the newer program serves and the older one waits and says so.
+- Started twice with the same key, the newer program serves; the older one waits, says so, and takes over within about
+  five minutes if the newer one is gone.
+- **Only two things end the program:** a refused key (code 3) and a version that is too old. A disabled site or somebody
+  else's connector ends nothing: that app waits.
 
-In a container, mount the file: `-v ./apps:/apps:ro … run --apps /apps`. Inside it, `localhost` is the container itself.
+In a container, mount the **folder** of the file, not the file alone: `-v ./connector:/etc/connector:ro … run --apps
+/etc/connector/apps`. Many editors save a file by replacing it, and a container that mounts one file keeps the old one.
+Inside a container, `localhost` is the container itself.
 
 ### `<port>`: your site for this project
 
