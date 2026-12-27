@@ -5,6 +5,7 @@
 //! (`authproxy`) is a separate project and knows nothing about tunnels.
 
 use crate::api;
+use crate::apps::Source;
 use crate::config::{self, EnvConfig};
 use crate::error::AppError;
 use crate::http1::Target;
@@ -15,6 +16,7 @@ use crate::oauth::{self, PollHooks};
 use crate::protocol::sanitize_terminal_text;
 use crate::proxy::Outbound;
 use crate::session;
+use crate::several::{Several, Shared};
 use crate::share;
 use crate::store::{self, Credentials};
 use crate::supervisor::{exit, Credential, Supervisor};
@@ -35,6 +37,8 @@ USAGE
   authproxy-connector run [<org>/<site>] --mcp -- <program> [<args>…]
                                                       Serve an MCP server that speaks stdio, for a
                                                       site of type MCP
+  authproxy-connector run --apps <file>               Serve several apps with one key: the connector
+                                                      is made on the dashboard's Connectors page
   authproxy-connector <port>                          Tunnel http://localhost:<port> through your
                                                       site for this directory (created if needed;
                                                       the same site and URL as `authproxy share`)
@@ -47,6 +51,7 @@ CREDENTIALS
   Servers and containers: a connector key from the site's Tunnel panel, in
   AUTHPROXY_CONNECTOR_KEY, another variable (--key-env VAR), or a file (--key-file PATH,
   AUTHPROXY_CONNECTOR_KEY_FILE). The key names its site, so <org>/<site> is optional.
+  A connector that serves several apps has one key for all of them, from its own page.
   Keys are never accepted as arguments.
   Laptops: `run <org>/<site>` with your `authproxy` CLI sign-in (read-only reuse of
   its session), or `authproxy-connector login`. A short-lived ticket is minted for
@@ -67,6 +72,15 @@ OPTIONS
   --mcp-new               With --mcp and a program: also serve clients of MCP 2026-07-28 in that version.
                           It doesn't name the conversation, so all conversations of one person in one
                           app then share a program, instead of one each (env AUTHPROXY_CONNECTOR_MCP_NEW=1)
+  --apps <file>           Several apps: one line per app, where it runs on this machine:
+                              grafana        = http://localhost:3000
+                              n8n            = http://localhost:5678 --host-header preserve
+                              server/observe = http://observe:8000
+                          The dashboard says which apps this connector serves and shows each
+                          line. The file is read again every minute, without a restart
+                          (env AUTHPROXY_CONNECTOR_APPS_FILE)
+  --app <line>            The same without a file, once per app: --app wiki=http://localhost:8080
+                          (env AUTHPROXY_CONNECTOR_APPS, separated by `;`)
   --takeover              Replace another connector that holds this site
   --local-insecure-tls    Don't verify the local target's certificate (local leg only)
   --system-ca             On a network whose proxy re-signs TLS: also accept this system's CA
@@ -104,6 +118,9 @@ pub struct Opts {
     pub takeover: bool,
     pub key_env: Option<String>,
     pub key_file: Option<String>,
+    /// The list of several apps: a file, or its lines one by one.
+    pub apps: Option<String>,
+    pub app: Vec<String>,
     pub local_insecure_tls: bool,
     pub system_ca: bool,
     pub quiet: bool,
@@ -156,6 +173,8 @@ pub fn parse(argv: &[String]) -> Result<Opts, AppError> {
             "--host-header" => o.host_header = Some(take(&mut i)?),
             "--key-env" => o.key_env = Some(take(&mut i)?),
             "--key-file" => o.key_file = Some(take(&mut i)?),
+            "--apps" => o.apps = Some(take(&mut i)?),
+            "--app" => o.app.push(take(&mut i)?),
             "--org" => o.org = Some(take(&mut i)?),
             "--name" => o.name = Some(take(&mut i)?),
             "--allow" => o.allow.push(take(&mut i)?),
@@ -256,6 +275,13 @@ fn dispatch(argv: &[String], deps: &Deps) -> Result<i32, AppError> {
             log::warn(&w);
         }
     }
+    if (o.apps.is_some() || !o.app.is_empty())
+        && !matches!(cmd, None | Some("run" | "help" | "version"))
+    {
+        return Err(AppError::Usage(
+            "--apps and --app go with `authproxy-connector run`.".into(),
+        ));
+    }
     match cmd {
         None if has_key(&o).unwrap_or(false) => cmd_run(&o, None, &env, &http, deps),
         None | Some("help") => {
@@ -343,6 +369,8 @@ fn run_config(o: &Opts, target: Option<Target>) -> Result<RunConfig, AppError> {
         local_insecure_tls: o.local_insecure_tls,
         access_log: !o.quiet,
         max_streams: MAX_STREAMS_CAP,
+        label: None,
+        shown: Default::default(),
     })
 }
 
@@ -393,6 +421,9 @@ fn cmd_run(
     http: &Http,
     deps: &Deps,
 ) -> Result<i32, AppError> {
+    if let Some(code) = run_several(o, site, env, http, deps)? {
+        return Ok(code);
+    }
     // With `--to`, the server speaks HTTP itself.
     let bridge = if o.mcp && o.to.is_none() {
         Some(mcp_bridge(o, &deps.ctl)?)
@@ -414,6 +445,8 @@ fn cmd_run(
             local_insecure_tls: false,
             access_log: !o.quiet,
             max_streams: MAX_STREAMS_CAP,
+            label: None,
+            shown: Default::default(),
         },
         None => run_config(o, None)?,
     });
@@ -467,6 +500,88 @@ fn cmd_run(
         Some(why) => Err(AppError::Generic(why)),
         None => Ok(code),
     }
+}
+
+/// Where the list of several apps is. Flags win over the environment.
+fn apps_source(o: &Opts) -> Result<Option<Source>, AppError> {
+    let var = |k: &str| std::env::var(k).ok().filter(|s| !s.trim().is_empty());
+    match (&o.apps, o.app.is_empty()) {
+        (Some(_), false) => Err(AppError::Usage("Give --apps or --app, not both.".into())),
+        (Some(path), true) => Ok(Some(Source::File(path.clone()))),
+        (None, false) => Ok(Some(Source::Fixed(o.app.join("\n")))),
+        (None, true) => match (
+            var("AUTHPROXY_CONNECTOR_APPS_FILE"),
+            var("AUTHPROXY_CONNECTOR_APPS"),
+        ) {
+            (Some(_), Some(_)) => Err(AppError::Usage(
+                "Set AUTHPROXY_CONNECTOR_APPS_FILE or AUTHPROXY_CONNECTOR_APPS, not both.".into(),
+            )),
+            (Some(path), None) => Ok(Some(Source::File(path))),
+            (None, text) => Ok(text.map(Source::Fixed)),
+        },
+    }
+}
+
+/// `run --apps`: a connector that serves several apps. None: this is about one app, as always.
+fn run_several(
+    o: &Opts,
+    site: Option<&str>,
+    env: &EnvConfig,
+    http: &Http,
+    deps: &Deps,
+) -> Result<Option<i32>, AppError> {
+    let source = apps_source(o)?;
+    let key_env = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
+    let key = match api::load_key(o.key_file.as_deref(), key_env)? {
+        Some(k) if api::is_connector_key(&k) => k,
+        other => {
+            // A list left in the environment changes nothing for a key, or a sign-in, of one site.
+            if o.apps.is_none() && o.app.is_empty() {
+                return Ok(None);
+            }
+            return Err(AppError::Usage(if other.is_some() {
+                "This key belongs to one site (`aptk1_`), and --apps needs the key of a connector (`aptk2_`), from the dashboard's Connectors page. For one site: authproxy-connector run --to http://localhost:3000".into()
+            } else {
+                format!("--apps needs a connector's key, from the dashboard's Connectors page, in {key_env} or --key-file.")
+            }));
+        }
+    };
+    let Some(source) = source else {
+        return Err(AppError::Usage(
+            "This is the key of a connector that serves several apps. Say where each one runs: --apps <file> with lines such as `grafana = http://localhost:3000`, or --app grafana=http://localhost:3000. The dashboard's Connectors page shows the lines."
+                .into(),
+        ));
+    };
+    if site.is_some()
+        || o.to.is_some()
+        || o.mcp
+        || o.host_header.is_some()
+        || o.local_insecure_tls
+        || o.takeover
+    {
+        return Err(AppError::Usage(
+            "With several apps, <org>/<site>, --to, --mcp and --takeover don't apply, and --host-header and --local-insecure-tls go after an app's address, on its line."
+                .into(),
+        ));
+    }
+    // A path that is wrong from the start is a mistake; one that disappears later is not (see `several`).
+    source.read().map_err(AppError::Usage)?;
+    deps.trust.check()?;
+    Ok(Some(
+        Several {
+            shared: Shared {
+                env: env.clone(),
+                key,
+                access_log: !o.quiet,
+                trust: deps.trust,
+                outbound: deps.outbound,
+            },
+            source,
+            ctl: deps.ctl.clone(),
+            http,
+        }
+        .run(),
+    ))
 }
 
 fn supervise(
@@ -671,6 +786,23 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn several_apps_from_flags() {
+        let p = |a: &[&str]| parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let _guard = crate::testutil::env_lock();
+        let o = p(&["run", "--app", "a=3000", "--app=server/b=http://h:1"]);
+        let Some(Source::Fixed(text)) = apps_source(&o).unwrap() else {
+            panic!()
+        };
+        assert_eq!(crate::apps::parse(&text).apps.len(), 2);
+        assert_eq!(
+            apps_source(&p(&["run", "--apps", "f"])).unwrap(),
+            Some(Source::File("f".into()))
+        );
+        assert!(apps_source(&p(&["run", "--apps", "f", "--app", "a=1"])).is_err());
+        assert_eq!(apps_source(&p(&["run", "--to", "3000"])).unwrap(), None);
     }
 
     #[test]

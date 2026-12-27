@@ -16,6 +16,8 @@ use crate::protocol::sanitize_terminal_text;
 use crate::urlenc::encode_uri_component;
 
 pub const KEY_PREFIX: &str = "aptk1_";
+/// The key of a connector that serves several apps.
+pub const CONNECTOR_KEY_PREFIX: &str = "aptk2_";
 pub const TICKET_PREFIX: &str = "apt1.";
 pub const DEFAULT_KEY_ENV: &str = "AUTHPROXY_CONNECTOR_KEY";
 pub const KEY_FILE_ENV: &str = "AUTHPROXY_CONNECTOR_KEY_FILE";
@@ -38,7 +40,16 @@ fn is_b32(s: &str, len: usize) -> bool {
 /// The site part of a well-formed connector key (`aptk1_<kid>_<site>_<secret>_<tag>`), which
 /// also names the resume slot. None when the key isn't one (the relay would say `malformed`).
 pub fn key_site(key: &str) -> Option<String> {
-    let rest = key.strip_prefix(KEY_PREFIX)?;
+    key_subject(key, KEY_PREFIX)
+}
+
+/// A well-formed key of a connector that serves several apps (`aptk2_…`, the same shape).
+pub fn is_connector_key(key: &str) -> bool {
+    key_subject(key, CONNECTOR_KEY_PREFIX).is_some()
+}
+
+fn key_subject(key: &str, prefix: &str) -> Option<String> {
+    let rest = key.strip_prefix(prefix)?;
     let parts: Vec<&str> = rest.split('_').collect();
     match parts.as_slice() {
         [kid, site, secret, tag]
@@ -64,9 +75,9 @@ pub fn load_key(key_file: Option<&str>, key_env: &str) -> Result<Option<String>,
     };
     let Some(raw) = raw else { return Ok(None) };
     let key = raw.trim().to_string();
-    if key_site(&key).is_none() {
+    if key_site(&key).is_none() && !is_connector_key(&key) {
         return Err(AppError::Usage(
-            "That isn't an AuthProxy connector key (it starts with `aptk1_`). Copy it again from the site's Tunnel panel in the dashboard."
+            "That isn't an AuthProxy connector key (it starts with `aptk1_` or `aptk2_`). Copy it again from the dashboard."
                 .into(),
         ));
     }

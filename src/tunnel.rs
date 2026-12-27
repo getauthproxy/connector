@@ -100,6 +100,18 @@ pub struct RunConfig {
     pub local_insecure_tls: bool,
     pub access_log: bool,
     pub max_streams: u32,
+    /// The app's name in the log, when this connector serves several.
+    pub label: Option<String>,
+    /// The hints about this app that are shown once.
+    pub shown: Arc<Shown>,
+}
+
+/// One hint of each kind per app, not per request.
+#[derive(Debug, Default)]
+pub struct Shown {
+    cookie: AtomicBool,
+    head: AtomicBool,
+    form: AtomicBool,
 }
 
 /// Shared with the Ctrl-C handler: asks the current connection to shut down gracefully.
@@ -737,25 +749,28 @@ pub fn run(
     let heard = liveness.heard.clone();
     let reader_thread = std::thread::Builder::new()
         .name("relay-reader".into())
-        .spawn(move || loop {
-            match reader.read_message() {
-                Ok(m) => {
-                    let n = match &m {
-                        Message::Binary(b) => b.len() as u64,
-                        _ => 1,
-                    };
-                    if matches!(m, Message::Text(_)) {
-                        heard.pongs.fetch_add(1, Ordering::Relaxed);
+        .spawn(move || {
+            let _fault = OnFault(reader_tx.clone(), || Input::WsLost("internal fault".into()));
+            loop {
+                match reader.read_message() {
+                    Ok(m) => {
+                        let n = match &m {
+                            Message::Binary(b) => b.len() as u64,
+                            _ => 1,
+                        };
+                        if matches!(m, Message::Text(_)) {
+                            heard.pongs.fetch_add(1, Ordering::Relaxed);
+                        }
+                        heard.bytes.fetch_add(n, Ordering::Relaxed);
+                        let close = matches!(m, Message::Close(..));
+                        if reader_tx.send(Input::Ws(m)).is_err() || close {
+                            return;
+                        }
                     }
-                    heard.bytes.fetch_add(n, Ordering::Relaxed);
-                    let close = matches!(m, Message::Close(..));
-                    if reader_tx.send(Input::Ws(m)).is_err() || close {
+                    Err(e) => {
+                        let _ = reader_tx.send(Input::WsLost(e.to_string()));
                         return;
                     }
-                }
-                Err(e) => {
-                    let _ = reader_tx.send(Input::WsLost(e.to_string()));
-                    return;
                 }
             }
         })
@@ -1882,11 +1897,27 @@ fn header_bytes(headers: mcp::Headers) -> Vec<Header> {
         .collect()
 }
 
-static COOKIE_WARNED: AtomicBool = AtomicBool::new(false);
-static HEAD_WARNED: AtomicBool = AtomicBool::new(false);
-static FORM_HINTED: AtomicBool = AtomicBool::new(false);
+/// Tells the session thread when the thread that holds it panics: a fault ends one request, or one connection, never the
+/// other apps, and nothing waits for a thread that is gone.
+struct OnFault<F: Fn() -> Input>(Sender<Input>, F);
+
+impl<F: Fn() -> Input> Drop for OnFault<F> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.send((self.1)());
+        }
+    }
+}
 
 impl Worker {
+    fn on_fault(&self) -> OnFault<impl Fn() -> Input> {
+        let stream = self.stream;
+        OnFault(self.tx.clone(), move || Input::Failed {
+            stream,
+            code: reset_code::INTERNAL,
+        })
+    }
+
     fn fail(&self, code: u16) {
         let _ = self.tx.send(Input::Failed {
             stream: self.stream,
@@ -1895,6 +1926,8 @@ impl Worker {
     }
 
     fn run(self, body_rx: Option<Receiver<Body>>) {
+        log::set_label(self.cfg.label.as_deref());
+        let _fault = self.on_fault();
         let started = Instant::now();
         let outcome = match &self.cfg.local {
             Local::Http(t) => self.serve(t, body_rx, None),
@@ -2247,7 +2280,7 @@ impl Worker {
         .err()?
         .kind;
         // The details once: visitors must not fill the log.
-        if !HEAD_WARNED.swap(true, Ordering::Relaxed) {
+        if !self.cfg.shown.head.swap(true, Ordering::Relaxed) {
             log::warn(&match oversize_header(&head.headers) {
                 Some((name, len)) => format!(
                     "Refused your app's response: its header `{name}` has {len} bytes, and the tunnel carries at most {} per header. The visitor got an error. Shown once.",
@@ -2316,10 +2349,10 @@ impl Worker {
             Err(e) => return self.read_failed(e, None),
         };
         let status = head.status;
-        if !COOKIE_WARNED.load(Ordering::Relaxed) {
+        if !self.cfg.shown.cookie.load(Ordering::Relaxed) {
             for v in head.get("set-cookie") {
                 if let Some(why) = cookie_drop_reason(v) {
-                    if !COOKIE_WARNED.swap(true, Ordering::Relaxed) {
+                    if !self.cfg.shown.cookie.swap(true, Ordering::Relaxed) {
                         log::warn(&format!(
                             "your app set a cookie that AuthProxy will drop: {why}. Shown once. See https://authproxy.app/docs/tunnel#cookies"
                         ));
@@ -2334,7 +2367,7 @@ impl Worker {
         if self.cfg.host_mode == HostMode::Rewrite {
             let public = request_public(&self.head.headers, &self.public);
             if refused_own_form(&self.head.method, &self.head.headers, &public, status)
-                && !FORM_HINTED.swap(true, Ordering::Relaxed)
+                && !self.cfg.shown.form.swap(true, Ordering::Relaxed)
             {
                 log::warn(&format!(
                     "your app answered {status} to a form from your site's own pages. If it refused the form's address (Rails, SvelteKit and some Django apps do), use --host-header preserve. Shown once. See https://authproxy.app/docs/tunnel#host-and-origin-headers"
@@ -2470,6 +2503,8 @@ impl Worker {
     /// ADR-052: one WebSocket through the local leg (`Ok`: it was accepted, and has ended). `down` feeds the writer half (this thread,
     /// after the 101); `reader_down` is the reader's way to it (pongs, the close echo).
     fn run_ws(self, down: Receiver<Down>, reader_down: Sender<Down>, stats: Arc<wsleg::Stats>) {
+        log::set_label(self.cfg.label.as_deref());
+        let _fault = self.on_fault();
         let started = Instant::now();
         let outcome = self.serve_ws(down, reader_down, &stats);
         if !self.cfg.access_log {
@@ -2736,6 +2771,24 @@ mod tests {
         v.iter()
             .map(|x| (!x.is_empty()).then(|| x.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn a_fault_in_a_worker_ends_its_request_and_tells_the_session() {
+        let (tx, rx) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let _fault = OnFault(tx, || Input::Failed {
+                stream: 7,
+                code: reset_code::INTERNAL,
+            });
+            panic!("a test's fault");
+        });
+        assert!(t.join().is_err());
+        assert!(matches!(rx.recv(), Ok(Input::Failed { stream: 7, .. })));
+        // Without a fault nothing is said.
+        let (tx, rx) = mpsc::channel();
+        drop(OnFault(tx, || Input::WsLost(String::new())));
+        assert!(rx.recv().is_err());
     }
 
     #[test]

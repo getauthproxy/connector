@@ -20,6 +20,7 @@ use crate::trust::Trust;
 use crate::tunnel::{self, Control, Local, Outcome, RunConfig};
 use crate::ws::{self, HandshakeError};
 use ring::rand::{SecureRandom, SystemRandom};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,7 +48,36 @@ pub enum Credential {
     Key(String),
     /// A fresh ticket per connect, minted with the saved login.
     Ticket { org: String, site: String },
+    /// One app of a connector that serves several ([`crate::several`]).
+    App {
+        key: String,
+        /// The app's id, named in every connect.
+        app: String,
+        /// This start of the program.
+        start: String,
+    },
 }
+
+/// Why [`Supervisor::run_until_end`] came back, for whoever decides about the next step.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cause {
+    /// Asked to stop.
+    Stopped,
+    /// The relay closed the tunnel for good, with this code.
+    Closed(u16),
+    /// The relay refused the connect: HTTP status and reason.
+    Refused(u16, String),
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct End {
+    pub exit: i32,
+    pub cause: Cause,
+}
+
+/// The notice about a newer version is printed once, not once per app.
+static NOTICED: AtomicBool = AtomicBool::new(false);
 
 pub struct Supervisor<'a> {
     pub env: EnvConfig,
@@ -278,6 +308,7 @@ impl Supervisor<'_> {
     fn bearer(&self) -> Result<(String, Option<String>), AppError> {
         match &self.credential {
             Credential::Key(k) => Ok((k.clone(), api::key_site(k))),
+            Credential::App { key, app, .. } => Ok((key.clone(), Some(app.clone()))),
             Credential::Ticket { org, site } => {
                 let t = session::with_bearer(self.http, &self.env, (self.now_ms)(), |bearer| {
                     api::mint_ticket(self.http, &self.env, bearer, org, site)
@@ -289,6 +320,16 @@ impl Supervisor<'_> {
 
     /// Runs until the tunnel must stop. Returns the process exit code.
     pub fn run(&self) -> i32 {
+        self.run_until_end().exit
+    }
+
+    /// The same, with the cause. For one app of several, the reason is not printed: the caller says what follows from it.
+    pub fn run_until_end(&self) -> End {
+        let stopped = || End {
+            exit: exit::OK,
+            cause: Cause::Stopped,
+        };
+        let one_of_several = matches!(self.credential, Credential::App { .. });
         if let Some(proxy) = ws::parse_url(&self.env.tunnel_url)
             .filter(|u| u.tls)
             .and_then(|u| self.outbound.describe(&u.host, u.port))
@@ -305,20 +346,23 @@ impl Supervisor<'_> {
 
         loop {
             if self.ctl.stopping() {
-                return exit::OK;
+                return stopped();
             }
             let (bearer, site_id) = match self.bearer() {
                 Ok(b) => b,
                 Err(AppError::Relogin(m)) if first => {
                     log::error(&m);
-                    return exit::RELOGIN;
+                    return End {
+                        exit: exit::RELOGIN,
+                        cause: Cause::Other,
+                    };
                 }
                 Err(AppError::Relogin(m)) => {
                     // The tunnel was up; only the sign-in it reconnects with lapsed (a borrowed CLI
                     // token, say). Keep trying: signing in from another terminal resumes it.
                     log::warn(&format!("Can't reconnect: {m} Retrying every 60 s."));
                     if self.ctl.sleep(Duration::from_secs(60)) {
-                        return exit::OK;
+                        return stopped();
                     }
                     continue;
                 }
@@ -326,13 +370,16 @@ impl Supervisor<'_> {
                     let d = backoff.next_delay();
                     log::warn(&format!("{m}. Retrying in {:.1} s.", d.as_secs_f64()));
                     if self.ctl.sleep(d) {
-                        return exit::OK;
+                        return stopped();
                     }
                     continue;
                 }
                 Err(e) => {
                     log::error(&e.to_string());
-                    return e.exit_code();
+                    return End {
+                        exit: e.exit_code(),
+                        cause: Cause::Other,
+                    };
                 }
             };
             let resume = site_id.as_ref().and_then(|s| {
@@ -350,10 +397,15 @@ impl Supervisor<'_> {
             if let Some(r) = &resume {
                 headers.push(("X-AuthProxy-Tunnel-Resume".into(), r.clone()));
             }
+            if let Credential::App { app, start, .. } = &self.credential {
+                headers.push(("X-AuthProxy-Tunnel-App".into(), app.clone()));
+                headers.push(("X-AuthProxy-Tunnel-Start".into(), start.clone()));
+            }
             if self.takeover {
                 headers.push(("X-AuthProxy-Tunnel-Takeover".into(), "1".into()));
             }
 
+            let mut cause = Cause::Other;
             let next = match ws::connect(
                 &self.env.tunnel_url,
                 &headers,
@@ -367,6 +419,10 @@ impl Supervisor<'_> {
                     body,
                     retry_after,
                 }) => {
+                    cause = Cause::Refused(
+                        status,
+                        sanitize_terminal_text(body.get_str("reason").unwrap_or("")),
+                    );
                     let n = after_refusal(status, &body, retry_after, ticket_mode, reminted);
                     reminted = n == Next::Remint;
                     if let Next::Backoff(_) = n {
@@ -391,14 +447,16 @@ impl Supervisor<'_> {
                         welcomed_at = Some(Instant::now());
                         if is_first {
                             log::info(&format!("✓ {}{path} → {}", w.site_url, target));
-                            log::info("  Press Ctrl-C to stop.");
+                            if !one_of_several {
+                                log::info("  Press Ctrl-C to stop.");
+                            }
                         } else {
                             log::info(&format!("✓ reconnected: {}{path} → {}", w.site_url, target));
                         }
                         // ADR-071: the relay's release versions (or, from an older relay, the generic line).
                         notice::on_welcome(
                             w,
-                            is_first,
+                            is_first && !NOTICED.swap(true, Ordering::Relaxed),
                             i64::try_from(crate::clock_now_ms() / 1000).unwrap_or(0),
                             &store::config_dir(),
                             &|k: &str| std::env::var(k).ok(),
@@ -422,11 +480,11 @@ impl Supervisor<'_> {
                     match s.outcome {
                         Outcome::Shutdown => {
                             log::info("Tunnel closed.");
-                            return exit::OK;
+                            return stopped();
                         }
                         Outcome::Lost(why) => {
                             if self.ctl.stopping() {
-                                return exit::OK;
+                                return stopped();
                             }
                             log::warn(&format!("Lost the relay connection ({why})."));
                             Next::Backoff(None)
@@ -436,6 +494,7 @@ impl Supervisor<'_> {
                             reason,
                             by_peer,
                         } => {
+                            cause = Cause::Closed(code);
                             let n = after_close(
                                 code,
                                 by_peer,
@@ -464,7 +523,7 @@ impl Supervisor<'_> {
                     // every connector back in the same millisecond.
                     backoff.reset();
                     if self.ctl.sleep(drain_jitter(&backoff.rng)) {
-                        return exit::OK;
+                        return stopped();
                     }
                 }
                 Next::Remint => {
@@ -474,18 +533,18 @@ impl Supervisor<'_> {
                     let d = min.unwrap_or_else(|| backoff.next_delay());
                     log::info(&format!("Reconnecting in {:.1} s.", d.as_secs_f64()));
                     if self.ctl.sleep(d) {
-                        return exit::OK;
+                        return stopped();
                     }
                 }
                 Next::Exit(code, msg) => {
-                    if !msg.is_empty() {
+                    if !msg.is_empty() && !one_of_several {
                         if code == exit::OK {
                             log::info(&msg);
                         } else {
                             log::error(&msg);
                         }
                     }
-                    return code;
+                    return End { exit: code, cause };
                 }
             }
         }

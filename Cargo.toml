@@ -55,4 +55,4 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# Not `panic = "abort"`: with several apps on one connector, a fault must end one request or one connection, not all of them.
