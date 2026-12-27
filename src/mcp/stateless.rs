@@ -420,7 +420,11 @@ impl Session {
                 } else if r.ask(id, sampling, &msg) {
                     return;
                 } else {
-                    message::error(id, -32000, "Nobody is there to ask.")
+                    message::error(
+                        id,
+                        -32000,
+                        "Nobody can be asked now, or the question is larger than 256 KiB.",
+                    )
                 };
                 if let Some(p) = &r.process {
                     p.send(answer);
