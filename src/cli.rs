@@ -423,7 +423,10 @@ fn cmd_run(
     http: &Http,
     deps: &Deps,
 ) -> Result<i32, AppError> {
-    if let Some(code) = run_several(o, site, env, deps)? {
+    // Once: a pipe gives its key once. What is wrong with it is said below, after the options.
+    let key_env = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
+    let key = api::load_key(o.key_file.as_deref(), key_env);
+    if let Some(code) = run_several(o, site, env, &key, deps)? {
         return Ok(code);
     }
     // With `--to`, the server speaks HTTP itself.
@@ -453,8 +456,7 @@ fn cmd_run(
         None => run_config(o, None)?,
     });
     deps.trust.check()?;
-    let key_env = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
-    let credential = match api::load_key(o.key_file.as_deref(), key_env)? {
+    let credential = match key? {
         Some(key) => {
             if site.is_some() {
                 log::info("Using the connector key; it names its own site.");
@@ -529,17 +531,20 @@ fn run_several(
     o: &Opts,
     site: Option<&str>,
     env: &EnvConfig,
+    key: &Result<Option<String>, AppError>,
     deps: &Deps,
 ) -> Result<Option<i32>, AppError> {
     let key_env = o.key_env.as_deref().unwrap_or(api::DEFAULT_KEY_ENV);
-    let key = match api::load_key(o.key_file.as_deref(), key_env)? {
-        Some(k) if api::is_connector_key(&k) => k,
+    let key = match key {
+        Ok(Some(k)) if api::is_connector_key(k) => k.clone(),
         other => {
             // A list left in the environment, even a wrong one, changes nothing for a key, or a sign-in, of one site.
             if o.apps.is_none() && o.app.is_empty() {
                 return Ok(None);
             }
-            return Err(AppError::Usage(if other.is_some() {
+            return Err(AppError::Usage(if let Err(e) = other {
+                e.to_string()
+            } else if matches!(other, Ok(Some(_))) {
                 "This key belongs to one site (`aptk1_`), and --apps needs the key of a connector (`aptk2_`), from the dashboard's Connectors page. For one site: authproxy-connector run --to http://localhost:3000".into()
             } else {
                 format!("--apps needs a connector's key, from the dashboard's Connectors page, in {key_env} or --key-file.")

@@ -273,36 +273,43 @@ struct Memory {
 struct Here {
     source: Source,
     text: Option<String>,
-    /// Read once and different: it counts when the next read says the same.
-    maybe: Option<String>,
+    /// Read once and different: it counts when a read [`SETTLE`] later says the same.
+    maybe: Option<(String, Instant)>,
     list: List,
     trouble: Option<String>,
 }
 
 impl Here {
-    /// Reads it. True: read it again soon, it may be in the middle of being saved.
-    fn look(&mut self) -> bool {
+    /// Reads it. The answer: when to read it again, because it may be in the middle of being saved.
+    fn look(&mut self, now: Instant) -> Option<Instant> {
         let text = match self.source.text() {
             Ok(t) => t,
             // The last good list goes on: a file that is being saved can be missing for a moment.
             Err(e) => {
                 self.trouble = Some(e);
                 self.maybe = None;
-                return false;
+                return None;
             }
         };
         self.trouble = None;
         if self.text.as_ref() == Some(&text) {
             self.maybe = None;
-        } else if self.text.is_none() || self.maybe.as_ref() == Some(&text) {
-            self.list = crate::apps::parse(&text);
-            self.text = Some(text);
-            self.maybe = None;
-        } else {
-            self.maybe = Some(text);
-            return true;
+            return None;
         }
-        false
+        if self.text.is_some() {
+            // A question can come right after another one: two equal reads count only with time between them.
+            let since = match self.maybe.take() {
+                Some((t, since)) if t == text => since,
+                _ => now,
+            };
+            if now < since + SETTLE {
+                self.maybe = Some((text, since));
+                return Some(since + SETTLE);
+            }
+        }
+        self.list = crate::apps::parse(&text);
+        self.text = Some(text);
+        None
     }
 }
 
@@ -496,7 +503,7 @@ impl Several<'_> {
             let now = Instant::now();
             let ask_now = !asking && now >= next_ask;
             if ask_now || read_again.is_some_and(|t| now >= t) {
-                read_again = here.look().then(|| now + SETTLE);
+                read_again = here.look(now);
             }
             if let Some(a) = &answer {
                 if !ask_now && lines_of(a, &here.list) != told {
@@ -939,21 +946,24 @@ mod tests {
                 trouble: None,
             };
             let port = |h: &Here| h.list.get("grafana").map(|a| a.target.port);
+            let t = Instant::now();
+            let at = |s: u64| t + Duration::from_secs(s);
             write("grafana = http://localhost:3000\n");
-            assert!(!here.look());
+            assert_eq!(here.look(t), None);
             assert_eq!(port(&here), Some(3000), "the first read counts at once");
             for half in ["", "grafana = http://localhost:40"] {
                 write(half);
-                assert!(here.look(), "look again soon");
+                assert_eq!(here.look(t), Some(at(2)));
+                assert_eq!(here.look(at(1)), Some(at(2)), "too soon after the first");
                 assert_eq!(port(&here), Some(3000));
             }
             write("grafana = http://localhost:4000\n");
-            assert!(here.look());
+            assert_eq!(here.look(at(2)), Some(at(4)));
             assert_eq!(port(&here), Some(3000));
-            assert!(!here.look());
+            assert_eq!(here.look(at(4)), None);
             assert_eq!(port(&here), Some(4000));
             std::fs::remove_file(&path).unwrap();
-            assert!(!here.look());
+            assert_eq!(here.look(at(5)), None);
             assert!(here.trouble.is_some() && port(&here) == Some(4000));
         });
     }
